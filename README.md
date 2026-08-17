@@ -1,5 +1,5 @@
 
-# Run and deploy your AI Studio app
+# Run and deploy your Comfort School Master Pro App
 
 This contains everything you need to run your app locally.
 
