@@ -15,6 +15,7 @@ import {
   Globe,
   BookOpen,
   LogOut,
+  UserPlus,
 } from 'lucide-react';
 import { getSettings, getCurrentSession } from '../db';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -33,7 +34,8 @@ export type ViewType =
   | 'fee-verification'
   | 'super-admin'
   | 'school-ai'
-  | 'school-website';
+  | 'school-website'
+  | 'user-management';
 
 interface SidebarProps {
   currentView: ViewType;
@@ -73,11 +75,15 @@ export default function Sidebar({
     document.documentElement.className = isDark ? `dark ${size}` : size;
   };
 
+  const canManageUsers =
+    !!session && ['TenantAdmin', 'HeadTeacher', 'PlatformOwner'].includes(session.role);
+
   const menuItems = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { id: 'students', label: 'Students', icon: Users },
     { id: 'classes', label: 'Classes', icon: GraduationCap },
     { id: 'staff', label: 'Staff Section', icon: Contact },
+    ...(canManageUsers ? [{ id: 'user-management', label: 'User Accounts', icon: UserPlus }] : []),
     { id: 'fees', label: 'Fees Ledger', icon: Banknote },
     { id: 'fee-verification', label: 'Fee Verification', icon: DollarSign },
     { id: 'parent-portal', label: 'Parent Portal', icon: Users },

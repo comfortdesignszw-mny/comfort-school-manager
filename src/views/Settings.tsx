@@ -1,15 +1,21 @@
 import React, { useState, useEffect } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { getSettings, saveSettings } from '../db';
+import { getSettings, saveSettings, getCurrentSession, setCurrentSession } from '../db';
 import { backupData, restoreData } from '../utils/backup';
-import { Download, Upload, Lock, Unlock, ShieldCheck, Key, FilePlus } from 'lucide-react';
+import { Download, Upload, Lock, Unlock, ShieldCheck, Key, FilePlus, AlertTriangle, RotateCcw, Trash2, X } from 'lucide-react';
 import type { AppSettings, Student } from '../types';
 import Papa from 'papaparse';
 import { db } from '../db';
 import Tooltip from '../components/Tooltip';
 
-export default function Settings() {
-  const [settings, setSettings] = useState<AppSettings>(getSettings());
+interface SettingsProps {
+  onSignOut?: () => void;
+}
+
+export default function Settings({ onSignOut }: SettingsProps) {
+  const session = getCurrentSession();
+  const activeSchoolId = session?.schoolId || 'comfort-academy';
+  const [settings, setSettings] = useState<AppSettings>(() => getSettings(activeSchoolId));
   const [isRestoring, setIsRestoring] = useState(false);
   const [isImportingCSV, setIsImportingCSV] = useState(false);
 
@@ -42,9 +48,124 @@ export default function Settings() {
   const [deactivatePin, setDeactivatePin] = useState('');
   const [deactivateErr, setDeactivateErr] = useState('');
 
+  // Danger Zone (Reset / Delete Account)
+  const [dangerAction, setDangerAction] = useState<'reset' | 'delete' | null>(null);
+  const [dangerConfirmText, setDangerConfirmText] = useState('');
+  const [dangerBusy, setDangerBusy] = useState(false);
+  const [dangerFeedback, setDangerFeedback] = useState('');
+  const [dangerError, setDangerError] = useState('');
+
   useEffect(() => {
     saveSettings(settings);
   }, [settings]);
+
+  const openDangerModal = (action: 'reset' | 'delete') => {
+    setDangerAction(action);
+    setDangerConfirmText('');
+    setDangerError('');
+    setDangerFeedback('');
+  };
+
+  const handleConfirmResetAccount = async () => {
+    if (dangerConfirmText.trim().toUpperCase() !== 'RESET') {
+      setDangerError('Please type RESET in capital letters to confirm wiping your school data.');
+      return;
+    }
+
+    setDangerBusy(true);
+    setDangerError('');
+    try {
+      const targetSchool = activeSchoolId;
+      await db.transaction(
+        'rw',
+        [
+          db.students,
+          db.classes,
+          db.fees,
+          db.paymentProofs,
+          db.notices,
+          db.staff,
+          db.attendance,
+          db.calendarEvents,
+          db.auditLogs,
+        ],
+        async () => {
+          const delSchoolRows = async (table: any) => {
+            const rows = await table.toArray();
+            const keys = rows
+              .filter((r: any) => (r.schoolId || 'comfort-academy') === targetSchool && r.id !== undefined)
+              .map((r: any) => r.id);
+            if (keys.length > 0) await table.bulkDelete(keys);
+          };
+
+          await delSchoolRows(db.students);
+          await delSchoolRows(db.classes);
+          await delSchoolRows(db.fees);
+          await delSchoolRows(db.paymentProofs);
+          await delSchoolRows(db.notices);
+          await delSchoolRows(db.staff);
+          await delSchoolRows(db.attendance);
+          await delSchoolRows(db.calendarEvents);
+          await delSchoolRows(db.auditLogs);
+
+          await db.auditLogs.add({
+            timestamp: new Date().toISOString(),
+            actorId: session?.userId || 'system',
+            actorName: session?.fullName || 'Administrator',
+            schoolId: targetSchool,
+            action: 'ACCOUNT_DATA_RESET',
+            details: `Reset all operational school records for "${targetSchool}".`,
+          });
+        }
+      );
+
+      setDangerAction(null);
+      setDangerConfirmText('');
+      setDangerFeedback('All school operational records have been wiped cleanly. Your account login remains active.');
+    } catch {
+      setDangerError('Could not reset account data. Please try again.');
+    } finally {
+      setDangerBusy(false);
+    }
+  };
+
+  const handleConfirmDeleteAccount = async () => {
+    if (dangerConfirmText.trim().toUpperCase() !== 'DELETE') {
+      setDangerError('Please type DELETE in capital letters to confirm deleting your account.');
+      return;
+    }
+
+    setDangerBusy(true);
+    setDangerError('');
+    try {
+      if (session?.userId) {
+        const currentUser = await db.users.get(session.userId);
+        if (currentUser) {
+          await db.auditLogs.add({
+            timestamp: new Date().toISOString(),
+            actorId: currentUser.id,
+            actorName: currentUser.fullName,
+            schoolId: currentUser.schoolId || activeSchoolId,
+            action: 'USER_ACCOUNT_SELF_DELETED',
+            details: `Account "${currentUser.username}" (${currentUser.role}) was permanently deleted by the user.`,
+          });
+          await db.users.delete(currentUser.id);
+        }
+      }
+
+      setCurrentSession(null);
+      setDangerAction(null);
+      setDangerConfirmText('');
+      if (onSignOut) {
+        onSignOut();
+      } else {
+        window.location.reload();
+      }
+    } catch {
+      setDangerError('Could not delete account right now. Please try again.');
+      setDangerBusy(false);
+    }
+  };
 
   const handleChange = (key: keyof AppSettings, value: string) => {
     setSettings(prev => ({ ...prev, [key]: value }));
@@ -187,10 +308,10 @@ export default function Settings() {
   };
 
   return (
-    <div className="max-w-3xl space-y-8 pb-12">
+    <div className="max-w-4xl space-y-8 pb-12">
       <div>
-        <h2 className="text-2xl font-bold text-gray-900 tracking-tight">System Settings</h2>
-        <p className="text-gray-500 mt-1">Configure your school profile and data backup preferences.</p>
+        <h2 className="text-2xl sm:text-3xl font-black text-[#111111] dark:text-white tracking-tight">System Settings</h2>
+        <p className="text-base text-slate-600 dark:text-slate-300 mt-1">Configure your school profile, security, backups, and account controls.</p>
       </div>
 
       <section className="glass-card space-y-6">
@@ -583,6 +704,147 @@ export default function Settings() {
           </div>
         </div>
       </section>
+
+      {/* Danger Zone: Reset Account Data & Delete Account */}
+      <section className="rounded-3xl border-2 border-red-300 dark:border-red-800/70 bg-red-50/60 dark:bg-red-950/20 p-5 sm:p-7 space-y-5">
+        <div className="flex items-start gap-3 border-b border-red-200 dark:border-red-900/40 pb-4">
+          <div className="w-11 h-11 rounded-2xl bg-red-100 dark:bg-red-900/40 text-red-700 dark:text-red-400 flex items-center justify-center shrink-0">
+            <AlertTriangle className="w-6 h-6" />
+          </div>
+          <div>
+            <h3 className="text-xl font-black text-red-800 dark:text-red-300">Account Reset &amp; Deletion</h3>
+            <p className="text-sm sm:text-base text-red-900/80 dark:text-red-200/80 mt-1">
+              Permanent actions below require confirmation. We recommend exporting a JSON backup first.
+            </p>
+          </div>
+        </div>
+
+        {dangerFeedback && (
+          <div className="p-4 rounded-2xl bg-emerald-50 dark:bg-emerald-500/15 border border-emerald-300 dark:border-emerald-500/30 text-emerald-800 dark:text-emerald-300 text-base font-bold">
+            {dangerFeedback}
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-red-200 dark:border-red-900/40 flex flex-col justify-between gap-4">
+            <div>
+              <h4 className="text-lg font-black text-[#111111] dark:text-white">Reset Account Data</h4>
+              <p className="text-sm text-slate-600 dark:text-slate-300 mt-1">
+                Wipes students, classes, fees, attendance, notices, staff, and calendar records for this school. Your login account stays active.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => openDangerModal('reset')}
+              className="w-full min-h-[48px] px-4 py-3 rounded-xl bg-red-600 hover:bg-red-700 text-white font-extrabold text-base flex items-center justify-center gap-2 transition-colors cursor-pointer"
+            >
+              <RotateCcw className="w-5 h-5" />
+              <span>Reset Account</span>
+            </button>
+          </div>
+
+          <div className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-red-300 dark:border-red-800/60 flex flex-col justify-between gap-4">
+            <div>
+              <h4 className="text-lg font-black text-red-700 dark:text-red-400">Delete Account</h4>
+              <p className="text-sm text-slate-600 dark:text-slate-300 mt-1">
+                Permanently deletes your user account ({session?.username || 'current user'}) and signs you out immediately. This cannot be undone.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => openDangerModal('delete')}
+              className="w-full min-h-[48px] px-4 py-3 rounded-xl bg-red-800 hover:bg-red-900 text-white font-extrabold text-base flex items-center justify-center gap-2 transition-colors cursor-pointer"
+            >
+              <Trash2 className="w-5 h-5" />
+              <span>Delete Account</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* Red Confirmation Modal for Reset / Delete Account */}
+      {dangerAction && (
+        <div
+          className="fixed inset-0 bg-black/70 z-[80] flex items-center justify-center p-3 overflow-hidden backdrop-blur-xs"
+          onClick={() => !dangerBusy && setDangerAction(null)}
+        >
+          <div
+            className="bg-white dark:bg-slate-900 border-2 border-red-600 rounded-2xl shadow-2xl w-full max-w-lg max-h-[calc(100dvh-2rem)] overflow-y-auto p-6 space-y-5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="w-12 h-12 rounded-2xl bg-red-100 dark:bg-red-950 text-red-600 dark:text-red-400 flex items-center justify-center shrink-0">
+                  <AlertTriangle className="w-7 h-7" />
+                </div>
+                <div>
+                  <h3 className="text-xl sm:text-2xl font-black text-red-700 dark:text-red-400">
+                    {dangerAction === 'reset' ? 'Confirm Account Data Reset' : 'Confirm Account Deletion'}
+                  </h3>
+                  <p className="text-sm sm:text-base text-slate-700 dark:text-slate-200 mt-1 font-medium">
+                    {dangerAction === 'reset'
+                      ? `This will permanently wipe all students, classes, fees, payment proofs, staff, notices, attendance, and calendar records for "${activeSchoolId}".`
+                      : `This will permanently delete your account (@${session?.username || 'user'}) and sign you out. You will not be able to sign back in with this account.`}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={dangerBusy}
+                onClick={() => setDangerAction(null)}
+                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 cursor-pointer shrink-0"
+                aria-label="Close confirmation"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-4 rounded-xl bg-red-50 dark:bg-red-950/60 border border-red-300 dark:border-red-800 space-y-2">
+              <label className="block text-sm font-black text-red-800 dark:text-red-200">
+                Type <span className="font-mono underline">{dangerAction === 'reset' ? 'RESET' : 'DELETE'}</span> below to confirm:
+              </label>
+              <input
+                type="text"
+                autoComplete="off"
+                value={dangerConfirmText}
+                onChange={(e) => {
+                  setDangerConfirmText(e.target.value);
+                  setDangerError('');
+                }}
+                placeholder={dangerAction === 'reset' ? 'RESET' : 'DELETE'}
+                className="w-full min-h-[48px] px-4 rounded-xl border-2 border-red-400 dark:border-red-700 bg-white dark:bg-slate-950 text-base font-mono font-black tracking-widest text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-red-500"
+              />
+            </div>
+
+            {dangerError && (
+              <p className="text-sm font-bold text-red-700 dark:text-red-300">{dangerError}</p>
+            )}
+
+            <div className="flex flex-col sm:flex-row gap-3 pt-1">
+              <button
+                type="button"
+                disabled={dangerBusy}
+                onClick={dangerAction === 'reset' ? handleConfirmResetAccount : handleConfirmDeleteAccount}
+                className="flex-1 min-h-[48px] px-5 py-3 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white font-extrabold text-base cursor-pointer transition-colors"
+              >
+                {dangerBusy
+                  ? 'Processing...'
+                  : dangerAction === 'reset'
+                    ? 'Yes, Wipe School Data'
+                    : 'Yes, Permanently Delete'}
+              </button>
+              <button
+                type="button"
+                disabled={dangerBusy}
+                onClick={() => setDangerAction(null)}
+                className="min-h-[48px] px-5 py-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-[#111111] dark:text-white font-bold text-base cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

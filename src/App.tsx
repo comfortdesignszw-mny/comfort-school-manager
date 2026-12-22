@@ -20,6 +20,7 @@ import GlobalSearch from './components/GlobalSearch';
 import { seedInitialData, getCurrentSession, setCurrentSession } from './db';
 import type { UserSession } from './types';
 import LegalModal from './components/LegalModal';
+import UserManagement from './views/UserManagement';
 
 function getDefaultViewForRole(role?: UserSession['role']): ViewType {
   switch (role) {
@@ -137,7 +138,8 @@ export default function App() {
           />
         );
       case 'notices': return <Noticeboard />;
-      case 'settings': return <Settings />;
+      case 'user-management': return <UserManagement />;
+      case 'settings': return <Settings onSignOut={handleSignOut} />;
       default: return <Dashboard />;
     }
   };

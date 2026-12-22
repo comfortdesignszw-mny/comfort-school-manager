@@ -410,58 +410,116 @@ export default function AuthPage({
           </button>
         </div>
 
-        {/* Forced PIN Change Screen */}
+        {/* Forced First-Login Password / PIN Change Screen */}
         {pendingUser ? (
-          <div className="max-w-md mx-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl shadow-sm p-6 sm:p-8 space-y-5">
+          <div className="max-w-lg mx-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl shadow-md p-6 sm:p-8 space-y-6">
             <div className="text-center space-y-2">
-              <div className="w-12 h-12 rounded-2xl bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-400 flex items-center justify-center mx-auto">
-                <KeyRound className="w-6 h-6" />
+              <div className="w-14 h-14 rounded-2xl bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-400 flex items-center justify-center mx-auto">
+                <KeyRound className="w-7 h-7" />
               </div>
-              <h1 className="text-2xl font-black text-[#111111] dark:text-white">Set Your New Secret PIN</h1>
-              <p className="text-sm text-slate-600 dark:text-slate-400">
-                Before entering your portal, replace your temporary PIN with a new secret PIN or password.
+              <h1 className="text-2xl sm:text-3xl font-black text-[#111111] dark:text-white">
+                Create Your New Strong Password
+              </h1>
+              <p className="text-base text-slate-600 dark:text-slate-300">
+                Welcome, <strong className="text-[#111111] dark:text-white">{pendingUser.fullName}</strong>. Please replace your temporary 6-digit PIN before entering your account.
+              </p>
+            </div>
+
+            <div className="p-4 rounded-2xl bg-blue-50 dark:bg-cyan-500/10 border border-blue-200 dark:border-cyan-500/30 text-sm sm:text-base text-blue-950 dark:text-cyan-200 space-y-1">
+              <p className="font-extrabold flex items-center gap-2">
+                <ShieldCheck className="w-5 h-5 shrink-0 text-primary dark:text-cyan-400" />
+                Extra Security Tip
+              </p>
+              <p className="font-medium leading-relaxed">
+                For extra security, we strongly advise changing your temporary PIN to a <strong>long password (12 or more characters)</strong> mixing words, numbers, or symbols that only you know.
               </p>
             </div>
 
             {authError && (
-              <div className="p-3 rounded-xl bg-red-50 dark:bg-red-500/10 border border-red-200 dark:border-red-500/30 text-[#B00020] dark:text-red-300 text-sm flex items-start gap-2">
-                <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
+              <div className="p-3.5 rounded-xl bg-red-50 dark:bg-red-500/10 border border-red-300 dark:border-red-500/40 text-red-700 dark:text-red-300 text-sm sm:text-base font-bold flex items-start gap-2">
+                <AlertCircle className="w-5 h-5 mt-0.5 shrink-0" />
                 <span>{authError}</span>
               </div>
             )}
 
-            <form onSubmit={handleChangeTempPin} className="space-y-4">
+            <form onSubmit={handleChangeTempPin} className="space-y-5">
               <div>
-                <label className="block text-sm font-bold text-[#111111] dark:text-slate-200 mb-1">
-                  New PIN / Password
+                <label className="block text-base font-extrabold text-[#111111] dark:text-slate-100 mb-1.5">
+                  New Long Password (or PIN)
                 </label>
-                <input
-                  type="password"
-                  required
-                  value={newPin}
-                  onChange={(e) => setNewPin(e.target.value)}
-                  className="input-field min-h-[48px]"
-                  placeholder="At least 6 characters"
-                />
+                <div className="relative">
+                  <input
+                    type={showPin ? 'text' : 'password'}
+                    required
+                    value={newPin}
+                    onChange={(e) => setNewPin(e.target.value)}
+                    className="input-field min-h-[52px] pr-12 text-base"
+                    placeholder="Recommended: 12+ characters"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPin((s) => !s)}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 min-w-[40px] min-h-[40px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                    aria-label={showPin ? 'Hide password' : 'Show password'}
+                  >
+                    {showPin ? <EyeOff className="w-5 h-5" /> : <Eye className="w-5 h-5" />}
+                  </button>
+                </div>
+                {newPin.length > 0 && (
+                  <div className="mt-2 space-y-1">
+                    <div className="h-2 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                      <div
+                        className={`h-full transition-all duration-200 ${
+                          newPin.length >= 12
+                            ? 'w-full bg-emerald-500'
+                            : newPin.length >= 8
+                              ? 'w-2/3 bg-blue-500'
+                              : newPin.length >= 6
+                                ? 'w-1/3 bg-amber-500'
+                                : 'w-1/6 bg-red-500'
+                        }`}
+                      />
+                    </div>
+                    <p
+                      className={`text-xs font-extrabold ${
+                        newPin.length >= 12
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : newPin.length >= 8
+                            ? 'text-blue-700 dark:text-blue-400'
+                            : newPin.length >= 6
+                              ? 'text-amber-700 dark:text-amber-400'
+                              : 'text-red-700 dark:text-red-400'
+                      }`}
+                    >
+                      {newPin.length >= 12
+                        ? 'Strong password (12+ characters)'
+                        : newPin.length >= 8
+                          ? 'Good — add a few more characters for extra strength'
+                          : newPin.length >= 6
+                            ? 'Basic PIN — we advise a longer password (12+ characters)'
+                            : 'Too short (minimum 6 characters)'}
+                    </p>
+                  </div>
+                )}
               </div>
               <div>
-                <label className="block text-sm font-bold text-[#111111] dark:text-slate-200 mb-1">
-                  Confirm New PIN / Password
+                <label className="block text-base font-extrabold text-[#111111] dark:text-slate-100 mb-1.5">
+                  Confirm New Password / PIN
                 </label>
                 <input
-                  type="password"
+                  type={showPin ? 'text' : 'password'}
                   required
                   value={confirmNewPin}
                   onChange={(e) => setConfirmNewPin(e.target.value)}
-                  className="input-field min-h-[48px]"
-                  placeholder="Repeat your new PIN"
+                  className="input-field min-h-[52px] text-base"
+                  placeholder="Repeat your new password"
                 />
               </div>
               <button
                 type="submit"
-                className="w-full min-h-[48px] bg-primary text-white font-bold rounded-xl shadow-sm hover:opacity-95 transition-opacity cursor-pointer"
+                className="w-full min-h-[52px] bg-primary text-white font-extrabold text-base rounded-xl shadow-sm hover:opacity-95 transition-opacity cursor-pointer"
               >
-                Save PIN &amp; Continue
+                Save Password &amp; Continue
               </button>
             </form>
           </div>

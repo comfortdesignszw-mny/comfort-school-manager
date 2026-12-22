@@ -704,13 +704,22 @@ function StudentModal({ onClose, initialData }: { onClose: () => void, initialDa
   };
 
   return (
-    <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4" onClick={onClose}>
-      <div className="bg-white dark:bg-slate-900 border dark:border-cyan-900/30 rounded-xl shadow-xl w-full max-w-2xl overflow-hidden flex flex-col max-h-[90vh]" onClick={e => e.stopPropagation()}>
-        <div className="flex items-center justify-between p-4 border-b border-gray-200 dark:border-cyan-900/40 bg-gray-50/50 dark:bg-slate-950/20">
-          <h3 className="font-bold text-lg text-gray-950 dark:text-gray-100">Add New Student</h3>
-          <button onClick={onClose} className="text-gray-400 hover:text-gray-600 dark:hover:text-cyan-400"><X className="w-5 h-5"/></button>
+    <div className="fixed inset-0 bg-black/60 z-[70] flex items-center justify-center p-2 sm:p-4 overflow-hidden backdrop-blur-xs" onClick={onClose}>
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-cyan-900/30 rounded-2xl shadow-2xl w-full max-w-2xl overflow-hidden flex flex-col max-h-[calc(100dvh-1.5rem)] sm:max-h-[calc(100dvh-2rem)]" onClick={e => e.stopPropagation()}>
+        <div className="shrink-0 flex items-center justify-between p-4 sm:p-5 border-b border-slate-200 dark:border-cyan-900/40 bg-slate-50 dark:bg-slate-950/60">
+          <h3 className="font-black text-xl text-[#111111] dark:text-white">
+            {initialData?.id ? 'Edit Student Record' : 'Add New Student'}
+          </h3>
+          <button
+            type="button"
+            onClick={onClose}
+            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+            aria-label="Close"
+          >
+            <X className="w-5 h-5" />
+          </button>
         </div>
-        <div className="p-6 overflow-y-auto">
+        <div className="flex-1 min-h-0 p-4 sm:p-6 overflow-y-auto">
           <form id="student-form" onSubmit={handleSave} className="space-y-8">
             {/* Personal Information */}
             <section className="space-y-4">
@@ -862,28 +871,34 @@ function StudentDetailsModal({ student, onClose, onEdit }: { student: Student, o
   const settings = getSettings();
   const classes = useLiveQuery(() => db.classes.toArray(), []) || [];
   const assignedClass = classes.find(c => c.id === student.schoolData.classId);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [shareFeedback, setShareFeedback] = useState('');
 
-  const handleDelete = async () => {
-    if (confirm('Are you sure you want to delete this student record?')) {
-      if (student.id) {
-        await db.students.delete(student.id);
-        onClose();
-      }
+  const handleConfirmDelete = async () => {
+    if (student.id) {
+      await db.students.delete(student.id);
+      onClose();
     }
   };
 
   const handleShare = async () => {
+    const summary = `Student Details:\nName: ${student.fullName}\nStudent ID: ${student.nationalId}\nClass: ${assignedClass?.name || 'Unassigned'}`;
     try {
       if (navigator.share) {
         await navigator.share({
           title: `Student: ${student.fullName}`,
-          text: `Student Details:\nName: ${student.fullName}\nStudent ID: ${student.nationalId}\nClass: ${assignedClass?.name || 'Unassigned'}`,
+          text: summary,
         });
+      } else if (navigator.clipboard) {
+        await navigator.clipboard.writeText(summary);
+        setShareFeedback('Student summary copied to clipboard.');
+        setTimeout(() => setShareFeedback(''), 3000);
       } else {
-        alert('Sharing is not supported on this browser.');
+        setShareFeedback('Sharing is not supported on this browser.');
+        setTimeout(() => setShareFeedback(''), 3000);
       }
-    } catch (err) {
-      console.log('Share failed', err);
+    } catch {
+      // user cancelled share
     }
   };
 
@@ -991,113 +1006,205 @@ function StudentDetailsModal({ student, onClose, onEdit }: { student: Student, o
   };
 
   return (
-    <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4" onClick={onClose}>
+    <div
+      className="fixed inset-0 bg-black/60 z-[70] flex items-center justify-center p-2 sm:p-4 overflow-hidden backdrop-blur-xs"
+      onClick={onClose}
+    >
       {/* Hidden ID Card for PDF Generation */}
       <div style={{ position: 'absolute', top: '-9999px', left: '-9999px', pointerEvents: 'none' }}>
         <StudentIDCard id={`student-id-card-${student.id || 'new'}`} student={{ ...student, schoolData: { ...student.schoolData, assignedClass: assignedClass?.name } }} />
       </div>
 
-      <div className="bg-white dark:bg-slate-900 border dark:border-cyan-900/30 rounded-xl shadow-xl w-full max-w-2xl overflow-hidden flex flex-col max-h-[90vh]" onClick={e => e.stopPropagation()}>
-        <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center p-6 border-b border-gray-200 dark:border-cyan-900/30 bg-gray-50/50 dark:bg-slate-950/20 relative gap-4">
-          <div className="flex gap-4 items-center pr-8 sm:pr-0 width-full">
-            <div className="w-16 h-16 bg-gray-200 dark:bg-slate-950/40 rounded-full flex items-center justify-center overflow-hidden shrink-0 border border-gray-300 dark:border-cyan-900/30">
-              {student.profilePhoto ? (
-                <img src={student.profilePhoto} alt="Profile" className="w-full h-full object-cover" />
-              ) : (
-                <span className="text-2xl text-gray-500 dark:text-cyan-300 font-bold">{student.fullName.charAt(0)}</span>
-              )}
+      <div
+        className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-cyan-900/30 rounded-2xl shadow-2xl w-full max-w-3xl overflow-hidden flex flex-col max-h-[calc(100dvh-1.5rem)] sm:max-h-[calc(100dvh-2rem)]"
+        onClick={e => e.stopPropagation()}
+      >
+        {/* Pinned Top Header — Always visible inside viewport */}
+        <div className="shrink-0 bg-slate-50 dark:bg-slate-950/80 border-b border-slate-200 dark:border-cyan-900/30 p-4 sm:p-5 space-y-4">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex gap-3 sm:gap-4 items-center min-w-0">
+              <div className="w-14 h-14 sm:w-16 sm:h-16 bg-slate-200 dark:bg-slate-800 rounded-2xl flex items-center justify-center overflow-hidden shrink-0 border border-slate-300 dark:border-cyan-900/40">
+                {student.profilePhoto ? (
+                  <img src={student.profilePhoto} alt={student.fullName} referrerPolicy="no-referrer" className="w-full h-full object-cover" />
+                ) : (
+                  <span className="text-2xl text-slate-600 dark:text-cyan-300 font-black">{student.fullName.charAt(0)}</span>
+                )}
+              </div>
+              <div className="min-w-0">
+                <h2 className="text-xl sm:text-2xl font-black text-[#111111] dark:text-white leading-tight truncate">
+                  {student.fullName}
+                </h2>
+                <p className="text-sm sm:text-base font-semibold text-slate-600 dark:text-cyan-200/70 mt-0.5 truncate">
+                  Student ID: {student.nationalId || 'N/A'}
+                </p>
+              </div>
             </div>
-            <div>
-              <h2 className="text-xl sm:text-2xl font-bold text-gray-950 dark:text-white leading-tight">{student.fullName}</h2>
-              <p className="text-sm text-gray-500 dark:text-cyan-100/50">Student ID: {student.nationalId || 'N/A'}</p>
+
+            <button
+              type="button"
+              onClick={onClose}
+              className="shrink-0 min-w-[44px] min-h-[44px] flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-800 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl transition-colors cursor-pointer shadow-xs"
+              aria-label="Close student card"
+              title="Close"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
+          {/* Dedicated Non-Overlapping Management Buttons Toolbar */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:flex md:flex-wrap items-center gap-2 pt-3 border-t border-slate-200 dark:border-slate-800">
+            <button
+              type="button"
+              onClick={onEdit}
+              className="min-h-[44px] px-3.5 py-2 flex items-center justify-center gap-2 text-sm font-bold text-white bg-primary hover:bg-primary/90 rounded-xl transition-colors cursor-pointer shadow-xs"
+            >
+              <Edit2 className="w-4 h-4 shrink-0" />
+              <span>Edit</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleShare}
+              className="min-h-[44px] px-3.5 py-2 flex items-center justify-center gap-2 text-sm font-bold text-[#111111] dark:text-slate-100 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-700 rounded-xl transition-colors cursor-pointer"
+            >
+              <Share2 className="w-4 h-4 shrink-0" />
+              <span>Share</span>
+            </button>
+            <button
+              type="button"
+              onClick={generateIDCard}
+              className="min-h-[44px] px-3.5 py-2 flex items-center justify-center gap-2 text-sm font-bold text-[#111111] dark:text-slate-100 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-700 rounded-xl transition-colors cursor-pointer"
+            >
+              <CreditCard className="w-4 h-4 shrink-0" />
+              <span>ID PDF</span>
+            </button>
+            <button
+              type="button"
+              onClick={generateIDCardImage}
+              className="min-h-[44px] px-3.5 py-2 flex items-center justify-center gap-2 text-sm font-bold text-[#111111] dark:text-slate-100 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-700 rounded-xl transition-colors cursor-pointer"
+            >
+              <ImageIcon className="w-4 h-4 shrink-0" />
+              <span>ID JPG</span>
+            </button>
+            <button
+              type="button"
+              onClick={generatePDF}
+              className="min-h-[44px] px-3.5 py-2 flex items-center justify-center gap-2 text-sm font-bold text-[#111111] dark:text-slate-100 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-700 rounded-xl transition-colors cursor-pointer"
+            >
+              <Download className="w-4 h-4 shrink-0" />
+              <span>Profile PDF</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setConfirmingDelete(true)}
+              className="min-h-[44px] px-3.5 py-2 flex items-center justify-center gap-2 text-sm font-bold text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 hover:bg-red-600 hover:text-white dark:hover:bg-red-600 border border-red-300 dark:border-red-800 rounded-xl transition-colors cursor-pointer"
+            >
+              <Trash2 className="w-4 h-4 shrink-0" />
+              <span>Delete</span>
+            </button>
+          </div>
+
+          {shareFeedback && (
+            <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-500/15 border border-emerald-200 dark:border-emerald-500/30 text-emerald-800 dark:text-emerald-300 text-sm font-semibold">
+              {shareFeedback}
             </div>
-          </div>
-          
-          <button onClick={onClose} className="absolute top-6 right-6 p-2 text-gray-400 hover:text-gray-600 dark:hover:text-cyan-400 bg-gray-200 dark:bg-slate-800 rounded-full transition-colors z-10 hover:bg-gray-300 shadow-sm cursor-pointer">
-            <X className="w-4 h-4"/>
-          </button>
-          
-          <div className="flex items-center gap-2 flex-wrap w-full sm:w-auto mt-4 sm:mt-0 pt-4 sm:pt-0 border-t sm:border-0 border-gray-200 dark:border-cyan-900/30">
-            <Tooltip content="Edit student details & assignments">
-              <button onClick={onEdit} className="p-2.5 sm:p-2 text-gray-700 dark:text-cyan-200 hover:text-primary dark:hover:text-cyan-400 bg-white sm:bg-gray-100 dark:bg-slate-800 border sm:border-none border-gray-200 dark:border-cyan-900/40 rounded-xl sm:rounded-full transition-all shadow-sm sm:shadow-none min-w-[44px] flex justify-center cursor-pointer" title="Edit Student">
-                <Edit2 className="w-5 h-5 sm:w-4 sm:h-4"/>
-              </button>
-            </Tooltip>
-            <Tooltip content="Copy student sharing text summary">
-              <button onClick={handleShare} className="p-2.5 sm:p-2 text-gray-700 dark:text-cyan-200 hover:text-primary dark:hover:text-cyan-400 bg-white sm:bg-gray-100 dark:bg-slate-800 border sm:border-none border-gray-200 dark:border-cyan-900/40 rounded-xl sm:rounded-full transition-all shadow-sm sm:shadow-none min-w-[44px] flex justify-center cursor-pointer" title="Share Student Record">
-                <Share2 className="w-5 h-5 sm:w-4 sm:h-4"/>
-              </button>
-            </Tooltip>
-            <Tooltip content="Download Printable ID Card (PDF)">
-              <button onClick={generateIDCard} className="p-2.5 sm:p-2 text-gray-700 dark:text-cyan-200 hover:text-primary dark:hover:text-cyan-400 bg-white sm:bg-gray-100 dark:bg-slate-800 border sm:border-none border-gray-200 dark:border-cyan-900/40 rounded-xl sm:rounded-full transition-all shadow-sm sm:shadow-none min-w-[44px] flex justify-center cursor-pointer" title="Download ID Card (PDF)">
-                <CreditCard className="w-5 h-5 sm:w-4 sm:h-4"/>
-              </button>
-            </Tooltip>
-            <Tooltip content="Download Printable ID Card (JPEG)">
-              <button onClick={generateIDCardImage} className="p-2.5 sm:p-2 text-gray-700 dark:text-cyan-200 hover:text-primary dark:hover:text-cyan-400 bg-white sm:bg-gray-100 dark:bg-slate-800 border sm:border-none border-gray-200 dark:border-cyan-900/40 rounded-xl sm:rounded-full transition-all shadow-sm sm:shadow-none min-w-[44px] flex justify-center cursor-pointer" title="Download ID Card (JPEG)">
-                <ImageIcon className="w-5 h-5 sm:w-4 sm:h-4"/>
-              </button>
-            </Tooltip>
-            <Tooltip content="Export full profile as PDF report">
-              <button onClick={generatePDF} className="p-2.5 sm:p-2 text-gray-700 dark:text-cyan-200 hover:text-primary dark:hover:text-cyan-400 bg-white sm:bg-gray-100 dark:bg-slate-800 border sm:border-none border-gray-200 dark:border-cyan-900/40 rounded-xl sm:rounded-full transition-all shadow-sm sm:shadow-none min-w-[44px] flex justify-center cursor-pointer" title="Download PDF">
-                <Download className="w-5 h-5 sm:w-4 sm:h-4"/>
-              </button>
-            </Tooltip>
-            <Tooltip content="Delete student record permanently">
-              <button onClick={handleDelete} className="p-2.5 sm:p-2 text-gray-700 dark:text-red-400 hover:text-red-650 bg-white sm:bg-gray-100 dark:bg-slate-800 hover:bg-red-50 sm:hover:bg-red-50 dark:hover:bg-red-950/50 border sm:border-none border-gray-200 dark:border-red-900/30 rounded-xl sm:rounded-full transition-all shadow-sm sm:shadow-none min-w-[44px] flex justify-center cursor-pointer" title="Delete Student">
-                <Trash2 className="w-5 h-5 sm:w-4 sm:h-4"/>
-              </button>
-            </Tooltip>
-          </div>
+          )}
+
+          {confirmingDelete && (
+            <div className="p-4 rounded-xl bg-red-50 dark:bg-red-950/60 border-2 border-red-500 space-y-3">
+              <p className="text-sm sm:text-base font-extrabold text-red-800 dark:text-red-200">
+                Permanently delete {student.fullName}&apos;s record? This action cannot be undone.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={handleConfirmDelete}
+                  className="min-h-[44px] px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-sm cursor-pointer"
+                >
+                  Yes, Delete Student
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmingDelete(false)}
+                  className="min-h-[44px] px-4 py-2 rounded-xl bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-[#111111] dark:text-slate-100 font-bold text-sm cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
         </div>
-        
-        <div className="p-6 overflow-y-auto space-y-8">
+
+        {/* Scrollable Details Body */}
+        <div className="flex-1 min-h-0 p-4 sm:p-6 overflow-y-auto space-y-8">
           <section>
-            <h3 className="text-sm font-semibold text-gray-950 dark:text-cyan-400 uppercase tracking-wider mb-4 border-b border-gray-200 dark:border-cyan-900/20 pb-2">Personal Information</h3>
-            <div className="grid grid-cols-2 gap-y-4 gap-x-8 text-sm">
-              <div><span className="block text-xs font-bold text-gray-400 dark:text-cyan-100/40 uppercase tracking-wider mb-1">Date of Birth</span><span className="font-semibold text-gray-955 dark:text-cyan-100/90">{student.dob}</span></div>
-              <div><span className="block text-xs font-bold text-gray-400 dark:text-cyan-100/40 uppercase tracking-wider mb-1">Gender</span><span className="font-semibold text-gray-955 dark:text-cyan-100/90">{student.gender}</span></div>
-              <div className="col-span-2"><span className="block text-xs font-bold text-gray-400 dark:text-cyan-100/40 uppercase tracking-wider mb-1">Physical Address</span><span className="font-semibold text-gray-955 dark:text-cyan-100/90">{student.physicalAddress}</span></div>
+            <h3 className="text-base font-black text-[#111111] dark:text-cyan-400 uppercase tracking-wide mb-4 border-b border-slate-200 dark:border-cyan-900/20 pb-2">
+              Personal Information
+            </h3>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-y-4 gap-x-8 text-base">
+              <div>
+                <span className="block text-xs font-bold text-slate-500 dark:text-cyan-100/50 uppercase tracking-wider mb-1">Date of Birth</span>
+                <span className="font-bold text-[#111111] dark:text-white">{student.dob}</span>
+              </div>
+              <div>
+                <span className="block text-xs font-bold text-slate-500 dark:text-cyan-100/50 uppercase tracking-wider mb-1">Gender</span>
+                <span className="font-bold text-[#111111] dark:text-white">{student.gender}</span>
+              </div>
+              <div className="sm:col-span-2">
+                <span className="block text-xs font-bold text-slate-500 dark:text-cyan-100/50 uppercase tracking-wider mb-1">Physical Address</span>
+                <span className="font-bold text-[#111111] dark:text-white">{student.physicalAddress}</span>
+              </div>
             </div>
           </section>
- 
+
           <section>
-            <h3 className="text-sm font-semibold text-gray-950 dark:text-cyan-400 uppercase tracking-wider mb-4 border-b border-gray-200 dark:border-cyan-900/20 pb-2">Guardian Data</h3>
+            <h3 className="text-base font-black text-[#111111] dark:text-cyan-400 uppercase tracking-wide mb-4 border-b border-slate-200 dark:border-cyan-900/20 pb-2">
+              Guardian Data
+            </h3>
             {student.guardianData.length === 0 ? (
-              <p className="text-sm text-gray-550 dark:text-cyan-200/40 italic">No guardians recorded.</p>
+              <p className="text-base text-slate-500 dark:text-cyan-200/50 italic">No guardians recorded.</p>
             ) : (
               <div className="space-y-4">
                 {student.guardianData.map((g, i) => (
-                  <div key={i} className="bg-gray-50 dark:bg-slate-950/20 border border-gray-150 dark:border-cyan-900/20 p-4 rounded-lg flex flex-col gap-1 text-sm">
-                    <div className="flex justify-between font-bold text-gray-900 dark:text-white">
+                  <div key={i} className="bg-slate-50 dark:bg-slate-950/40 border border-slate-200 dark:border-cyan-900/25 p-4 rounded-xl flex flex-col gap-2 text-base">
+                    <div className="flex flex-wrap items-center justify-between gap-2 font-black text-[#111111] dark:text-white">
                       <span>{g.name}</span>
-                      <span className="text-primary dark:text-cyan-400 text-xs px-2.5 py-0.5 rounded-full bg-primary/5 dark:bg-cyan-500/10 font-bold uppercase">{g.relation}</span>
+                      <span className="text-primary dark:text-cyan-400 text-xs px-3 py-1 rounded-full bg-primary/10 dark:bg-cyan-500/15 font-bold uppercase">
+                        {g.relation}
+                      </span>
                     </div>
-                    <div className="text-gray-650 dark:text-cyan-100/70 mt-1 font-medium"><span className="text-xs text-gray-400 dark:text-cyan-200/40 font-bold block uppercase">Phone Contact</span>{g.contact}</div>
-                    <div className="text-gray-650 dark:text-cyan-100/70 mt-1 font-medium"><span className="text-xs text-gray-400 dark:text-cyan-200/40 font-bold block uppercase font-medium">Residence Address</span>{g.address}</div>
+                    <div className="text-slate-700 dark:text-cyan-100/80 font-semibold">
+                      <span className="text-xs text-slate-500 dark:text-cyan-200/50 font-bold block uppercase">Phone Contact</span>
+                      {g.contact}
+                    </div>
+                    <div className="text-slate-700 dark:text-cyan-100/80 font-semibold">
+                      <span className="text-xs text-slate-500 dark:text-cyan-200/50 font-bold block uppercase">Residence Address</span>
+                      {g.address}
+                    </div>
                   </div>
                 ))}
               </div>
             )}
           </section>
- 
+
           <section>
-            <h3 className="text-sm font-semibold text-gray-955 dark:text-cyan-400 uppercase tracking-wider mb-4 border-b border-gray-200 dark:border-cyan-900/20 pb-2">School Data</h3>
-            <div className="text-sm space-y-4">
-              <div className="bg-gray-50 dark:bg-slate-950/20 border border-gray-150 dark:border-cyan-900/20 p-4 rounded-lg">
-                <span className="text-xs font-bold text-gray-400 dark:text-cyan-200/40 uppercase tracking-wider block mb-1">Assigned Class</span>
-                <span className="font-bold text-base text-gray-950 dark:text-white">{assignedClass?.name || 'Not Assigned'}</span>
+            <h3 className="text-base font-black text-[#111111] dark:text-cyan-400 uppercase tracking-wide mb-4 border-b border-slate-200 dark:border-cyan-900/20 pb-2">
+              School Data
+            </h3>
+            <div className="text-base space-y-4">
+              <div className="bg-slate-50 dark:bg-slate-950/40 border border-slate-200 dark:border-cyan-900/25 p-4 rounded-xl">
+                <span className="text-xs font-bold text-slate-500 dark:text-cyan-200/50 uppercase tracking-wider block mb-1">Assigned Class</span>
+                <span className="font-black text-lg text-[#111111] dark:text-white">{assignedClass?.name || 'Not Assigned'}</span>
               </div>
-              
+
               {settings.systemMode === 'Secondary' && (
                 <div>
-                  <span className="block text-xs font-bold text-gray-400 dark:text-cyan-200/40 uppercase tracking-wider mb-2">Assigned Subjects</span>
+                  <span className="block text-xs font-bold text-slate-500 dark:text-cyan-200/50 uppercase tracking-wider mb-2">Assigned Subjects</span>
                   {(!student.schoolData?.assignedSubjects || student.schoolData.assignedSubjects.length === 0) ? (
-                    <span className="text-gray-400 dark:text-cyan-200/40 italic font-medium">No subjects assigned yet.</span>
+                    <span className="text-slate-500 dark:text-cyan-200/50 italic font-medium">No subjects assigned yet.</span>
                   ) : (
-                    <div className="flex flex-wrap gap-1.5 mt-1">
+                    <div className="flex flex-wrap gap-2 mt-1">
                       {student.schoolData.assignedSubjects.map(subj => (
-                        <span key={subj} className="bg-primary/5 dark:bg-cyan-500/10 text-primary dark:text-cyan-400 border border-primary/20 dark:border-cyan-500/20 px-2.5 py-1 rounded-md text-xs font-bold">
+                        <span key={subj} className="bg-primary/10 dark:bg-cyan-500/15 text-primary dark:text-cyan-300 border border-primary/20 dark:border-cyan-500/30 px-3 py-1.5 rounded-lg text-sm font-bold">
                           {subj}
                         </span>
                       ))}
