@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db, getSettings } from '../db';
-import { Plus, X, Trash2, Edit2, BookOpen, User, CreditCard, BarChart2, Award, Sparkles } from 'lucide-react';
+import { Plus, X, Trash2, Edit2, BookOpen, User, CreditCard, BarChart2, Award, UserPlus } from 'lucide-react';
 import type { Class, Student } from '../types';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, ResponsiveContainer, Legend } from 'recharts';
 import Tooltip from '../components/Tooltip';
@@ -279,8 +279,8 @@ export default function Classes() {
                 onClick={handleSeedDemoData}
                 className="bg-primary/10 hover:bg-primary/20 text-primary dark:text-cyan-400 px-4 py-1.5 rounded-lg text-xs font-bold border border-primary/20 flex items-center gap-1.5 tracking-wide transition-all cursor-pointer"
               >
-                <Sparkles className="w-3.5 h-3.5" />
-                {isSeeding ? 'Generating...' : '⚡ Seed Demo Students & Marks'}
+                <UserPlus className="w-3.5 h-3.5" />
+                {isSeeding ? 'Loading...' : 'Add Sample Students & Marks'}
               </button>
             )}
           </div>

@@ -1,12 +1,68 @@
+export type SchoolLevel = 'ECD' | 'Primary' | 'Secondary' | 'Tertiary' | 'Combined';
+export type SchoolOwnership = 'Government' | 'Council' | 'Mission' | 'Private' | 'Other';
+export type SchoolStatus = 'Pending' | 'Approved' | 'Suspended';
+
+export interface School {
+  id: string;
+  name: string;
+  motto: string;
+  logo: string;
+  phone: string;
+  email: string;
+  website?: string;
+  level: SchoolLevel;
+  ownership: SchoolOwnership;
+  status: SchoolStatus;
+  currency: string;
+  address: string;
+  createdAt: string;
+}
+
+export type UserRole = 
+  | 'PlatformOwner' 
+  | 'TenantAdmin' 
+  | 'HeadTeacher' 
+  | 'Teacher' 
+  | 'Bursar' 
+  | 'Admissions' 
+  | 'Student' 
+  | 'Parent';
+
+export interface UserAccount {
+  id: string;
+  schoolId?: string;
+  username: string;
+  pinHash: string;
+  mustChangePin: boolean;
+  role: UserRole;
+  fullName: string;
+  email?: string;
+  phone?: string;
+  linkedStudentIds?: number[];
+  assignedClassIds?: number[];
+}
+
+export interface UserSession {
+  userId: string;
+  schoolId?: string;
+  username: string;
+  role: UserRole;
+  fullName: string;
+  token: string;
+  expiresAt: number;
+}
+
 export interface Guardian {
   name: string;
   relation: string;
   contact: string;
   address: string;
+  userId?: string;
 }
 
 export interface Student {
   id?: number;
+  schoolId?: string;
   profilePhoto?: string;
   fullName: string;
   dob: string;
@@ -19,14 +75,17 @@ export interface Student {
     assignedTeachers?: string[];
     assignedSubjects?: string[];
     marks?: { [subjectName: string]: number };
+    attendanceStatus?: 'Present' | 'Absent' | 'Late';
   };
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface Class {
   id?: number;
+  schoolId?: string;
   name: string;
   teacherId?: number;
-  // Based on primary/secondary/tertiary mode
   assignedTeacherName?: string;
   subjectTeachers?: { subject: string; teacherName: string }[];
   courses?: { code: string; title: string; lecturer: string; credits: number }[];
@@ -34,6 +93,7 @@ export interface Class {
 
 export interface FeeTransaction {
   id?: number;
+  schoolId?: string;
   studentId: number;
   studentName: string;
   termOrMonth: string;
@@ -43,8 +103,25 @@ export interface FeeTransaction {
   status: 'Paid' | 'Unpaid' | 'Partial';
 }
 
+export interface PaymentProof {
+  id?: number;
+  schoolId?: string;
+  studentId: number;
+  studentName: string;
+  amount: number;
+  method: 'EcoCash' | 'BankTransfer' | 'Cash';
+  reference: string;
+  slipImage?: string;
+  status: 'Pending' | 'Verified' | 'Rejected';
+  rejectReason?: string;
+  date: string;
+  submittedBy: string;
+  verifiedBy?: string;
+}
+
 export interface Notice {
   id?: number;
+  schoolId?: string;
   date: string;
   author: string;
   title: string;
@@ -52,7 +129,44 @@ export interface Notice {
   audience: 'All' | 'Parents' | 'Teachers' | 'Students';
 }
 
+export interface Staff {
+  id?: number;
+  schoolId?: string;
+  fullName: string;
+  title: string; 
+  contact?: string;
+  email?: string;
+  status: 'Active' | 'Inactive';
+}
+
+export interface Attendance {
+  id?: number;
+  schoolId?: string;
+  date: string; 
+  studentId: number;
+  status: 'Present' | 'Absent' | 'Late';
+}
+
+export interface CalendarEvent {
+  id?: number;
+  schoolId?: string;
+  title: string;
+  date: string;
+  type: 'exam' | 'event' | 'deadline';
+}
+
+export interface AuditLog {
+  id?: number;
+  timestamp: string;
+  actorId: string;
+  actorName: string;
+  schoolId?: string;
+  action: string;
+  details: string;
+}
+
 export interface AppSettings {
+  schoolId?: string;
   schoolName: string;
   schoolLogo: string;
   schoolMotto: string;
@@ -61,28 +175,5 @@ export interface AppSettings {
   schoolAddress: string;
   systemMode: 'Primary' | 'Secondary' | 'Tertiary';
   themeColor: string;
+  currency: string;
 }
-
-export interface Staff {
-  id?: number;
-  fullName: string;
-  title: string; // e.g. 'Teacher', 'Lecturer', 'Principal', etc.
-  contact?: string;
-  email?: string;
-  status: 'Active' | 'Inactive';
-}
-
-export interface Attendance {
-  id?: number;
-  date: string; // YYYY-MM-DD
-  studentId: number;
-  status: 'Present' | 'Absent' | 'Late';
-}
-
-export interface CalendarEvent {
-  id?: number;
-  title: string;
-  date: string; // YYYY-MM-DD
-  type: 'exam' | 'event' | 'deadline';
-}
-

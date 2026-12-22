@@ -10,7 +10,7 @@ import {
   Trash2, 
   AlertCircle, 
   BookOpen, 
-  Sparkles, 
+  CalendarPlus, 
   X,
   CreditCard,
   Volume2,
@@ -257,8 +257,8 @@ export default function DashboardCalendar() {
                 className="px-3 py-1.5 bg-primary/15 hover:bg-primary/20 text-primary text-[10px] font-bold uppercase rounded border border-primary/25 cursor-pointer flex items-center gap-1 transition-all"
                 title="Populate current month with standard scheduled curriculum"
               >
-                <Sparkles className="w-3 h-3" />
-                {isSeeding ? 'Seeding...' : 'Seed Calendar'}
+                <CalendarPlus className="w-3.5 h-3.5" />
+                {isSeeding ? 'Loading...' : 'Add Sample Dates'}
               </button>
             )}
           </div>

@@ -16,18 +16,25 @@ console.error = (...args) => {
   originalConsoleError(...args);
 };
 
-// Register the service worker for full offline support
-const updateSW = registerSW({
-  onNeedRefresh() {
-    // Optionally trigger a UI to refresh the app on new updates
-    if (confirm('New content available. Reload?')) {
-      updateSW(true);
+// Register the service worker only in production; clear stale dev service workers
+if (import.meta.env.PROD) {
+  const updateSW = registerSW({
+    onNeedRefresh() {
+      if (confirm('New content available. Reload?')) {
+        updateSW(true);
+      }
+    },
+    onOfflineReady() {
+      console.log('App is ready to work offline');
+    },
+  });
+} else if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.getRegistrations().then((registrations) => {
+    for (const registration of registrations) {
+      registration.unregister();
     }
-  },
-  onOfflineReady() {
-    console.log('App is ready to work offline');
-  },
-});
+  });
+}
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

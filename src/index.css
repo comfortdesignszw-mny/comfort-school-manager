@@ -1,11 +1,15 @@
 @import "tailwindcss";
 
+@custom-variant dark (&:where(.dark, .dark *));
+
 @theme {
   --color-primary: var(--primary-color);
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
 }
 
 :root {
   --primary-color: #0056b3;
+  color-scheme: light;
 }
 
 .dark {
@@ -13,172 +17,156 @@
 }
 
 /* ==========================================================================
-   LIGHT MODE CONTRASTS (Perfectly dark text on white/light backgrounds)
+   LIGHT MODE — Pure white backgrounds with crisp near-black (#111111) text
    ========================================================================== */
+html,
 body {
-  @apply bg-gray-50 text-gray-950 transition-colors duration-300;
+  font-family: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  background-color: #ffffff;
+  color: #111111;
+  transition: background-color 0.2s ease, color 0.2s ease;
 }
 
-/* Ensure text headers and copy in light mode are crisp black/slate */
-.text-gray-955, .text-gray-950, .text-gray-900 {
-  color: #020617 !important; /* solid deep slate-950 */
-}
-.text-gray-850, .text-gray-800, .text-gray-750, .text-gray-700 {
-  color: #0f172a !important; /* solid deep slate-900 */
-}
-.text-gray-650, .text-gray-600 {
-  color: #334155 !important; /* dark slate-700 */
-}
-.text-gray-550, .text-gray-500 {
-  color: #475569 !important; /* slate-600 */
-}
-.text-gray-400 {
-  color: #64748b !important; /* slate-500 */
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
 }
 
 .glass-card {
-  @apply bg-white p-6 rounded-xl border border-gray-200 shadow-sm transition-all duration-300 relative text-gray-950;
+  @apply bg-white p-6 rounded-xl border border-slate-200 shadow-xs transition-all duration-200 relative text-[#111111];
+}
+
+.glass-card:hover {
+  @apply border-slate-300 shadow-sm;
 }
 
 .input-field {
-  @apply w-full px-3 py-2 border border-gray-300 rounded-md focus:ring-primary focus:border-primary bg-white text-gray-950 transition-colors font-medium;
+  @apply w-full px-3.5 py-2.5 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-primary bg-white text-[#111111] placeholder:text-slate-400 transition-colors font-medium;
 }
 
 .table-container {
-  @apply bg-white border border-gray-200 rounded-xl overflow-hidden flex-1 flex flex-col shadow-sm transition-colors;
+  @apply bg-white border border-slate-200 rounded-xl overflow-hidden flex-1 flex flex-col shadow-xs transition-colors text-[#111111];
 }
 
 .table-header {
-  @apply bg-gray-50 text-gray-800 border-b border-gray-200 transition-colors font-bold;
+  @apply bg-white text-slate-900 border-b border-slate-200 transition-colors font-bold;
 }
 
 .table-row {
-  @apply hover:bg-gray-100/65 transition-colors border-b border-gray-100 last:border-0;
+  @apply bg-white hover:bg-slate-50 transition-colors border-b border-slate-200 last:border-0 text-[#111111];
 }
 
 /* ==========================================================================
-   DARK MODE CONTRASTS (Highly legible light text with dynamic theme-color accenting)
+   DARK MODE — Deep slate surfaces with high-contrast legible light text
    ========================================================================== */
+.dark html,
 .dark body {
-  @apply bg-slate-950 text-slate-100;
+  background-color: #020617;
+  color: #f8fafc;
 }
 
-/* Force all dark mode headers, titles and values to be brilliantly pure bright white */
-.dark .text-gray-955,
-.dark .text-gray-950,
-.dark .text-gray-900,
-.dark .text-gray-850,
-.dark .text-gray-800,
-.dark .text-gray-750,
-.dark .text-gray-700,
-.dark h1,
-.dark h2,
-.dark h3,
-.dark h4,
-.dark h5,
-.dark h6,
-.dark .table-row td.font-bold {
-  color: #ffffff !important;
-}
-
-/* Force all secondary copy and middle-contrast text in dark mode to be ultra high-contrast slate-100 */
-.dark .text-gray-650,
-.dark .text-gray-600,
-.dark span.font-medium,
-.dark .table-row td,
-.dark select,
-.dark option {
-  color: #f1f5f9 !important; /* clear Slate-100 */
-}
-
-/* Subtitles, labels, and placeholders in dark mode map to high-contrast slate-300 */
-.dark .text-gray-550,
-.dark .text-gray-500,
-.dark .text-gray-440,
-.dark .text-gray-400,
-.dark .text-gray-300,
-.dark p,
-.dark label,
-.dark span.text-xs {
-  color: #cbd5e1 !important; /* rich legible Slate-300 */
-}
-
-/* Highlight primary elements using settings.themeColor */
-.dark .text-primary,
-.dark .text-cyan-400,
-.dark button.text-primary {
-  color: var(--primary-color) !important;
-  filter: saturate(1.5) brightness(1.35); /* Enhance saturate & glow */
-}
-
-/* Soft containers in dark mode must be dark slate, never transparent/dark gray overlays */
-.dark .bg-gray-50,
-.dark .bg-gray-100,
-.dark .bg-gray-150,
-.dark .bg-gray-200,
-.dark .bg-slate-50,
-.dark .bg-slate-100,
-.dark .bg-gray-50\/50,
-.dark .bg-gray-50\/55,
-.dark .bg-slate-50\/30,
-.dark .bg-slate-800\/30,
-.dark .bg-slate-950\/20 {
-  background-color: #0f172a !important; /* solid space slate-900 */
-  border-color: rgba(6, 182, 212, 0.25) !important;
-}
-
-/* General containers & popups styling */
 .dark .glass-card {
-  background-color: rgba(15, 23, 42, 0.85) !important;
-  backdrop-filter: blur(12px);
-  border: 1px solid rgba(255, 255, 255, 0.08) !important;
+  background-color: #0f172a;
+  border-color: #1e293b;
+  color: #f8fafc;
+  box-shadow: 0 4px 20px -4px rgba(0, 0, 0, 0.45);
 }
 
-/* Make containers with active elements glow with the system's custom themeColor accent! */
 .dark .glass-card:hover {
-  border-color: var(--primary-color) !important;
-  box-shadow: 0 8px 30px -4px rgba(0, 0, 0, 0.6), 0 0 12px 1px var(--primary-color) !important;
+  border-color: #334155;
+  box-shadow: 0 8px 28px -6px rgba(0, 0, 0, 0.6);
 }
 
-/* Polish inputs and selects inside overlays */
 .dark .input-field,
 .dark select.input-field,
 .dark textarea.input-field {
-  background-color: #020617 !important; /* pitch black contrast slate-950 */
-  border: 1px solid var(--primary-color) !important;
-  color: #ffffff !important;
+  background-color: #020617;
+  border-color: #334155;
+  color: #f8fafc;
+}
+
+.dark .input-field::placeholder,
+.dark textarea.input-field::placeholder {
+  color: #64748b;
 }
 
 .dark .input-field:focus {
-  box-shadow: 0 0 0 2px var(--primary-color) !important;
+  border-color: var(--primary-color);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary-color) 35%, transparent);
 }
 
-/* ENHANCE THE SYSTEM'S STUDENT DIRECTORY & MODALS TO ADOPT SYSTEM THEME-COLOR */
 .dark .table-container {
-  background-color: rgba(15, 23, 42, 0.95) !important;
-  border: 1.5px solid var(--primary-color) !important;
-  box-shadow: 0 15px 35px -10px rgba(0,0,0,0.6), 0 0 15px -3px var(--primary-color) !important;
+  background-color: #0f172a;
+  border-color: #1e293b;
+  color: #f8fafc;
+  box-shadow: 0 4px 20px -4px rgba(0, 0, 0, 0.45);
 }
 
 .dark .table-header {
-  background-color: #020617 !important;
-  border-bottom: 2px solid var(--primary-color) !important;
+  background-color: #020617;
+  color: #f8fafc;
+  border-bottom-color: #1e293b;
 }
 
 .dark .table-row {
-  @apply hover:bg-slate-800/80 transition-colors border-b border-slate-800;
+  background-color: #0f172a;
+  border-bottom-color: #1e293b;
+  color: #e2e8f0;
 }
 
-/* Details and forms overlays - apply bright accent bordering of the system themeColor */
-.dark .fixed > div.bg-white.dark\:bg-slate-900 {
-  background-color: #0f172a !important;
-  border: 2px solid var(--primary-color) !important;
-  box-shadow: 0 25px 60px -15px rgba(0, 0, 0, 0.8), 0 0 25px 1px var(--primary-color) !important;
+.dark .table-row:hover {
+  background-color: #1e293b;
 }
 
-.dark .fixed > div.bg-white.dark\:bg-slate-900 h2,
-.dark .fixed > div.bg-white.dark\:bg-slate-900 h3 {
-  color: #ffffff !important;
+/* Ensure legacy views using text-gray-* stay crisp in dark mode
+   without overriding white text on colored buttons, badges, or hero banners */
+.dark .text-gray-950,
+.dark .text-gray-900,
+.dark .text-gray-800 {
+  color: #f8fafc;
+}
+
+.dark .text-gray-700,
+.dark .text-gray-600 {
+  color: #e2e8f0;
+}
+
+.dark .text-gray-500,
+.dark .text-gray-400 {
+  color: #94a3b8;
+}
+
+.dark .bg-gray-50,
+.dark .bg-gray-100 {
+  background-color: #1e293b;
+}
+
+/* Enforce crisp dark text in light mode on neutral gray utility classes */
+:root:not(.dark) .text-gray-950,
+:root:not(.dark) .text-gray-900 {
+  color: #111111;
+}
+
+:root:not(.dark) .text-gray-800,
+:root:not(.dark) .text-gray-700 {
+  color: #1e293b;
+}
+
+:root:not(.dark) .text-gray-600 {
+  color: #334155;
+}
+
+:root:not(.dark) .text-gray-500 {
+  color: #475569;
+}
+
+.dark select option {
+  background-color: #0f172a;
+  color: #f8fafc;
 }
 
 @keyframes shake {
@@ -188,17 +176,18 @@ body {
 }
 
 @keyframes slideInFade {
-  from { opacity: 0; transform: translateY(12px); }
+  from { opacity: 0; transform: translateY(10px); }
   to { opacity: 1; transform: translateY(0); }
 }
 
 .animate-view-enter {
-  animation: slideInFade 0.3s ease-out forwards;
+  animation: slideInFade 0.25s ease-out forwards;
 }
 
 @media print {
   body {
     background-color: white !important;
+    color: #111111 !important;
   }
   .print\:hidden {
     display: none !important;
@@ -211,9 +200,7 @@ body {
     width: 100% !important;
   }
   @page {
-    size: auto;   /* auto is the initial value */
+    size: auto;
     margin: 10mm;
   }
 }
-
-
