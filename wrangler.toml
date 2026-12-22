@@ -21,7 +21,7 @@ not_found_handling = "single-page-application"
 [[d1_databases]]
 binding = "DB"
 database_name = "comfort-school-manager"
-database_id = "name = "comfort-school-manager"
+database_id = "b6b59774-df28-4f8d-af9c-4a4da67b88f7"
 main = "worker/index.ts"
 compatibility_date = "2026-01-01"
 
