@@ -77,6 +77,22 @@ export class SchoolDatabase extends Dexie {
       assignments: '++id, schoolId, classId, subject, teacherId, dueDate',
       assignmentSubmissions: '++id, schoolId, assignmentId, studentId, classId, [assignmentId+studentId]',
     });
+    this.version(4).stores({
+      schools: 'id, name, status, level',
+      users: 'id, schoolId, username, role',
+      students: '++id, schoolId, fullName, nationalId, schoolData.classId',
+      classes: '++id, schoolId, name',
+      fees: '++id, schoolId, studentId, termOrMonth, status, date, reversalStatus',
+      paymentProofs: '++id, schoolId, studentId, status, date',
+      notices: '++id, schoolId, date, audience',
+      staff: '++id, schoolId, fullName, title',
+      attendance: '++id, schoolId, [date+studentId], date, studentId, status',
+      calendarEvents: '++id, schoolId, date, type',
+      auditLogs: '++id, schoolId, timestamp, action',
+      syncQueue: 'id, type, schoolId, createdAt',
+      assignments: '++id, syncId, schoolId, classId, subject, teacherId, dueDate, updatedAt',
+      assignmentSubmissions: '++id, syncId, schoolId, assignmentId, assignmentSyncId, studentId, classId, [assignmentId+studentId], updatedAt',
+    });
   }
 }
 

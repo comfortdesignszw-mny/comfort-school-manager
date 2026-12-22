@@ -474,6 +474,43 @@ async function ensureCoreSchema(db: D1Database): Promise<void> {
       FOREIGN KEY (school_id) REFERENCES schools(id) ON DELETE SET NULL,
       FOREIGN KEY (actor_id) REFERENCES users(id) ON DELETE SET NULL
     )`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS assignments (
+      id TEXT PRIMARY KEY,
+      school_id TEXT NOT NULL,
+      class_id INTEGER NOT NULL,
+      subject TEXT NOT NULL,
+      title TEXT NOT NULL,
+      instructions TEXT NOT NULL DEFAULT '',
+      due_date TEXT NOT NULL,
+      max_score REAL NOT NULL DEFAULT 100,
+      teacher_id TEXT NOT NULL,
+      teacher_name TEXT NOT NULL,
+      attachments_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      deleted_at TEXT
+    )`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS assignment_submissions (
+      id TEXT PRIMARY KEY,
+      school_id TEXT NOT NULL,
+      assignment_sync_id TEXT NOT NULL,
+      class_id INTEGER NOT NULL,
+      student_id INTEGER NOT NULL,
+      student_user_id TEXT,
+      student_name TEXT NOT NULL,
+      answer_text TEXT NOT NULL DEFAULT '',
+      attachments_json TEXT NOT NULL DEFAULT '[]',
+      submitted_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      score REAL,
+      max_score REAL,
+      grade TEXT,
+      feedback TEXT,
+      graded_by TEXT,
+      graded_at TEXT,
+      updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      deleted_at TEXT,
+      UNIQUE(school_id, assignment_sync_id, student_id)
+    )`),
   ]);
 
   // Upgrade any pre-existing older tables by adding missing columns non-destructively
@@ -507,6 +544,14 @@ async function ensureCoreSchema(db: D1Database): Promise<void> {
     await db.prepare(`CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_token_hash_auto ON user_sessions(token_hash) WHERE token_hash IS NOT NULL`).run();
   } catch (idxErr) {
     console.error("Session token index check skipped:", idxErr);
+  }
+  try {
+    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_assignments_school_class_updated ON assignments(school_id, class_id, updated_at)`).run();
+    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_submissions_school_class_updated ON assignment_submissions(school_id, class_id, updated_at)`).run();
+    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_submissions_assignment_student ON assignment_submissions(assignment_sync_id, student_id)`).run();
+    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_submissions_student_updated ON assignment_submissions(school_id, student_id, updated_at)`).run();
+  } catch (idxErr) {
+    console.error("Assignment index check skipped:", idxErr);
   }
 
   schemaReady = true;
@@ -1614,6 +1659,460 @@ export default {
           .all();
 
         return Response.json({ students: results });
+      }
+
+      // -------------------------------------------------------------
+      // ASSIGNMENTS & PRIVATE SUBMISSIONS (Fast Delta Sync + RBAC)
+      // -------------------------------------------------------------
+      const ASSIGNMENT_WRITE_ROLES = new Set([
+        "TenantAdmin",
+        "HeadTeacher",
+        "Teacher",
+        "PlatformOwner",
+      ]);
+
+      const calcServerGrade = (pct: number) => {
+        if (pct >= 80) return "A";
+        if (pct >= 70) return "B";
+        if (pct >= 60) return "C";
+        if (pct >= 50) return "D";
+        return "F";
+      };
+
+      const safeParseAttachments = (raw: unknown) => {
+        if (typeof raw !== "string") return [];
+        try {
+          const parsed = JSON.parse(raw);
+          return Array.isArray(parsed) ? parsed : [];
+        } catch {
+          return [];
+        }
+      };
+
+      // GET /api/assignments?classId=...&since=...
+      if (url.pathname === "/api/assignments" && request.method === "GET") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session || !session.active_school_id) {
+          return Response.json({ error: "Unauthorized" }, { status: 401 });
+        }
+
+        const schoolId = session.active_school_id;
+        const classIdParam = url.searchParams.get("classId");
+        const since = url.searchParams.get("since") || "";
+        const serverTime = nowIso();
+
+        const conditions: string[] = ["school_id = ?"];
+        const bindings: unknown[] = [schoolId];
+
+        if (classIdParam && /^\d+$/.test(classIdParam)) {
+          conditions.push("class_id = ?");
+          bindings.push(Number(classIdParam));
+        }
+        if (since) {
+          conditions.push("updated_at > ?");
+          bindings.push(since);
+        } else {
+          conditions.push("deleted_at IS NULL");
+        }
+
+        const { results } = await env.DB.prepare(
+          `SELECT id, school_id, class_id, subject, title, instructions, due_date,
+                  max_score, teacher_id, teacher_name, attachments_json,
+                  created_at, updated_at, deleted_at
+           FROM assignments
+           WHERE ${conditions.join(" AND ")}
+           ORDER BY updated_at ASC
+           LIMIT 200`
+        )
+          .bind(...bindings)
+          .all<Record<string, unknown>>();
+
+        return Response.json({
+          serverTime,
+          assignments: results.map((r) => ({
+            syncId: r.id,
+            schoolId: r.school_id,
+            classId: Number(r.class_id),
+            subject: r.subject,
+            title: r.title,
+            instructions: r.instructions || "",
+            dueDate: r.due_date,
+            maxScore: Number(r.max_score) || 100,
+            teacherId: r.teacher_id,
+            teacherName: r.teacher_name,
+            attachments: safeParseAttachments(r.attachments_json),
+            createdAt: r.created_at,
+            updatedAt: r.updated_at,
+            deletedAt: r.deleted_at || undefined,
+          })),
+        });
+      }
+
+      // POST /api/assignments (Teacher/Admin upsert batch assignment for a class)
+      if (url.pathname === "/api/assignments" && request.method === "POST") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session || !session.active_school_id) {
+          return Response.json({ error: "Unauthorized" }, { status: 401 });
+        }
+        if (!ASSIGNMENT_WRITE_ROLES.has(session.role)) {
+          return Response.json({ error: "Only teachers and administrators can publish assignments." }, { status: 403 });
+        }
+
+        const body = await readJson<{
+          syncId?: string;
+          classId?: number;
+          subject?: string;
+          title?: string;
+          instructions?: string;
+          dueDate?: string;
+          maxScore?: number;
+          teacherName?: string;
+          attachments?: unknown[];
+          createdAt?: string;
+        }>(request);
+
+        if (!body?.classId || !body.title?.trim() || !body.subject?.trim()) {
+          return Response.json({ error: "Class, subject, and assignment title are required." }, { status: 400 });
+        }
+
+        const syncId = body.syncId?.trim() || `asg-${crypto.randomUUID()}`;
+        const schoolId = session.active_school_id;
+        const ts = nowIso();
+        const createdAt = body.createdAt || ts;
+        const maxScore = Math.max(1, Number(body.maxScore) || 100);
+        const attachmentsJson = JSON.stringify(Array.isArray(body.attachments) ? body.attachments : []);
+
+        if (attachmentsJson.length > 16_000_000) {
+          return Response.json({ error: "Attachments exceed the maximum allowed size." }, { status: 413 });
+        }
+
+        await env.DB.prepare(
+          `INSERT INTO assignments (
+             id, school_id, class_id, subject, title, instructions, due_date,
+             max_score, teacher_id, teacher_name, attachments_json, created_at, updated_at, deleted_at
+           )
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+           ON CONFLICT(id) DO UPDATE SET
+             class_id = excluded.class_id,
+             subject = excluded.subject,
+             title = excluded.title,
+             instructions = excluded.instructions,
+             due_date = excluded.due_date,
+             max_score = excluded.max_score,
+             attachments_json = excluded.attachments_json,
+             updated_at = excluded.updated_at,
+             deleted_at = NULL
+           WHERE assignments.school_id = excluded.school_id`
+        )
+          .bind(
+            syncId,
+            schoolId,
+            Number(body.classId),
+            body.subject.trim(),
+            body.title.trim(),
+            (body.instructions || "").trim(),
+            body.dueDate || ts.slice(0, 10),
+            maxScore,
+            session.user_id,
+            body.teacherName?.trim() || session.full_name,
+            attachmentsJson,
+            createdAt,
+            ts
+          )
+          .run();
+
+        await writeAudit(env, {
+          schoolId,
+          actorId: session.user_id,
+          actorName: session.full_name,
+          action: "ASSIGNMENT_PUBLISHED",
+          entityType: "assignment",
+          entityId: syncId,
+          details: `Published "${body.title.trim()}" (${body.subject.trim()}) to class #${body.classId}.`,
+          request,
+        });
+
+        return Response.json({ ok: true, syncId, updatedAt: ts }, { status: 201 });
+      }
+
+      // DELETE /api/assignments/:syncId
+      const deleteAsgMatch = url.pathname.match(/^\/api\/assignments\/([^/]+)$/);
+      if (deleteAsgMatch && request.method === "DELETE") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session || !session.active_school_id) {
+          return Response.json({ error: "Unauthorized" }, { status: 401 });
+        }
+        if (!ASSIGNMENT_WRITE_ROLES.has(session.role)) {
+          return Response.json({ error: "Forbidden" }, { status: 403 });
+        }
+        const syncId = decodeURIComponent(deleteAsgMatch[1]);
+        const ts = nowIso();
+        await env.DB.batch([
+          env.DB.prepare(
+            `UPDATE assignments SET deleted_at = ?, updated_at = ? WHERE id = ? AND school_id = ?`
+          ).bind(ts, ts, syncId, session.active_school_id),
+          env.DB.prepare(
+            `UPDATE assignment_submissions SET deleted_at = ?, updated_at = ? WHERE assignment_sync_id = ? AND school_id = ?`
+          ).bind(ts, ts, syncId, session.active_school_id),
+        ]);
+        return Response.json({ ok: true, syncId, updatedAt: ts });
+      }
+
+      // GET /api/assignment-submissions?classId=...&assignmentSyncId=...&studentId=...&since=...
+      if (url.pathname === "/api/assignment-submissions" && request.method === "GET") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session || !session.active_school_id) {
+          return Response.json({ error: "Unauthorized" }, { status: 401 });
+        }
+
+        const schoolId = session.active_school_id;
+        const classIdParam = url.searchParams.get("classId");
+        const assignmentSyncId = url.searchParams.get("assignmentSyncId");
+        const studentIdParam = url.searchParams.get("studentId");
+        const since = url.searchParams.get("since") || "";
+        const serverTime = nowIso();
+
+        const conditions: string[] = ["school_id = ?"];
+        const bindings: unknown[] = [schoolId];
+
+        if (session.role === "Student") {
+          // Strict privacy: a student can ONLY ever read their own private submissions
+          conditions.push("student_user_id = ?");
+          bindings.push(session.user_id);
+        } else if (session.role === "Parent") {
+          // Parents must specify their linked studentId (never fetch whole class)
+          if (!studentIdParam || !/^\d+$/.test(studentIdParam)) {
+            return Response.json({ serverTime, submissions: [] });
+          }
+          conditions.push("student_id = ?");
+          bindings.push(Number(studentIdParam));
+        } else if (!ASSIGNMENT_WRITE_ROLES.has(session.role)) {
+          return Response.json({ error: "Forbidden" }, { status: 403 });
+        } else if (studentIdParam && /^\d+$/.test(studentIdParam)) {
+          conditions.push("student_id = ?");
+          bindings.push(Number(studentIdParam));
+        }
+
+        if (classIdParam && /^\d+$/.test(classIdParam)) {
+          conditions.push("class_id = ?");
+          bindings.push(Number(classIdParam));
+        }
+        if (assignmentSyncId) {
+          conditions.push("assignment_sync_id = ?");
+          bindings.push(assignmentSyncId);
+        }
+        if (since) {
+          conditions.push("updated_at > ?");
+          bindings.push(since);
+        } else {
+          conditions.push("deleted_at IS NULL");
+        }
+
+        const { results } = await env.DB.prepare(
+          `SELECT id, school_id, assignment_sync_id, class_id, student_id, student_user_id,
+                  student_name, answer_text, attachments_json, submitted_at,
+                  score, max_score, grade, feedback, graded_by, graded_at, updated_at, deleted_at
+           FROM assignment_submissions
+           WHERE ${conditions.join(" AND ")}
+           ORDER BY updated_at ASC
+           LIMIT 300`
+        )
+          .bind(...bindings)
+          .all<Record<string, unknown>>();
+
+        return Response.json({
+          serverTime,
+          submissions: results.map((r) => ({
+            syncId: r.id,
+            schoolId: r.school_id,
+            assignmentSyncId: r.assignment_sync_id,
+            classId: Number(r.class_id),
+            studentId: Number(r.student_id),
+            studentUserId: r.student_user_id || undefined,
+            studentName: r.student_name,
+            answerText: r.answer_text || "",
+            attachments: safeParseAttachments(r.attachments_json),
+            submittedAt: r.submitted_at,
+            score: r.score !== null && r.score !== undefined ? Number(r.score) : undefined,
+            maxScore: r.max_score !== null && r.max_score !== undefined ? Number(r.max_score) : undefined,
+            grade: r.grade || undefined,
+            feedback: r.feedback || undefined,
+            gradedBy: r.graded_by || undefined,
+            gradedAt: r.graded_at || undefined,
+            updatedAt: r.updated_at,
+            deletedAt: r.deleted_at || undefined,
+          })),
+        });
+      }
+
+      // POST /api/assignment-submissions (Private student submission upsert)
+      if (url.pathname === "/api/assignment-submissions" && request.method === "POST") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session || !session.active_school_id) {
+          return Response.json({ error: "Unauthorized" }, { status: 401 });
+        }
+        if (session.role !== "Student" && !ASSIGNMENT_WRITE_ROLES.has(session.role)) {
+          return Response.json({ error: "Forbidden" }, { status: 403 });
+        }
+
+        const body = await readJson<{
+          syncId?: string;
+          assignmentSyncId?: string;
+          classId?: number;
+          studentId?: number;
+          studentName?: string;
+          answerText?: string;
+          attachments?: unknown[];
+          maxScore?: number;
+          submittedAt?: string;
+        }>(request);
+
+        if (!body?.assignmentSyncId || !body.studentId || !body.classId) {
+          return Response.json({ error: "Assignment, student, and class details are required." }, { status: 400 });
+        }
+
+        const schoolId = session.active_school_id;
+        const ts = nowIso();
+        const submittedAt = body.submittedAt || ts;
+        const syncId = body.syncId?.trim() || `sub-${crypto.randomUUID()}`;
+        const attachmentsJson = JSON.stringify(Array.isArray(body.attachments) ? body.attachments : []);
+
+        if (attachmentsJson.length > 16_000_000) {
+          return Response.json({ error: "Attachments exceed the maximum allowed size." }, { status: 413 });
+        }
+
+        // Prevent a student from overwriting another student's submission
+        const existing = await env.DB.prepare(
+          `SELECT id, student_user_id FROM assignment_submissions
+           WHERE school_id = ? AND assignment_sync_id = ? AND student_id = ? LIMIT 1`
+        )
+          .bind(schoolId, body.assignmentSyncId, Number(body.studentId))
+          .first<{ id: string; student_user_id: string | null }>();
+
+        if (
+          existing &&
+          session.role === "Student" &&
+          existing.student_user_id &&
+          existing.student_user_id !== session.user_id
+        ) {
+          return Response.json({ error: "You can only update your own submission." }, { status: 403 });
+        }
+
+        const finalSyncId = existing?.id || syncId;
+        const studentUserId = session.role === "Student" ? session.user_id : existing?.student_user_id || null;
+
+        await env.DB.prepare(
+          `INSERT INTO assignment_submissions (
+             id, school_id, assignment_sync_id, class_id, student_id, student_user_id,
+             student_name, answer_text, attachments_json, submitted_at, max_score, updated_at, deleted_at
+           )
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+           ON CONFLICT(school_id, assignment_sync_id, student_id) DO UPDATE SET
+             student_user_id = COALESCE(excluded.student_user_id, assignment_submissions.student_user_id),
+             student_name = excluded.student_name,
+             answer_text = excluded.answer_text,
+             attachments_json = excluded.attachments_json,
+             submitted_at = excluded.submitted_at,
+             max_score = COALESCE(excluded.max_score, assignment_submissions.max_score),
+             updated_at = excluded.updated_at,
+             deleted_at = NULL`
+        )
+          .bind(
+            finalSyncId,
+            schoolId,
+            body.assignmentSyncId,
+            Number(body.classId),
+            Number(body.studentId),
+            studentUserId,
+            body.studentName?.trim() || session.full_name,
+            (body.answerText || "").trim(),
+            attachmentsJson,
+            submittedAt,
+            body.maxScore ? Number(body.maxScore) : 100,
+            ts
+          )
+          .run();
+
+        await writeAudit(env, {
+          schoolId,
+          actorId: session.user_id,
+          actorName: session.full_name,
+          action: "ASSIGNMENT_SUBMITTED",
+          entityType: "assignment_submission",
+          entityId: finalSyncId,
+          details: `Private submission recorded for assignment ${body.assignmentSyncId} by ${body.studentName?.trim() || session.full_name}.`,
+          request,
+        });
+
+        return Response.json({ ok: true, syncId: finalSyncId, submittedAt, updatedAt: ts }, { status: 201 });
+      }
+
+      // PATCH /api/assignment-submissions/:syncId/grade
+      const gradeSubMatch = url.pathname.match(/^\/api\/assignment-submissions\/([^/]+)\/grade$/);
+      if (gradeSubMatch && request.method === "PATCH") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session || !session.active_school_id) {
+          return Response.json({ error: "Unauthorized" }, { status: 401 });
+        }
+        if (!ASSIGNMENT_WRITE_ROLES.has(session.role)) {
+          return Response.json({ error: "Only teachers and administrators can grade submissions." }, { status: 403 });
+        }
+
+        const syncId = decodeURIComponent(gradeSubMatch[1]);
+        const body = await readJson<{
+          score?: number;
+          maxScore?: number;
+          feedback?: string;
+          gradedBy?: string;
+          gradedAt?: string;
+        }>(request);
+
+        const maxScore = Math.max(1, Number(body?.maxScore) || 100);
+        const numericScore = Math.max(0, Math.min(maxScore, Number(body?.score) || 0));
+        const percent = Math.round((numericScore / maxScore) * 100);
+        const grade = calcServerGrade(percent);
+        const ts = nowIso();
+        const gradedAt = body?.gradedAt || ts;
+
+        await env.DB.prepare(
+          `UPDATE assignment_submissions
+           SET score = ?, max_score = ?, grade = ?, feedback = ?, graded_by = ?, graded_at = ?, updated_at = ?
+           WHERE id = ? AND school_id = ? AND deleted_at IS NULL`
+        )
+          .bind(
+            numericScore,
+            maxScore,
+            grade,
+            (body?.feedback || "").trim(),
+            body?.gradedBy?.trim() || session.full_name,
+            gradedAt,
+            ts,
+            syncId,
+            session.active_school_id
+          )
+          .run();
+
+        await writeAudit(env, {
+          schoolId: session.active_school_id,
+          actorId: session.user_id,
+          actorName: session.full_name,
+          action: "ASSIGNMENT_GRADED",
+          entityType: "assignment_submission",
+          entityId: syncId,
+          details: `Graded submission ${syncId}: ${numericScore}/${maxScore} (${percent}%, Grade ${grade}).`,
+          request,
+        });
+
+        return Response.json({
+          ok: true,
+          syncId,
+          score: numericScore,
+          maxScore,
+          percent,
+          grade,
+          gradedAt,
+          updatedAt: ts,
+        });
       }
 
       return Response.json({ error: "Not found" }, { status: 404 });

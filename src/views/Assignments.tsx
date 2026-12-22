@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
   FileText,
@@ -15,6 +15,10 @@ import {
   DollarSign,
   Paperclip,
   MessageSquare,
+  RefreshCw,
+  Eye,
+  Wifi,
+  WifiOff,
 } from 'lucide-react';
 import { db, getCurrentSession, getSettings } from '../db';
 import type { Assignment, AssignmentAttachment, AssignmentSubmission } from '../types';
@@ -29,6 +33,14 @@ import {
   computeStudentFeeStatus,
   formatFileSize,
 } from '../utils/grading';
+import {
+  generateSyncId,
+  pushAssignmentToCloud,
+  pushDeleteAssignmentToCloud,
+  pushGradeToCloud,
+  startLiveAssignmentSync,
+  syncAssignmentsDelta,
+} from '../services/assignmentSyncService';
 
 export default function Assignments() {
   const session = getCurrentSession();
@@ -125,6 +137,42 @@ export default function Assignments() {
   const [noteSaved, setNoteSaved] = useState(false);
   const [publishToast, setPublishToast] = useState('');
   const [gradingModeOverride, setGradingModeOverride] = useState<'auto' | 'standard' | 'units' | 'points'>('auto');
+  const [syncStatus, setSyncStatus] = useState<{ online: boolean; syncing: boolean; lastSyncedAt: string | null }>({
+    online: typeof navigator !== 'undefined' ? navigator.onLine : true,
+    syncing: false,
+    lastSyncedAt: null,
+  });
+
+  useEffect(() => {
+    if (!activeSchoolId) return;
+    const stop = startLiveAssignmentSync({
+      schoolId: activeSchoolId,
+      classId: activeClassId,
+      intervalMs: 5000,
+      onSync: (res) => {
+        setSyncStatus({
+          online: res.online,
+          syncing: false,
+          lastSyncedAt: res.syncedAt,
+        });
+      },
+    });
+    return stop;
+  }, [activeSchoolId, activeClassId]);
+
+  const handleManualSync = async () => {
+    setSyncStatus((prev) => ({ ...prev, syncing: true }));
+    const res = await syncAssignmentsDelta({
+      schoolId: activeSchoolId,
+      classId: activeClassId,
+      forceFull: true,
+    });
+    setSyncStatus({
+      online: res.online,
+      syncing: false,
+      lastSyncedAt: res.syncedAt,
+    });
+  };
 
   // Create Assignment form state
   const [title, setTitle] = useState('');
@@ -180,7 +228,10 @@ export default function Assignments() {
     if (!activeClassId || !canWriteActiveClass) return;
     if (!title.trim() || !subject.trim()) return;
 
-    await db.assignments.add({
+    const now = new Date().toISOString();
+    const syncId = generateSyncId('asg');
+    const newRecord: Assignment = {
+      syncId,
       schoolId: activeSchoolId,
       classId: activeClassId,
       subject: subject.trim(),
@@ -191,11 +242,17 @@ export default function Assignments() {
       teacherId: session?.userId || 'teacher',
       teacherName: session?.fullName || 'Teacher',
       attachments,
-      createdAt: new Date().toISOString(),
-    });
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const newId = await db.assignments.add(newRecord);
+
+    // Push live to cloud + broadcast instantly to student tabs
+    void pushAssignmentToCloud({ ...newRecord, id: newId });
 
     await db.auditLogs.add({
-      timestamp: new Date().toISOString(),
+      timestamp: now,
       actorId: session?.userId || 'system',
       actorName: session?.fullName || 'Teacher',
       schoolId: activeSchoolId,
@@ -209,8 +266,9 @@ export default function Assignments() {
     setAttachments([]);
     setUploadError('');
     setShowCreateModal(false);
+    setSelectedAssignmentId(newId);
     setPublishToast(
-      `Assignment "${publishedTitle}" sent to all ${students.length} student${students.length === 1 ? '' : 's'} in ${activeClass?.name || 'this class'}.`
+      `Assignment "${publishedTitle}" sent live to all ${students.length} student${students.length === 1 ? '' : 's'} in ${activeClass?.name || 'this class'}.`
     );
     setTimeout(() => setPublishToast(''), 5000);
   };
@@ -218,6 +276,8 @@ export default function Assignments() {
   const handleDeleteAssignment = async (assignment: Assignment) => {
     if (!assignment.id || !canWriteActiveClass) return;
     if (!confirm(`Delete assignment "${assignment.title}" and all its submissions?`)) return;
+    const syncIdToDelete = assignment.syncId;
+    const classIdToDelete = assignment.classId;
     await db.transaction('rw', [db.assignments, db.assignmentSubmissions], async () => {
       await db.assignments.delete(assignment.id!);
       const subs = await db.assignmentSubmissions.where('assignmentId').equals(assignment.id!).toArray();
@@ -225,6 +285,9 @@ export default function Assignments() {
         await db.assignmentSubmissions.bulkDelete(subs.map((s) => s.id!).filter(Boolean));
       }
     });
+    if (syncIdToDelete) {
+      void pushDeleteAssignmentToCloud(syncIdToDelete, classIdToDelete, activeSchoolId);
+    }
     if (selectedAssignmentId === assignment.id) setSelectedAssignmentId(null);
   };
 
@@ -238,13 +301,23 @@ export default function Assignments() {
     const grade = calculateLetterGrade(percent);
     const now = new Date().toISOString();
 
+    const subSyncId = gradingSubmission.syncId || generateSyncId('sub');
+    let asgSyncId = assignment?.syncId || gradingSubmission.assignmentSyncId;
+    if (assignment?.id && !assignment.syncId) {
+      asgSyncId = generateSyncId('asg');
+      await db.assignments.update(assignment.id, { syncId: asgSyncId, updatedAt: now });
+    }
+
     await db.assignmentSubmissions.update(gradingSubmission.id, {
+      syncId: subSyncId,
+      assignmentSyncId: asgSyncId,
       score: numericScore,
       maxScore: max,
       grade,
       feedback: gradeFeedback.trim(),
       gradedBy: session?.fullName || 'Teacher',
       gradedAt: now,
+      updatedAt: now,
     });
 
     // Propagate percentage mark directly into student.schoolData.marks[subject]
@@ -264,6 +337,20 @@ export default function Assignments() {
       });
     }
 
+    // Push grade live to cloud + broadcast to student portal
+    void pushGradeToCloud({
+      syncId: subSyncId,
+      classId: gradingSubmission.classId,
+      assignmentSyncId: asgSyncId,
+      studentId: gradingSubmission.studentId,
+      score: numericScore,
+      maxScore: max,
+      feedback: gradeFeedback.trim(),
+      gradedBy: session?.fullName || 'Teacher',
+      gradedAt: now,
+      schoolId: activeSchoolId,
+    });
+
     await db.auditLogs.add({
       timestamp: now,
       actorId: session?.userId || 'system',
@@ -273,6 +360,10 @@ export default function Assignments() {
       details: `Graded ${gradingSubmission.studentName} on "${assignment?.title || 'Assignment'}": ${numericScore}/${max} (${percent}%, Grade ${grade}).`,
     });
 
+    setPublishToast(
+      `Grade saved (${numericScore}/${max} • ${percent}%) & synced privately to ${gradingSubmission.studentName}.`
+    );
+    setTimeout(() => setPublishToast(''), 5000);
     setGradingSubmission(null);
     setGradeScore('');
     setGradeFeedback('');
@@ -307,15 +398,38 @@ export default function Assignments() {
             Publish batch assignments with documents or images, grade private student submissions, and track class rankings, units, points &amp; fee status.
           </p>
         </div>
-        {canWriteActiveClass && (
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div
+            className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-bold ${
+              syncStatus.online
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-800 dark:bg-emerald-950/30 dark:border-emerald-800 dark:text-emerald-300'
+                : 'bg-amber-50 border-amber-200 text-amber-800 dark:bg-amber-950/30 dark:border-amber-800 dark:text-amber-300'
+            }`}
+            title={syncStatus.lastSyncedAt ? `Last synced ${new Date(syncStatus.lastSyncedAt).toLocaleTimeString()}` : 'Waiting for sync'}
+          >
+            {syncStatus.online ? <Wifi className="w-3.5 h-3.5" /> : <WifiOff className="w-3.5 h-3.5" />}
+            <span>{syncStatus.online ? 'Live Sync' : 'Local Queue'}</span>
+          </div>
           <button
             type="button"
-            onClick={() => setShowCreateModal(true)}
-            className="min-h-[46px] px-5 rounded-xl bg-primary text-white font-extrabold text-sm flex items-center justify-center gap-2 hover:opacity-95 shadow-sm cursor-pointer shrink-0"
+            onClick={() => void handleManualSync()}
+            disabled={syncStatus.syncing}
+            className="min-h-[42px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold text-slate-700 dark:text-slate-200 hover:border-primary flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+            title="Sync assignments & submissions now"
           >
-            <Plus className="w-5 h-5" /> Upload Assignment
+            <RefreshCw className={`w-3.5 h-3.5 ${syncStatus.syncing ? 'animate-spin' : ''}`} />
+            <span>Sync Now</span>
           </button>
-        )}
+          {canWriteActiveClass && (
+            <button
+              type="button"
+              onClick={() => setShowCreateModal(true)}
+              className="min-h-[46px] px-5 rounded-xl bg-primary text-white font-extrabold text-sm flex items-center justify-center gap-2 hover:opacity-95 shadow-sm cursor-pointer shrink-0"
+            >
+              <Plus className="w-5 h-5" /> Upload Assignment
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Class Selector */}
@@ -517,116 +631,207 @@ export default function Assignments() {
                     </p>
                   )}
                   {activeAssignment.attachments.length > 0 && (
-                    <div className="flex flex-wrap gap-2 pt-1">
-                      {activeAssignment.attachments.map((att, idx) => (
-                        <button
-                          key={idx}
-                          type="button"
-                          onClick={() => downloadAttachment(att)}
-                          className="inline-flex items-center gap-2 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-bold text-[#111111] dark:text-white hover:border-primary cursor-pointer"
-                        >
-                          <Download className="w-3.5 h-3.5 text-primary" />
-                          <span>{att.name}</span>
-                          <span className="text-slate-400">({formatFileSize(att.size)})</span>
-                        </button>
-                      ))}
+                    <div className="space-y-2 pt-1">
+                      <div className="flex flex-wrap gap-2">
+                        {activeAssignment.attachments.map((att, idx) => (
+                          <div
+                            key={idx}
+                            className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 p-2 flex items-center gap-2"
+                          >
+                            {att.type?.startsWith('image/') && att.dataUrl && (
+                              <img
+                                src={att.dataUrl}
+                                alt={att.name}
+                                className="w-10 h-10 object-cover rounded-lg border border-slate-200 dark:border-slate-700 shrink-0"
+                              />
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => downloadAttachment(att)}
+                              className="inline-flex items-center gap-1.5 text-xs font-bold text-[#111111] dark:text-white hover:text-primary cursor-pointer"
+                            >
+                              <Download className="w-3.5 h-3.5 text-primary shrink-0" />
+                              <span className="truncate max-w-[180px]">{att.name}</span>
+                              <span className="text-slate-400">({formatFileSize(att.size)})</span>
+                            </button>
+                          </div>
+                        ))}
+                      </div>
                     </div>
                   )}
                 </div>
 
-                {/* Per-student submission list (STRICT PRIVACY: assigned teacher or admin only) */}
-                <div className="space-y-3">
-                  <h4 className="font-black text-base text-[#111111] dark:text-white flex items-center gap-2">
-                    <Lock className="w-4 h-4 text-primary" />
-                    Private Student Submissions {canViewPrivateSubmissions ? `(${activeAssignmentSubs.length})` : ''}
-                  </h4>
-                  {!canViewPrivateSubmissions ? (
-                    <div className="p-6 rounded-2xl border border-amber-200 dark:border-amber-800/40 bg-amber-50/70 dark:bg-amber-950/20 text-sm text-amber-900 dark:text-amber-200 flex items-center gap-3">
-                      <Lock className="w-5 h-5 shrink-0" />
-                      <span>
-                        Student answers, attachments, and grades for <strong>{activeClass?.name}</strong> are private and visible only to the assigned class teacher ({activeClass?.assignedTeacherName || 'Unassigned'}) and school administrators.
-                      </span>
-                    </div>
-                  ) : activeAssignmentSubs.length === 0 ? (
-                    <div className="p-6 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 text-center text-sm text-slate-500">
-                      No students have submitted answers for this assignment yet.
-                    </div>
-                  ) : (
-                    activeAssignmentSubs.map((sub) => {
-                      const subMax = sub.maxScore || activeAssignment.maxScore || 100;
-                      const subPct =
-                        sub.score !== undefined ? Math.round((sub.score / subMax) * 100) : null;
-                      return (
-                      <div
-                        key={sub.id}
-                        className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3"
-                      >
-                        <div className="flex flex-wrap items-start justify-between gap-3">
-                          <div>
-                            <p className="font-black text-[#111111] dark:text-white">
-                              {sub.studentName}
-                            </p>
-                            <p className="text-xs text-emerald-700 dark:text-emerald-400 font-bold">
-                              Assignment [{activeAssignment.title}] submitted privately on{' '}
-                              {new Date(sub.submittedAt).toLocaleString()}
-                            </p>
-                          </div>
-                          <div className="flex items-center gap-2">
-                            {sub.score !== undefined && subPct !== null ? (
-                              <span className="px-3 py-1 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300 text-xs font-black">
-                                {sub.score}/{subMax} &bull; {subPct}% (Grade {sub.grade})
-                              </span>
-                            ) : (
-                              <span className="px-3 py-1 rounded-full bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300 text-xs font-bold">
-                                Pending Grading
-                              </span>
-                            )}
-                            {canWriteActiveClass && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setGradingSubmission(sub);
-                                  setGradeScore(sub.score !== undefined ? String(sub.score) : '');
-                                  setGradeFeedback(sub.feedback || '');
-                                }}
-                                className="min-h-[34px] px-3 rounded-lg bg-primary text-white text-xs font-bold cursor-pointer"
-                              >
-                                {sub.score !== undefined ? 'Edit Grade' : 'Grade'}
-                              </button>
-                            )}
-                          </div>
-                        </div>
+                {/* Full Class Roster & Per-Student Submissions (STRICT PRIVACY: assigned teacher or admin only) */}
+                {(() => {
+                  const subByStudentId = new Map<number, AssignmentSubmission>();
+                  activeAssignmentSubs.forEach((s) => subByStudentId.set(s.studentId, s));
 
-                        {sub.answerText && (
-                          <p className="text-sm text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-slate-800/50 rounded-xl p-3 whitespace-pre-wrap">
-                            {sub.answerText}
-                          </p>
-                        )}
-                        {sub.attachments.length > 0 && (
-                          <div className="flex flex-wrap gap-2">
-                            {sub.attachments.map((att, idx) => (
-                              <button
-                                key={idx}
-                                type="button"
-                                onClick={() => downloadAttachment(att)}
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-bold hover:border-primary cursor-pointer"
-                              >
-                                <Download className="w-3.5 h-3.5 text-primary" />
-                                <span>{att.name}</span>
-                              </button>
-                            ))}
+                  // Include any submissions from students who may no longer be in the roster array
+                  const rosterIds = new Set(students.map((st) => st.id).filter(Boolean));
+                  const rosterEntries = students.map((st) => ({
+                    studentId: st.id!,
+                    studentName: st.fullName,
+                    studentCode: st.nationalId || '',
+                    sub: st.id ? subByStudentId.get(st.id) : undefined,
+                  }));
+                  activeAssignmentSubs.forEach((sub) => {
+                    if (!rosterIds.has(sub.studentId)) {
+                      rosterEntries.push({
+                        studentId: sub.studentId,
+                        studentName: sub.studentName,
+                        studentCode: '',
+                        sub,
+                      });
+                    }
+                  });
+
+                  // Sort: Needs Grading first -> Graded -> Not Submitted Yet, then alphabetical
+                  rosterEntries.sort((a, b) => {
+                    const rank = (e: typeof a) => (!e.sub ? 2 : e.sub.score === undefined ? 0 : 1);
+                    const diff = rank(a) - rank(b);
+                    if (diff !== 0) return diff;
+                    return a.studentName.localeCompare(b.studentName);
+                  });
+
+                  const gradedCount = activeAssignmentSubs.filter((s) => s.score !== undefined).length;
+                  const awaitingCount = activeAssignmentSubs.length - gradedCount;
+                  const missingCount = Math.max(0, students.length - activeAssignmentSubs.length);
+
+                  return (
+                    <div className="space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h4 className="font-black text-base text-[#111111] dark:text-white flex items-center gap-2">
+                          <Lock className="w-4 h-4 text-primary" />
+                          Class Roster &amp; Private Submissions{' '}
+                          {canViewPrivateSubmissions ? `(${activeAssignmentSubs.length}/${students.length} Submitted)` : ''}
+                        </h4>
+                        {canViewPrivateSubmissions && (
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold">
+                            <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300">
+                              {awaitingCount} To Grade
+                            </span>
+                            <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300">
+                              {gradedCount} Graded
+                            </span>
+                            <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                              {missingCount} Not Submitted
+                            </span>
                           </div>
-                        )}
-                        {sub.feedback && (
-                          <p className="text-xs italic text-slate-600 dark:text-slate-400">
-                            Teacher feedback: {sub.feedback} (Graded by {sub.gradedBy})
-                          </p>
                         )}
                       </div>
-                      );
-                    })
-                  )}
-                </div>
+
+                      {!canViewPrivateSubmissions ? (
+                        <div className="p-6 rounded-2xl border border-amber-200 dark:border-amber-800/40 bg-amber-50/70 dark:bg-amber-950/20 text-sm text-amber-900 dark:text-amber-200 flex items-center gap-3">
+                          <Lock className="w-5 h-5 shrink-0" />
+                          <span>
+                            Student answers, attachments, and grades for <strong>{activeClass?.name}</strong> are private and visible only to the assigned class teacher ({activeClass?.assignedTeacherName || 'Unassigned'}) and school administrators.
+                          </span>
+                        </div>
+                      ) : rosterEntries.length === 0 ? (
+                        <div className="p-6 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 text-center text-sm text-slate-500">
+                          No students enrolled in {activeClass?.name || 'this class'} yet.
+                        </div>
+                      ) : (
+                        <div className="space-y-2.5">
+                          {rosterEntries.map((entry) => {
+                            const sub = entry.sub;
+                            const subMax = sub?.maxScore || activeAssignment.maxScore || 100;
+                            const subPct =
+                              sub && sub.score !== undefined ? Math.round((sub.score / subMax) * 100) : null;
+                            const isGraded = Boolean(sub && sub.score !== undefined && subPct !== null);
+                            return (
+                              <div
+                                key={`${entry.studentId}-${sub?.id ?? 'none'}`}
+                                className={`p-4 rounded-2xl border transition-all ${
+                                  sub
+                                    ? isGraded
+                                      ? 'bg-white dark:bg-slate-900 border-emerald-200 dark:border-emerald-900/50'
+                                      : 'bg-amber-50/40 dark:bg-amber-950/10 border-amber-300 dark:border-amber-800/60'
+                                    : 'bg-slate-50/60 dark:bg-slate-900/50 border-slate-200 dark:border-slate-800'
+                                }`}
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-3">
+                                  <div className="min-w-0 flex-1">
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <p className="font-black text-[#111111] dark:text-white truncate">
+                                        {entry.studentName}
+                                      </p>
+                                      {entry.studentCode && (
+                                        <span className="text-[11px] font-mono text-slate-400">
+                                          {entry.studentCode}
+                                        </span>
+                                      )}
+                                    </div>
+                                    {sub ? (
+                                      <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                                        <span className={isGraded ? 'text-emerald-700 dark:text-emerald-400 font-bold' : 'text-amber-700 dark:text-amber-300 font-bold'}>
+                                          {isGraded ? 'Graded' : 'Submitted — Ready to Grade'}
+                                        </span>
+                                        <span>&bull; {new Date(sub.submittedAt).toLocaleString()}</span>
+                                        {sub.attachments.length > 0 && (
+                                          <span className="inline-flex items-center gap-1 text-primary font-semibold">
+                                            <Paperclip className="w-3 h-3" /> {sub.attachments.length} file(s)
+                                          </span>
+                                        )}
+                                      </p>
+                                    ) : (
+                                      <p className="text-xs text-slate-400 font-medium mt-0.5">
+                                        Not Submitted Yet
+                                      </p>
+                                    )}
+                                  </div>
+
+                                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                    {sub ? (
+                                      <>
+                                        {isGraded ? (
+                                          <span className="px-3 py-1 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300 text-xs font-black">
+                                            {sub.score}/{subMax} &bull; {subPct}% ({sub.grade})
+                                          </span>
+                                        ) : (
+                                          <span className="px-3 py-1 rounded-full bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300 text-xs font-bold">
+                                            Awaiting Mark
+                                          </span>
+                                        )}
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setGradingSubmission(sub);
+                                            setGradeScore(sub.score !== undefined ? String(sub.score) : '');
+                                            setGradeFeedback(sub.feedback || '');
+                                          }}
+                                          className="min-h-[36px] px-3.5 rounded-xl bg-primary text-white text-xs font-extrabold flex items-center gap-1.5 hover:opacity-95 cursor-pointer"
+                                        >
+                                          <Eye className="w-3.5 h-3.5" />
+                                          {isGraded ? 'View & Edit Grade' : 'Open Answer & Grade'}
+                                        </button>
+                                      </>
+                                    ) : (
+                                      <span className="px-3 py-1 rounded-full bg-slate-200/70 text-slate-600 dark:bg-slate-800 dark:text-slate-400 text-xs font-bold">
+                                        Pending
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+
+                                {sub && sub.answerText && (
+                                  <p className="mt-2.5 text-xs text-slate-600 dark:text-slate-300 bg-white/80 dark:bg-slate-800/60 border border-slate-200/70 dark:border-slate-700/60 rounded-xl px-3 py-2 line-clamp-2">
+                                    {sub.answerText}
+                                  </p>
+                                )}
+                                {sub && sub.feedback && (
+                                  <p className="mt-1.5 text-[11px] italic text-slate-500 dark:text-slate-400">
+                                    Feedback: {sub.feedback} {sub.gradedBy ? `— ${sub.gradedBy}` : ''}
+                                  </p>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
               </>
             ) : (
               <div className="p-10 text-center rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900">
@@ -862,9 +1067,10 @@ export default function Assignments() {
         </div>
       )}
 
-      {/* Grade Submission Modal with Live Auto-Calculated Percentage */}
+      {/* Student Answer Review & Grading Modal with Live Auto-Calculated Percentage */}
       {gradingSubmission && (() => {
-        const gradeMax = activeAssignment?.maxScore || gradingSubmission.maxScore || 100;
+        const subAssignment = assignments.find((a) => a.id === gradingSubmission.assignmentId) || activeAssignment;
+        const gradeMax = subAssignment?.maxScore || gradingSubmission.maxScore || 100;
         const parsedScore = gradeScore.trim() === '' ? null : Number(gradeScore);
         const clampedScore =
           parsedScore !== null && !Number.isNaN(parsedScore)
@@ -876,64 +1082,166 @@ export default function Assignments() {
 
         return (
           <div className="fixed inset-0 bg-black/60 z-[70] flex items-center justify-center p-3" onClick={() => setGradingSubmission(null)}>
-            <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-md p-6 space-y-4" onClick={(e) => e.stopPropagation()}>
-              <h3 className="text-lg font-black text-[#111111] dark:text-white">
-                Grade {gradingSubmission.studentName}
-              </h3>
-              <form onSubmit={handleSaveGrade} className="space-y-4">
+            <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden" onClick={(e) => e.stopPropagation()}>
+              <div className="p-4 sm:p-5 border-b border-slate-200 dark:border-slate-800 flex items-start justify-between gap-3">
                 <div>
-                  <label className="block text-xs font-bold uppercase text-slate-500 mb-1">
-                    Score (out of {gradeMax})
-                  </label>
-                  <input
-                    required
-                    type="number"
-                    min={0}
-                    max={gradeMax}
-                    value={gradeScore}
-                    onChange={(e) => setGradeScore(e.target.value)}
-                    className="input-field font-black text-lg"
-                    placeholder={`0 - ${gradeMax}`}
-                  />
+                  <span className="text-[10px] font-black uppercase tracking-wider text-primary">
+                    Private Submission Review &amp; Grading
+                  </span>
+                  <h3 className="text-lg sm:text-xl font-black text-[#111111] dark:text-white mt-0.5">
+                    {gradingSubmission.studentName}
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    {subAssignment?.title || 'Assignment'} &bull; Submitted{' '}
+                    {new Date(gradingSubmission.submittedAt).toLocaleString()}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setGradingSubmission(null)}
+                  className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="p-5 overflow-y-auto space-y-5">
+                {/* Student's Full Written Answer */}
+                <div className="space-y-1.5">
+                  <h4 className="text-xs font-black uppercase tracking-wider text-slate-500">
+                    Student&apos;s Written Answer
+                  </h4>
+                  {gradingSubmission.answerText ? (
+                    <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-sm text-[#111111] dark:text-slate-100 whitespace-pre-wrap leading-relaxed">
+                      {gradingSubmission.answerText}
+                    </div>
+                  ) : (
+                    <p className="text-sm italic text-slate-400 p-3 rounded-xl border border-dashed border-slate-300 dark:border-slate-700">
+                      No written text submitted — review attached files below.
+                    </p>
+                  )}
                 </div>
 
-                {previewPercent !== null && previewGrade && (
-                  <div
-                    className={`p-3.5 rounded-xl border flex items-center justify-between ${
-                      previewPercent >= 75
-                        ? 'bg-emerald-50 border-emerald-200 text-emerald-900 dark:bg-emerald-950/30 dark:border-emerald-800 dark:text-emerald-200'
-                        : previewPercent >= 50
-                          ? 'bg-blue-50 border-blue-200 text-blue-900 dark:bg-blue-950/30 dark:border-blue-800 dark:text-blue-200'
-                          : 'bg-rose-50 border-rose-200 text-rose-900 dark:bg-rose-950/30 dark:border-rose-800 dark:text-rose-200'
-                    }`}
-                  >
-                    <div>
-                      <span className="block text-[10px] font-black uppercase tracking-wider opacity-80">
-                        Auto-Calculated Percentage
-                      </span>
-                      <span className="text-2xl font-black">{previewPercent}%</span>
-                    </div>
-                    <div className="text-right">
-                      <span className="block text-[10px] font-black uppercase tracking-wider opacity-80">
-                        Letter Grade
-                      </span>
-                      <span className="text-2xl font-black">{previewGrade}</span>
+                {/* Student's Attached Files & Inline Image Previews */}
+                {gradingSubmission.attachments.length > 0 && (
+                  <div className="space-y-2">
+                    <h4 className="text-xs font-black uppercase tracking-wider text-slate-500">
+                      Attached Work ({gradingSubmission.attachments.length})
+                    </h4>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      {gradingSubmission.attachments.map((att, idx) => (
+                        <div
+                          key={idx}
+                          className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 overflow-hidden flex flex-col"
+                        >
+                          {att.type?.startsWith('image/') && att.dataUrl && (
+                            <img
+                              src={att.dataUrl}
+                              alt={att.name}
+                              className="w-full max-h-56 object-contain bg-slate-100 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-700"
+                            />
+                          )}
+                          <div className="p-3 flex items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <p className="text-xs font-bold text-[#111111] dark:text-white truncate">
+                                {att.name}
+                              </p>
+                              <p className="text-[11px] text-slate-400">{formatFileSize(att.size)}</p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => downloadAttachment(att)}
+                              className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-bold text-primary flex items-center gap-1 hover:border-primary cursor-pointer shrink-0"
+                            >
+                              <Download className="w-3.5 h-3.5" /> Download
+                            </button>
+                          </div>
+                        </div>
+                      ))}
                     </div>
                   </div>
                 )}
 
-                <div>
-                  <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Teacher Feedback (Private)</label>
-                  <textarea rows={3} value={gradeFeedback} onChange={(e) => setGradeFeedback(e.target.value)} className="input-field text-sm" placeholder="Great work! Check question 3..." />
-                </div>
-                <p className="text-[11px] text-slate-500">
-                  Only <strong>{gradingSubmission.studentName}</strong>, their linked parent/guardian, school admin, and you can see this mark and feedback.
-                </p>
-                <div className="flex justify-end gap-2">
-                  <button type="button" onClick={() => setGradingSubmission(null)} className="px-4 py-2 rounded-xl border font-bold text-sm cursor-pointer">Cancel</button>
-                  <button type="submit" className="px-5 py-2 rounded-xl bg-emerald-600 text-white font-extrabold text-sm cursor-pointer">Save Grade &amp; Sync</button>
-                </div>
-              </form>
+                {/* Grading Form */}
+                <form id="teacher-grade-form" onSubmit={handleSaveGrade} className="space-y-4 pt-3 border-t border-slate-200 dark:border-slate-800">
+                  <div>
+                    <label className="block text-xs font-bold uppercase text-slate-500 mb-1">
+                      Score (out of {gradeMax})
+                    </label>
+                    <input
+                      required
+                      type="number"
+                      min={0}
+                      max={gradeMax}
+                      value={gradeScore}
+                      onChange={(e) => setGradeScore(e.target.value)}
+                      className="input-field font-black text-lg"
+                      placeholder={`0 - ${gradeMax}`}
+                    />
+                  </div>
+
+                  {previewPercent !== null && previewGrade && (
+                    <div
+                      className={`p-3.5 rounded-xl border flex items-center justify-between ${
+                        previewPercent >= 75
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-900 dark:bg-emerald-950/30 dark:border-emerald-800 dark:text-emerald-200'
+                          : previewPercent >= 50
+                            ? 'bg-blue-50 border-blue-200 text-blue-900 dark:bg-blue-950/30 dark:border-blue-800 dark:text-blue-200'
+                            : 'bg-rose-50 border-rose-200 text-rose-900 dark:bg-rose-950/30 dark:border-rose-800 dark:text-rose-200'
+                      }`}
+                    >
+                      <div>
+                        <span className="block text-[10px] font-black uppercase tracking-wider opacity-80">
+                          Auto-Calculated Percentage
+                        </span>
+                        <span className="text-2xl font-black">{previewPercent}%</span>
+                      </div>
+                      <div className="text-right">
+                        <span className="block text-[10px] font-black uppercase tracking-wider opacity-80">
+                          Letter Grade
+                        </span>
+                        <span className="text-2xl font-black">{previewGrade}</span>
+                      </div>
+                    </div>
+                  )}
+
+                  <div>
+                    <label className="block text-xs font-bold uppercase text-slate-500 mb-1">
+                      Teacher Feedback (Private)
+                    </label>
+                    <textarea
+                      rows={3}
+                      value={gradeFeedback}
+                      onChange={(e) => setGradeFeedback(e.target.value)}
+                      className="input-field text-sm"
+                      placeholder="Great work! Check question 3..."
+                    />
+                  </div>
+                  <p className="text-[11px] text-slate-500 flex items-center gap-1.5">
+                    <Lock className="w-3.5 h-3.5 shrink-0 text-primary" />
+                    <span>
+                      Only <strong>{gradingSubmission.studentName}</strong>, their linked parent/guardian, school admin, and you can see this mark and feedback.
+                    </span>
+                  </p>
+                </form>
+              </div>
+
+              <div className="p-4 border-t border-slate-200 dark:border-slate-800 flex justify-end gap-2 bg-slate-50/70 dark:bg-slate-900">
+                <button
+                  type="button"
+                  onClick={() => setGradingSubmission(null)}
+                  className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 font-bold text-sm cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  form="teacher-grade-form"
+                  className="px-5 py-2 rounded-xl bg-emerald-600 text-white font-extrabold text-sm cursor-pointer hover:bg-emerald-700"
+                >
+                  Save Grade &amp; Sync
+                </button>
+              </div>
             </div>
           </div>
         );

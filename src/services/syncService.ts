@@ -279,6 +279,69 @@ export async function syncPendingQueue(): Promise<{ synced: number; failed: numb
           await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
           failed++;
         }
+      } else if (item.type === 'upsert_assignment') {
+        const res = await apiFetch('/api/assignments', {
+          method: 'POST',
+          body: item.payload,
+          timeoutMs: 8000,
+        });
+        if (res.ok) {
+          await db.syncQueue.delete(item.id);
+          synced++;
+        } else if (res.offline) {
+          emit({ state: 'offline' });
+          return { synced, failed, offline: true };
+        } else {
+          await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
+          failed++;
+        }
+      } else if (item.type === 'delete_assignment') {
+        const syncId = String(item.payload.syncId || '');
+        const res = await apiFetch(`/api/assignments/${encodeURIComponent(syncId)}`, {
+          method: 'DELETE',
+        });
+        if (res.ok || res.status === 404) {
+          await db.syncQueue.delete(item.id);
+          synced++;
+        } else if (res.offline) {
+          emit({ state: 'offline' });
+          return { synced, failed, offline: true };
+        } else {
+          await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
+          failed++;
+        }
+      } else if (item.type === 'submit_assignment_answer') {
+        const res = await apiFetch('/api/assignment-submissions', {
+          method: 'POST',
+          body: item.payload,
+          timeoutMs: 10000,
+        });
+        if (res.ok) {
+          await db.syncQueue.delete(item.id);
+          synced++;
+        } else if (res.offline) {
+          emit({ state: 'offline' });
+          return { synced, failed, offline: true };
+        } else {
+          await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
+          failed++;
+        }
+      } else if (item.type === 'grade_assignment_submission') {
+        const syncId = String(item.payload.syncId || '');
+        const res = await apiFetch(`/api/assignment-submissions/${encodeURIComponent(syncId)}/grade`, {
+          method: 'PATCH',
+          body: item.payload,
+        });
+        if (res.ok || res.status === 404) {
+          await db.syncQueue.delete(item.id);
+          synced++;
+        } else if (res.offline) {
+          emit({ state: 'offline' });
+          return { synced, failed, offline: true };
+        } else {
+          await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
+          failed++;
+        }
       }
     }
 

@@ -66,7 +66,11 @@ export type SyncActionType =
   | 'reset_pin'
   | 'delete_user'
   | 'change_password'
-  | 'update_school_status';
+  | 'update_school_status'
+  | 'upsert_assignment'
+  | 'delete_assignment'
+  | 'submit_assignment_answer'
+  | 'grade_assignment_submission';
 
 export interface SyncQueueItem {
   id: string;
@@ -138,6 +142,7 @@ export interface AssignmentAttachment {
 
 export interface Assignment {
   id?: number;
+  syncId?: string;
   schoolId?: string;
   classId: number;
   subject: string;
@@ -149,13 +154,17 @@ export interface Assignment {
   teacherName: string;
   attachments: AssignmentAttachment[];
   createdAt: string;
+  updatedAt?: string;
 }
 
 export interface AssignmentSubmission {
   id?: number;
+  syncId?: string;
   schoolId?: string;
   assignmentId: number;
+  assignmentSyncId?: string;
   studentId: number;
+  studentUserId?: string;
   studentName: string;
   classId: number;
   answerText: string;
@@ -167,6 +176,7 @@ export interface AssignmentSubmission {
   feedback?: string;
   gradedBy?: string;
   gradedAt?: string;
+  updatedAt?: string;
 }
 
 export interface FeeTransaction {
