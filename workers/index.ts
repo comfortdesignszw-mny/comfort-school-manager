@@ -29,8 +29,7 @@ interface UserDbRow {
   role: string;
 }
 
-const INITIAL_SUPER_ADMIN_SCHOOL = "comfort-private-school";
-const INITIAL_SUPER_ADMIN_USERNAME = "superadmin";
+const INITIAL_OWNER_USERNAME = "owneradmin";
 const PBKDF2_ITERATIONS = 100000;
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -63,11 +62,19 @@ const ASSIGNABLE_ROLES = new Set([
   "Parent",
 ]);
 
-function isInitialSuperAdmin(schoolId: string, username: string): boolean {
-  return (
-    schoolId.trim().toLowerCase() === INITIAL_SUPER_ADMIN_SCHOOL &&
-    username.trim().toLowerCase() === INITIAL_SUPER_ADMIN_USERNAME
-  );
+function normalizeUsername(raw: string): string {
+  return raw.trim().toLowerCase().replace(/\s+/g, "").replace(/^@+/, "");
+}
+
+function isOwnerAdminUsername(username: string): boolean {
+  return normalizeUsername(username) === INITIAL_OWNER_USERNAME;
+}
+
+async function hasExistingPlatformOwner(db: D1Database): Promise<boolean> {
+  const existing = await db
+    .prepare(`SELECT id FROM users WHERE is_platform_owner = 1 AND deleted_at IS NULL LIMIT 1`)
+    .first<{ id: string }>();
+  return !!existing;
 }
 
 function nowIso(): string {
@@ -791,19 +798,16 @@ export default {
           .bind(requestedSlug)
           .first<{ id: string }>();
 
-        const adminUsername = body.adminUsername.trim().toLowerCase().replace(/\s+/g, "");
+        const adminUsername = normalizeUsername(body.adminUsername);
         if (adminUsername.length < 3) {
           return Response.json({ error: "Admin username must be at least 3 characters." }, { status: 400 });
         }
 
+        const ownerExists = await hasExistingPlatformOwner(env.DB);
+        const isBootstrap = !ownerExists && isOwnerAdminUsername(adminUsername);
+
         let schoolId = requestedSlug;
         if (existingSchool) {
-          if (isInitialSuperAdmin(requestedSlug, adminUsername)) {
-            return Response.json(
-              { error: "This initial Super Admin school code is already registered. Please sign in instead." },
-              { status: 409 }
-            );
-          }
           schoolId = `${requestedSlug}-${Math.floor(100 + Math.random() * 900)}`;
         }
 
@@ -818,7 +822,6 @@ export default {
           );
         }
 
-        const isBootstrap = isInitialSuperAdmin(schoolId, adminUsername);
         const status = isBootstrap ? "Approved" : "Pending";
         const isPlatformOwner = isBootstrap ? 1 : 0;
         const userId = crypto.randomUUID();
@@ -944,7 +947,7 @@ export default {
         }>(request);
 
         const schoolCode = (body?.schoolCode || "").trim().toLowerCase();
-        const username = (body?.username || "").trim().toLowerCase();
+        const username = normalizeUsername(body?.username || "");
         const pin = body?.pin || "";
 
         if (!schoolCode || !username || !pin) {
@@ -986,7 +989,10 @@ export default {
           );
         }
 
-        const isBootstrap = isInitialSuperAdmin(schoolCode, userRow.username);
+        const isBootstrap =
+          userRow.is_platform_owner !== 1 &&
+          isOwnerAdminUsername(userRow.username) &&
+          !(await hasExistingPlatformOwner(env.DB));
         const hasPlatformOwner = userRow.is_platform_owner === 1 || isBootstrap;
 
         if (!hasPlatformOwner && !userRow.school_id) {
@@ -1020,19 +1026,29 @@ export default {
               { status: 403 }
             );
           }
-        } else if (isBootstrap && userRow.is_platform_owner !== 1) {
+        } else if (isBootstrap) {
+          const ts = nowIso();
           await env.DB.prepare(
-            `UPDATE users SET is_platform_owner = 1, updated_at = ?, version = version + 1 WHERE id = ?`
+            `UPDATE users SET is_platform_owner = 1, must_change_password = 0, updated_at = ?, version = version + 1 WHERE id = ?`
           )
-            .bind(nowIso(), userRow.id)
+            .bind(ts, userRow.id)
             .run();
+          if (schoolRow && schoolRow.status === "Pending") {
+            await env.DB.prepare(
+              `UPDATE schools SET status = 'Approved', approved_at = ?, approved_by = ?, updated_at = ?, version = version + 1 WHERE id = ?`
+            )
+              .bind(ts, userRow.id, ts, schoolRow.id as string)
+              .run();
+            schoolRow.status = "Approved";
+          }
           userRow.is_platform_owner = 1;
+          userRow.must_change_password = 0;
           await writeAudit(env, {
             schoolId: schoolRow ? (schoolRow.id as string) : null,
             actorId: userRow.id,
             actorName: userRow.full_name,
             action: "INITIAL_SUPER_ADMIN_ACTIVATED",
-            details: `Activated initial Super Admin access for "${userRow.username}".`,
+            details: `Activated initial @owneradmin Platform Owner access for "${userRow.username}".`,
             request,
           });
         }
@@ -1277,7 +1293,7 @@ export default {
         }>(request);
 
         const fullName = (body?.fullName || "").trim();
-        const username = (body?.username || "").trim().toLowerCase().replace(/\s+/g, "");
+        const username = normalizeUsername(body?.username || "");
         const role = body?.role || "Teacher";
         const tempPin = body?.tempPin || "";
 

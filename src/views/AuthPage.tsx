@@ -61,14 +61,14 @@ function slugifySchoolId(name: string): string {
   return base || `school-${Date.now()}`;
 }
 
-const INITIAL_SUPER_ADMIN_SCHOOL = 'comfort-private-school';
-const INITIAL_SUPER_ADMIN_USERNAME = 'superadmin';
+const INITIAL_OWNER_USERNAME = 'owneradmin';
 
-function isInitialSuperAdmin(schoolId?: string, username?: string): boolean {
-  return (
-    (schoolId || '').trim().toLowerCase() === INITIAL_SUPER_ADMIN_SCHOOL &&
-    (username || '').trim().toLowerCase() === INITIAL_SUPER_ADMIN_USERNAME
-  );
+function normalizeUsername(raw?: string): string {
+  return (raw || '').trim().toLowerCase().replace(/\s+/g, '').replace(/^@+/, '');
+}
+
+function isOwnerAdminUsername(username?: string): boolean {
+  return normalizeUsername(username) === INITIAL_OWNER_USERNAME;
 }
 
 const DEMO_ACCOUNTS = [
@@ -197,7 +197,7 @@ export default function AuthPage({
 
     try {
       const normalizedSchool = schoolCode.trim().toLowerCase();
-      const normalizedUser = username.trim().toLowerCase();
+      const normalizedUser = normalizeUsername(username);
 
       // 1. Try Cloudflare D1 Worker API first
       const apiRes = await apiFetch<{
@@ -292,10 +292,11 @@ export default function AuthPage({
         activeUser = { ...user, pinHash: upgradedHash };
       }
 
-      const isBootstrapSuperAdmin = isInitialSuperAdmin(
-        activeUser.schoolId || normalizedSchool,
-        activeUser.username
+      const hasExistingOwner = users.some(
+        (u) => u.role === 'PlatformOwner' && u.id !== 'usr-super-1'
       );
+      const isBootstrapSuperAdmin =
+        !hasExistingOwner && isOwnerAdminUsername(activeUser.username);
 
       if (isBootstrapSuperAdmin) {
         const school = await db.schools.get(activeUser.schoolId || normalizedSchool);
@@ -303,16 +304,19 @@ export default function AuthPage({
           setAuthError(`"${school.name}" is currently suspended. Contact support for assistance.`);
           return;
         }
+        if (school?.status === 'Pending') {
+          await db.schools.update(school.id, { status: 'Approved' });
+        }
         if (activeUser.role !== 'PlatformOwner') {
-          await db.users.update(activeUser.id, { role: 'PlatformOwner' });
-          activeUser = { ...activeUser, role: 'PlatformOwner' };
+          await db.users.update(activeUser.id, { role: 'PlatformOwner', mustChangePin: false });
+          activeUser = { ...activeUser, role: 'PlatformOwner', mustChangePin: false };
           await db.auditLogs.add({
             timestamp: new Date().toISOString(),
             actorId: activeUser.id,
             actorName: activeUser.fullName,
             schoolId: activeUser.schoolId || normalizedSchool,
             action: 'INITIAL_SUPER_ADMIN_ACTIVATED',
-            details: `Activated initial Super Admin access for "${activeUser.username}" (${activeUser.schoolId || normalizedSchool}).`,
+            details: `Activated initial @owneradmin Platform Owner access for "${activeUser.username}".`,
           });
         }
       } else if (activeUser.role !== 'PlatformOwner') {
@@ -424,7 +428,7 @@ export default function AuthPage({
     setIsSubmitting(true);
     try {
       const baseSlug = slugifySchoolId(regSchoolName);
-      const adminUsername = regAdminUsername.trim().toLowerCase().replace(/\s+/g, '');
+      const adminUsername = normalizeUsername(regAdminUsername);
 
       const registrationPayload = {
         schoolId: baseSlug,
@@ -495,7 +499,11 @@ export default function AuthPage({
       if (existing) {
         schoolId = `${schoolId}-${Math.floor(100 + Math.random() * 900)}`;
       }
-      const isBootstrapSuperAdmin = isInitialSuperAdmin(schoolId, adminUsername);
+      const existingUsers = await db.users.toArray();
+      const hasExistingOwner = existingUsers.some(
+        (u) => u.role === 'PlatformOwner' && u.id !== 'usr-super-1'
+      );
+      const isBootstrapSuperAdmin = !hasExistingOwner && isOwnerAdminUsername(adminUsername);
       const hashedPin = await hashSecret(regAdminPin);
 
       const newSchool: School = {
@@ -978,7 +986,7 @@ export default function AuthPage({
                   </>
                 ) : (
                   <>
-                    <strong>{regSuccess.schoolName}</strong> is activated for the initial Super Admin account. You can sign in right away without waiting for approval.
+                    <strong>{regSuccess.schoolName}</strong> is automatically approved for the first <strong>@owneradmin</strong> Platform Owner account. You can sign in right away to oversee the system and approve other schools.
                   </>
                 )}
               </p>
