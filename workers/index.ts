@@ -233,6 +233,117 @@ const CORE_AUTH_TABLES = [
   "audit_logs",
 ];
 
+const REQUIRED_COLUMNS: Record<string, Array<{ name: string; ddl: string }>> = {
+  schools: [
+    { name: "name", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "motto", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "logo_url", ddl: "TEXT" },
+    { name: "logo_file_key", ddl: "TEXT" },
+    { name: "phone", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "email", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "website", ddl: "TEXT" },
+    { name: "physical_address", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "level", ddl: "TEXT NOT NULL DEFAULT 'Combined'" },
+    { name: "ownership", ddl: "TEXT NOT NULL DEFAULT 'Private'" },
+    { name: "status", ddl: "TEXT NOT NULL DEFAULT 'Pending'" },
+    { name: "currency_code", ddl: "TEXT NOT NULL DEFAULT 'USD'" },
+    { name: "approved_at", ddl: "TEXT" },
+    { name: "approved_by", ddl: "TEXT" },
+    { name: "rejection_reason", ddl: "TEXT" },
+    { name: "created_at", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "updated_at", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "version", ddl: "INTEGER NOT NULL DEFAULT 1" },
+    { name: "deleted_at", ddl: "TEXT" },
+  ],
+  school_settings: [
+    { name: "school_id", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "system_mode", ddl: "TEXT NOT NULL DEFAULT 'Combined'" },
+    { name: "theme_color", ddl: "TEXT NOT NULL DEFAULT '#0056b3'" },
+    { name: "currency_code", ddl: "TEXT NOT NULL DEFAULT 'USD'" },
+    { name: "grading_scale_json", ddl: "TEXT NOT NULL DEFAULT '[]'" },
+    { name: "academic_year", ddl: "TEXT NOT NULL DEFAULT '2026'" },
+    { name: "current_term", ddl: "TEXT NOT NULL DEFAULT 'Term 1'" },
+    { name: "calendar_config_json", ddl: "TEXT NOT NULL DEFAULT '{}'" },
+    { name: "public_contact_address", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "created_at", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "updated_at", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "version", ddl: "INTEGER NOT NULL DEFAULT 1" },
+    { name: "deleted_at", ddl: "TEXT" },
+  ],
+  users: [
+    { name: "username", ddl: "TEXT" },
+    { name: "full_name", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "email", ddl: "TEXT" },
+    { name: "phone", ddl: "TEXT" },
+    { name: "password_hash", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "must_change_password", ddl: "INTEGER NOT NULL DEFAULT 1" },
+    { name: "is_platform_owner", ddl: "INTEGER NOT NULL DEFAULT 0" },
+    { name: "mfa_enabled", ddl: "INTEGER NOT NULL DEFAULT 0" },
+    { name: "mfa_secret_encrypted", ddl: "TEXT" },
+    { name: "email_verified_at", ddl: "TEXT" },
+    { name: "phone_verified_at", ddl: "TEXT" },
+    { name: "status", ddl: "TEXT NOT NULL DEFAULT 'Active'" },
+    { name: "last_login_at", ddl: "TEXT" },
+    { name: "created_at", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "updated_at", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "version", ddl: "INTEGER NOT NULL DEFAULT 1" },
+    { name: "deleted_at", ddl: "TEXT" },
+  ],
+  user_school_memberships: [
+    { name: "school_id", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "user_id", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "role", ddl: "TEXT NOT NULL DEFAULT 'Teacher'" },
+    { name: "is_active", ddl: "INTEGER NOT NULL DEFAULT 1" },
+    { name: "created_at", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "updated_at", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "version", ddl: "INTEGER NOT NULL DEFAULT 1" },
+    { name: "deleted_at", ddl: "TEXT" },
+  ],
+  user_sessions: [
+    { name: "user_id", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "active_school_id", ddl: "TEXT" },
+    { name: "token_hash", ddl: "TEXT" },
+    { name: "mfa_verified", ddl: "INTEGER NOT NULL DEFAULT 0" },
+    { name: "ip_address", ddl: "TEXT" },
+    { name: "user_agent", ddl: "TEXT" },
+    { name: "expires_at", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "revoked_at", ddl: "TEXT" },
+    { name: "created_at", ddl: "TEXT NOT NULL DEFAULT ''" },
+  ],
+  recovery_codes: [
+    { name: "user_id", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "code_hash", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "used_at", ddl: "TEXT" },
+    { name: "created_at", ddl: "TEXT NOT NULL DEFAULT ''" },
+  ],
+  audit_logs: [
+    { name: "school_id", ddl: "TEXT" },
+    { name: "actor_id", ddl: "TEXT" },
+    { name: "actor_name", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "action", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "entity_type", ddl: "TEXT" },
+    { name: "entity_id", ddl: "TEXT" },
+    { name: "details", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "ip_address", ddl: "TEXT" },
+    { name: "created_at", ddl: "TEXT NOT NULL DEFAULT ''" },
+  ],
+};
+
+async function getMissingColumns(db: D1Database): Promise<string[]> {
+  const missing: string[] = [];
+  for (const [table, cols] of Object.entries(REQUIRED_COLUMNS)) {
+    const info = await db.prepare(`PRAGMA table_info(${table})`).all<{ name: string }>();
+    const existing = new Set((info.results || []).map((c) => c.name.toLowerCase()));
+    if (existing.size === 0) continue;
+    for (const col of cols) {
+      if (!existing.has(col.name.toLowerCase())) {
+        missing.push(`${table}.${col.name}`);
+      }
+    }
+  }
+  return missing;
+}
+
 let schemaReady = false;
 
 async function ensureCoreSchema(db: D1Database): Promise<void> {
@@ -358,6 +469,39 @@ async function ensureCoreSchema(db: D1Database): Promise<void> {
     )`),
   ]);
 
+  // Upgrade any pre-existing older tables by adding missing columns non-destructively
+  const alterStatements: D1PreparedStatement[] = [];
+  for (const [table, cols] of Object.entries(REQUIRED_COLUMNS)) {
+    const info = await db.prepare(`PRAGMA table_info(${table})`).all<{ name: string }>();
+    const existing = new Set((info.results || []).map((c) => c.name.toLowerCase()));
+    if (existing.size === 0) continue;
+    for (const col of cols) {
+      if (!existing.has(col.name.toLowerCase())) {
+        alterStatements.push(db.prepare(`ALTER TABLE ${table} ADD COLUMN ${col.name} ${col.ddl}`));
+      }
+    }
+  }
+
+  for (const stmt of alterStatements) {
+    try {
+      await stmt.run();
+    } catch (alterErr) {
+      console.error("Schema column upgrade skipped:", alterErr);
+    }
+  }
+
+  // Ensure unique index for username & token_hash even on upgraded legacy tables
+  try {
+    await db.prepare(`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_auto ON users(username) WHERE username IS NOT NULL`).run();
+  } catch (idxErr) {
+    console.error("Username index check skipped:", idxErr);
+  }
+  try {
+    await db.prepare(`CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_token_hash_auto ON user_sessions(token_hash) WHERE token_hash IS NOT NULL`).run();
+  } catch (idxErr) {
+    console.error("Session token index check skipped:", idxErr);
+  }
+
   schemaReady = true;
 }
 
@@ -375,11 +519,21 @@ function classifyServerError(err: unknown): { status: number; error: string; cod
   }
 
   if (/no such column:\s*([a-zA-Z0-9_.]+)/i.test(msg)) {
+    schemaReady = false;
     const match = msg.match(/no such column:\s*([a-zA-Z0-9_.]+)/i);
     return {
       status: 503,
       code: "DB_COLUMN_MISSING",
       error: `Database schema is out of date (missing column "${match?.[1] || ""}"). Please update your D1 database using migrations/0001_initial_schema.sql.`,
+    };
+  }
+
+  if (/NOT NULL constraint failed:\s*([a-zA-Z0-9_.]+)/i.test(msg)) {
+    const match = msg.match(/NOT NULL constraint failed:\s*([a-zA-Z0-9_.]+)/i);
+    return {
+      status: 503,
+      code: "DB_COLUMN_MISSING",
+      error: `An older D1 column ("${match?.[1] || "required"}") blocked the save because it is NOT NULL with no default. Please drop the outdated table(s) and run migrations/0001_initial_schema.sql.`,
     };
   }
 
@@ -582,11 +736,14 @@ export default {
         ).all<{ name: string }>();
         const existing = new Set((results || []).map((t) => t.name));
         const missingTables = CORE_AUTH_TABLES.filter((t) => !existing.has(t));
+        const missingColumns = await getMissingColumns(env.DB);
+        const ready = missingTables.length === 0 && missingColumns.length === 0;
         return Response.json({
-          status: missingTables.length === 0 ? "ok" : "degraded",
+          status: ready ? "ok" : "degraded",
           db: row,
-          schemaReady: missingTables.length === 0,
+          schemaReady: ready,
           missingTables,
+          missingColumns,
         });
       }
 
