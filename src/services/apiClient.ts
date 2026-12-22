@@ -69,11 +69,19 @@ export async function apiFetch<T = Record<string, unknown>>(
       };
     }
 
-    const payload = (await response.json()) as T & { error?: string };
+    const payload = (await response.json()) as T & { error?: string; code?: string };
 
     if (!response.ok) {
-      // Gateway / service unavailable errors trigger offline fallback
-      if (response.status === 502 || response.status === 503 || response.status === 504) {
+      const configErrorCodes = new Set([
+        'DB_BINDING_MISSING',
+        'DB_TABLE_MISSING',
+        'DB_COLUMN_MISSING',
+      ]);
+      const isConfigError = !!payload.code && configErrorCodes.has(payload.code);
+
+      // Gateway / temporary service unavailable errors trigger offline fallback,
+      // but explicit D1 config/schema errors should be surfaced directly to the admin.
+      if (!isConfigError && (response.status === 502 || response.status === 503 || response.status === 504)) {
         return {
           ok: false,
           offline: true,

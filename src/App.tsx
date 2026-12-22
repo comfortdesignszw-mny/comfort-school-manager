@@ -30,6 +30,20 @@ import {
   type SyncStatusState,
 } from './services/syncService';
 
+const STUDENT_ALLOWED_VIEWS = new Set<ViewType>([
+  'student-portal',
+  'school-ai',
+  'school-website',
+  'notices',
+  'settings',
+]);
+
+const USER_MANAGER_ROLES = new Set<UserSession['role']>([
+  'TenantAdmin',
+  'HeadTeacher',
+  'PlatformOwner',
+]);
+
 function getDefaultViewForRole(role?: UserSession['role']): ViewType {
   switch (role) {
     case 'PlatformOwner':
@@ -43,6 +57,13 @@ function getDefaultViewForRole(role?: UserSession['role']): ViewType {
     default:
       return 'dashboard';
   }
+}
+
+function isViewAllowedForRole(view: ViewType, role?: UserSession['role']): boolean {
+  if (view === 'super-admin' && role !== 'PlatformOwner') return false;
+  if (view === 'user-management' && (!role || !USER_MANAGER_ROLES.has(role))) return false;
+  if (role === 'Student' && !STUDENT_ALLOWED_VIEWS.has(view)) return false;
+  return true;
 }
 
 export default function App() {
@@ -138,8 +159,18 @@ export default function App() {
     );
   }
 
+  const isStudent = session.role === 'Student';
+  const defaultView = getDefaultViewForRole(session.role);
+  const effectiveView: ViewType = isViewAllowedForRole(currentView, session.role)
+    ? currentView
+    : defaultView;
+
+  const navigateView = (view: ViewType) => {
+    setCurrentView(isViewAllowedForRole(view, session.role) ? view : defaultView);
+  };
+
   const renderView = () => {
-    switch (currentView) {
+    switch (effectiveView) {
       case 'dashboard': return <Dashboard />;
       case 'students': return <Students />;
       case 'classes': return <Classes />;
@@ -148,7 +179,7 @@ export default function App() {
       case 'fee-verification': return <FeeVerification />;
       case 'parent-portal': return <ParentPortal />;
       case 'student-portal': return <StudentPortal />;
-      case 'super-admin': return <SuperAdminPortal />;
+      case 'super-admin': return session.role === 'PlatformOwner' ? <SuperAdminPortal /> : <Dashboard />;
       case 'school-ai': return <SchoolAI />;
       case 'school-website':
         return (
@@ -161,9 +192,9 @@ export default function App() {
           />
         );
       case 'notices': return <Noticeboard />;
-      case 'user-management': return <UserManagement />;
+      case 'user-management': return USER_MANAGER_ROLES.has(session.role) ? <UserManagement /> : <Dashboard />;
       case 'settings': return <Settings onSignOut={handleSignOut} />;
-      default: return <Dashboard />;
+      default: return isStudent ? <StudentPortal /> : <Dashboard />;
     }
   };
 
@@ -172,8 +203,8 @@ export default function App() {
       {isAppLocked && <LockScreen onUnlock={() => setIsAppLocked(false)} />}
 
       <Sidebar
-        currentView={currentView}
-        onChangeView={setCurrentView}
+        currentView={effectiveView}
+        onChangeView={navigateView}
         isOpen={isSidebarOpen}
         onClose={() => setIsSidebarOpen(false)}
         toggleTheme={toggleTheme}
@@ -191,18 +222,18 @@ export default function App() {
             >
               <Menu className="w-6 h-6" />
             </button>
-            {currentView !== 'dashboard' ? (
+            {effectiveView !== defaultView ? (
               <button
-                onClick={() => setCurrentView('dashboard')}
+                onClick={() => navigateView(defaultView)}
                 className="flex items-center gap-1.5 px-3 py-1.5 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-[#111111] dark:text-slate-100 text-xs font-bold rounded-lg transition-colors cursor-pointer border border-slate-300 dark:border-slate-700"
-                title="Return to Dashboard Home"
+                title={isStudent ? 'Return to Student Portal' : 'Return to Home View'}
               >
                 <ArrowLeft className="w-4 h-4 text-primary" />
-                <span>Back to Dashboard</span>
+                <span>{isStudent ? 'Back to Student Portal' : session.role === 'PlatformOwner' ? 'Back to Super Admin' : 'Back to Dashboard'}</span>
               </button>
             ) : (
               <span className="font-bold text-[#111111] dark:text-white capitalize hidden sm:block">
-                {currentView.replace('-', ' ')}
+                {effectiveView.replace('-', ' ')}
               </span>
             )}
           </div>
@@ -252,16 +283,18 @@ export default function App() {
               )}
             </button>
 
-            <div className="flex-1 max-w-sm lg:max-w-md w-full ml-auto">
-              <GlobalSearch onNavigate={(view) => setCurrentView(view as ViewType)} />
-            </div>
+            {!isStudent && (
+              <div className="flex-1 max-w-sm lg:max-w-md w-full ml-auto">
+                <GlobalSearch onNavigate={(view) => navigateView(view as ViewType)} />
+              </div>
+            )}
           </div>
         </header>
 
         <div className="flex-1 overflow-auto p-4 md:p-6 lg:p-8 flex flex-col bg-white dark:bg-slate-950">
           <div className="max-w-7xl mx-auto w-full flex-1 flex flex-col justify-between">
             <div className="w-full flex-1 relative">
-              <div key={currentView} className="animate-view-enter h-full">
+              <div key={effectiveView} className="animate-view-enter h-full">
                 {renderView()}
               </div>
             </div>

@@ -75,25 +75,37 @@ export default function Sidebar({
     document.documentElement.className = isDark ? `dark ${size}` : size;
   };
 
+  const isPlatformOwner = session?.role === 'PlatformOwner';
+  const isStudent = session?.role === 'Student';
   const canManageUsers =
     !!session && ['TenantAdmin', 'HeadTeacher', 'PlatformOwner'].includes(session.role);
 
-  const menuItems = [
-    { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-    { id: 'students', label: 'Students', icon: Users },
-    { id: 'classes', label: 'Classes', icon: GraduationCap },
-    { id: 'staff', label: 'Staff Section', icon: Contact },
-    ...(canManageUsers ? [{ id: 'user-management', label: 'User Accounts', icon: UserPlus }] : []),
-    { id: 'fees', label: 'Fees Ledger', icon: Banknote },
-    { id: 'fee-verification', label: 'Fee Verification', icon: DollarSign },
-    { id: 'parent-portal', label: 'Parent Portal', icon: Users },
+  const studentMenuItems = [
     { id: 'student-portal', label: 'Student Portal', icon: BookOpen },
-    { id: 'super-admin', label: 'Platform Super Admin', icon: ShieldCheck },
     { id: 'school-ai', label: 'Quick Answers', icon: MessageSquareText },
     { id: 'school-website', label: 'School Website', icon: Globe },
     { id: 'notices', label: 'Noticeboard', icon: ClipboardList },
     { id: 'settings', label: 'Settings', icon: SettingsIcon },
   ] as const;
+
+  const menuItems = isStudent
+    ? studentMenuItems
+    : ([
+        { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+        { id: 'students', label: 'Students', icon: Users },
+        { id: 'classes', label: 'Classes', icon: GraduationCap },
+        { id: 'staff', label: 'Staff Section', icon: Contact },
+        ...(canManageUsers ? [{ id: 'user-management', label: 'User Accounts', icon: UserPlus }] : []),
+        { id: 'fees', label: 'Fees Ledger', icon: Banknote },
+        { id: 'fee-verification', label: 'Fee Verification', icon: DollarSign },
+        { id: 'parent-portal', label: 'Parent Portal', icon: Users },
+        { id: 'student-portal', label: 'Student Portal', icon: BookOpen },
+        ...(isPlatformOwner ? [{ id: 'super-admin', label: 'Platform Super Admin', icon: ShieldCheck }] : []),
+        { id: 'school-ai', label: 'Quick Answers', icon: MessageSquareText },
+        { id: 'school-website', label: 'School Website', icon: Globe },
+        { id: 'notices', label: 'Noticeboard', icon: ClipboardList },
+        { id: 'settings', label: 'Settings', icon: SettingsIcon },
+      ] as const);
 
   return (
     <>

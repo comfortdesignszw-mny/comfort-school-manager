@@ -82,13 +82,17 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-function base64ToBytes(b64: string): Uint8Array {
-  const binary = atob(b64);
-  const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    out[i] = binary.charCodeAt(i);
+function base64ToBytes(b64: string): Uint8Array | null {
+  try {
+    const binary = atob(b64);
+    const out = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      out[i] = binary.charCodeAt(i);
+    }
+    return out;
+  } catch {
+    return null;
   }
-  return out;
 }
 
 function timingSafeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
@@ -137,17 +141,20 @@ async function hashPassword(password: string): Promise<string> {
 }
 
 async function verifyPassword(password: string, storedHash: string): Promise<boolean> {
-  if (!storedHash.startsWith("pbkdf2$")) {
+  if (typeof storedHash !== "string" || !storedHash.startsWith("pbkdf2$")) {
     return false;
   }
   const parts = storedHash.split("$");
   if (parts.length !== 4) return false;
   const iterations = parseInt(parts[1], 10);
-  if (!Number.isFinite(iterations) || iterations < 10000 || iterations > 500000) {
+  if (!Number.isFinite(iterations) || iterations < 10000 || iterations > PBKDF2_ITERATIONS) {
     return false;
   }
   const salt = base64ToBytes(parts[2]);
   const expected = base64ToBytes(parts[3]);
+  if (!salt || !expected || salt.length === 0 || expected.length === 0) {
+    return false;
+  }
   const key = await crypto.subtle.importKey(
     "raw",
     new TextEncoder().encode(password),
@@ -216,6 +223,213 @@ async function readJson<T>(request: Request): Promise<T | null> {
   }
 }
 
+const CORE_AUTH_TABLES = [
+  "schools",
+  "school_settings",
+  "users",
+  "user_school_memberships",
+  "user_sessions",
+  "recovery_codes",
+  "audit_logs",
+];
+
+let schemaReady = false;
+
+async function ensureCoreSchema(db: D1Database): Promise<void> {
+  if (schemaReady) return;
+
+  await db.batch([
+    db.prepare(`CREATE TABLE IF NOT EXISTS schools (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      motto TEXT NOT NULL DEFAULT '',
+      logo_url TEXT,
+      logo_file_key TEXT,
+      phone TEXT NOT NULL DEFAULT '',
+      email TEXT NOT NULL DEFAULT '',
+      website TEXT,
+      physical_address TEXT NOT NULL DEFAULT '',
+      level TEXT NOT NULL CHECK (level IN ('ECD', 'Primary', 'Secondary', 'Tertiary', 'Combined')),
+      ownership TEXT NOT NULL CHECK (ownership IN ('Government', 'Council', 'Mission', 'Private', 'Other')),
+      status TEXT NOT NULL DEFAULT 'Pending' CHECK (status IN ('Pending', 'Approved', 'Rejected', 'Suspended')),
+      currency_code TEXT NOT NULL DEFAULT 'USD',
+      approved_at TEXT,
+      approved_by TEXT,
+      rejection_reason TEXT,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      version INTEGER NOT NULL DEFAULT 1,
+      deleted_at TEXT
+    )`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS school_settings (
+      id TEXT PRIMARY KEY,
+      school_id TEXT NOT NULL UNIQUE,
+      system_mode TEXT NOT NULL DEFAULT 'Combined' CHECK (system_mode IN ('ECD', 'Primary', 'Secondary', 'Tertiary', 'Combined')),
+      theme_color TEXT NOT NULL DEFAULT '#0056b3',
+      currency_code TEXT NOT NULL DEFAULT 'USD',
+      grading_scale_json TEXT NOT NULL DEFAULT '[]',
+      academic_year TEXT NOT NULL DEFAULT '2026',
+      current_term TEXT NOT NULL DEFAULT 'Term 1',
+      calendar_config_json TEXT NOT NULL DEFAULT '{}',
+      public_contact_address TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      version INTEGER NOT NULL DEFAULT 1,
+      deleted_at TEXT,
+      FOREIGN KEY (school_id) REFERENCES schools(id) ON DELETE CASCADE
+    )`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      username TEXT NOT NULL UNIQUE,
+      full_name TEXT NOT NULL,
+      email TEXT,
+      phone TEXT,
+      password_hash TEXT NOT NULL,
+      must_change_password INTEGER NOT NULL DEFAULT 1 CHECK (must_change_password IN (0, 1)),
+      is_platform_owner INTEGER NOT NULL DEFAULT 0 CHECK (is_platform_owner IN (0, 1)),
+      mfa_enabled INTEGER NOT NULL DEFAULT 0 CHECK (mfa_enabled IN (0, 1)),
+      mfa_secret_encrypted TEXT,
+      email_verified_at TEXT,
+      phone_verified_at TEXT,
+      status TEXT NOT NULL DEFAULT 'Active' CHECK (status IN ('Active', 'Locked', 'Disabled')),
+      last_login_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      version INTEGER NOT NULL DEFAULT 1,
+      deleted_at TEXT
+    )`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS user_school_memberships (
+      id TEXT PRIMARY KEY,
+      school_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      role TEXT NOT NULL CHECK (role IN (
+        'TenantAdmin',
+        'HeadTeacher',
+        'Teacher',
+        'Bursar',
+        'Admissions',
+        'Student',
+        'Parent'
+      )),
+      is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      version INTEGER NOT NULL DEFAULT 1,
+      deleted_at TEXT,
+      UNIQUE (school_id, user_id, role),
+      FOREIGN KEY (school_id) REFERENCES schools(id) ON DELETE CASCADE,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    )`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS user_sessions (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      active_school_id TEXT,
+      token_hash TEXT NOT NULL UNIQUE,
+      mfa_verified INTEGER NOT NULL DEFAULT 0 CHECK (mfa_verified IN (0, 1)),
+      ip_address TEXT,
+      user_agent TEXT,
+      expires_at TEXT NOT NULL,
+      revoked_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+      FOREIGN KEY (active_school_id) REFERENCES schools(id) ON DELETE SET NULL
+    )`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS recovery_codes (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      code_hash TEXT NOT NULL,
+      used_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    )`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS audit_logs (
+      id TEXT PRIMARY KEY,
+      school_id TEXT,
+      actor_id TEXT,
+      actor_name TEXT NOT NULL,
+      action TEXT NOT NULL,
+      entity_type TEXT,
+      entity_id TEXT,
+      details TEXT NOT NULL DEFAULT '',
+      ip_address TEXT,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      FOREIGN KEY (school_id) REFERENCES schools(id) ON DELETE SET NULL,
+      FOREIGN KEY (actor_id) REFERENCES users(id) ON DELETE SET NULL
+    )`),
+  ]);
+
+  schemaReady = true;
+}
+
+function classifyServerError(err: unknown): { status: number; error: string; code: string } {
+  const msg = err instanceof Error ? err.message : String(err || "");
+
+  if (/no such table:\s*([a-zA-Z0-9_]+)/i.test(msg)) {
+    schemaReady = false;
+    const match = msg.match(/no such table:\s*([a-zA-Z0-9_]+)/i);
+    return {
+      status: 503,
+      code: "DB_TABLE_MISSING",
+      error: `Database table "${match?.[1] || "required"}" is missing in Cloudflare D1. Please run migrations/0001_initial_schema.sql in your D1 console.`,
+    };
+  }
+
+  if (/no such column:\s*([a-zA-Z0-9_.]+)/i.test(msg)) {
+    const match = msg.match(/no such column:\s*([a-zA-Z0-9_.]+)/i);
+    return {
+      status: 503,
+      code: "DB_COLUMN_MISSING",
+      error: `Database schema is out of date (missing column "${match?.[1] || ""}"). Please update your D1 database using migrations/0001_initial_schema.sql.`,
+    };
+  }
+
+  if (/UNIQUE constraint failed/i.test(msg)) {
+    return {
+      status: 409,
+      code: "CONFLICT",
+      error: "A school or account with those details already exists.",
+    };
+  }
+
+  if (/CHECK constraint failed/i.test(msg)) {
+    return {
+      status: 400,
+      code: "INVALID_FIELD",
+      error: "One of the submitted fields contains an unsupported value. Please check your entries.",
+    };
+  }
+
+  if (/FOREIGN KEY constraint failed/i.test(msg)) {
+    return {
+      status: 400,
+      code: "MISSING_RELATION",
+      error: "Related school or account record was not found. Please check your School Code.",
+    };
+  }
+
+  if (/pbkdf2|NotSupportedError/i.test(msg)) {
+    return {
+      status: 500,
+      code: "CRYPTO_ERROR",
+      error: "Password verification configuration error on the server.",
+    };
+  }
+
+  if (/D1_ERROR|SQLITE/i.test(msg)) {
+    return {
+      status: 503,
+      code: "DB_ERROR",
+      error: "Database temporarily unavailable. Please verify your D1 schema and try again.",
+    };
+  }
+
+  return {
+    status: 500,
+    code: "SERVER_ERROR",
+    error: "Server error while processing your request. Please check Cloudflare Worker logs for details.",
+  };
+}
+
 async function writeAudit(
   env: Env,
   params: {
@@ -229,24 +443,28 @@ async function writeAudit(
     request?: Request;
   }
 ): Promise<void> {
-  const ip = params.request?.headers.get("CF-Connecting-IP") || null;
-  await env.DB.prepare(
-    `INSERT INTO audit_logs (id, school_id, actor_id, actor_name, action, entity_type, entity_id, details, ip_address, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  )
-    .bind(
-      crypto.randomUUID(),
-      params.schoolId,
-      params.actorId,
-      params.actorName,
-      params.action,
-      params.entityType || null,
-      params.entityId || null,
-      params.details,
-      ip,
-      nowIso()
+  try {
+    const ip = params.request?.headers.get("CF-Connecting-IP") || null;
+    await env.DB.prepare(
+      `INSERT INTO audit_logs (id, school_id, actor_id, actor_name, action, entity_type, entity_id, details, ip_address, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
-    .run();
+      .bind(
+        crypto.randomUUID(),
+        params.schoolId ?? null,
+        params.actorId ?? null,
+        params.actorName,
+        params.action,
+        params.entityType ?? null,
+        params.entityId ?? null,
+        params.details,
+        ip,
+        nowIso()
+      )
+      .run();
+  } catch (auditErr) {
+    console.error("Audit log write skipped:", auditErr);
+  }
 }
 
 async function getAuthenticatedSession(
@@ -340,12 +558,36 @@ export default {
     }
 
     try {
+      if (!env?.DB) {
+        return Response.json(
+          {
+            error:
+              "Cloudflare D1 database binding 'DB' is not attached to this Worker. Bind 'comfort-school-manager' as 'DB' in Cloudflare Settings -> Bindings.",
+            code: "DB_BINDING_MISSING",
+          },
+          { status: 503 }
+        );
+      }
+
+      // Ensure core multi-school auth tables exist if D1 was not yet initialized
+      await ensureCoreSchema(env.DB);
+
       // -------------------------------------------------------------
       // HEALTH CHECK
       // -------------------------------------------------------------
       if (url.pathname === "/api/health" && request.method === "GET") {
         const row = await env.DB.prepare("SELECT 1 AS ok").first();
-        return Response.json({ status: "ok", db: row });
+        const { results } = await env.DB.prepare(
+          `SELECT name FROM sqlite_master WHERE type = 'table'`
+        ).all<{ name: string }>();
+        const existing = new Set((results || []).map((t) => t.name));
+        const missingTables = CORE_AUTH_TABLES.filter((t) => !existing.has(t));
+        return Response.json({
+          status: missingTables.length === 0 ? "ok" : "degraded",
+          db: row,
+          schemaReady: missingTables.length === 0,
+          missingTables,
+        });
       }
 
       // -------------------------------------------------------------
@@ -428,11 +670,21 @@ export default {
         const currency = (body.currency || "USD").trim().toUpperCase().slice(0, 8);
         const recoveryCodes = generateRecoveryCodes();
 
-        await env.DB.prepare(
-          `INSERT INTO schools (id, name, motto, logo_url, phone, email, website, physical_address, level, ownership, status, currency_code, approved_at, created_at, updated_at, version)
-           VALUES (?, ?, ?, '/pwa-512x512.png', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
-        )
-          .bind(
+        const ip = request.headers.get("CF-Connecting-IP") || null;
+        const recoveryCodeStatements = await Promise.all(
+          recoveryCodes.map(async (code) => {
+            const codeHash = await sha256Hex(code);
+            return env.DB.prepare(
+              `INSERT INTO recovery_codes (id, user_id, code_hash, created_at) VALUES (?, ?, ?, ?)`
+            ).bind(crypto.randomUUID(), userId, codeHash, ts);
+          })
+        );
+
+        await env.DB.batch([
+          env.DB.prepare(
+            `INSERT INTO schools (id, name, motto, logo_url, phone, email, website, physical_address, level, ownership, status, currency_code, approved_at, created_at, updated_at, version)
+             VALUES (?, ?, ?, '/pwa-512x512.png', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
+          ).bind(
             schoolId,
             body.schoolName.trim(),
             (body.motto || "Excellence in Education").trim(),
@@ -447,21 +699,15 @@ export default {
             isBootstrap ? ts : null,
             ts,
             ts
-          )
-          .run();
-
-        await env.DB.prepare(
-          `INSERT INTO school_settings (id, school_id, system_mode, currency_code, public_contact_address, created_at, updated_at, version)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 1)`
-        )
-          .bind(crypto.randomUUID(), schoolId, level, currency, (body.address || "").trim(), ts, ts)
-          .run();
-
-        await env.DB.prepare(
-          `INSERT INTO users (id, username, full_name, email, phone, password_hash, must_change_password, is_platform_owner, status, created_at, updated_at, version)
-           VALUES (?, ?, ?, ?, ?, ?, 0, ?, 'Active', ?, ?, 1)`
-        )
-          .bind(
+          ),
+          env.DB.prepare(
+            `INSERT INTO school_settings (id, school_id, system_mode, currency_code, public_contact_address, created_at, updated_at, version)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 1)`
+          ).bind(crypto.randomUUID(), schoolId, level, currency, (body.address || "").trim(), ts, ts),
+          env.DB.prepare(
+            `INSERT INTO users (id, username, full_name, email, phone, password_hash, must_change_password, is_platform_owner, status, created_at, updated_at, version)
+             VALUES (?, ?, ?, ?, ?, ?, 0, ?, 'Active', ?, ?, 1)`
+          ).bind(
             userId,
             adminUsername,
             body.adminName.trim(),
@@ -471,37 +717,29 @@ export default {
             isPlatformOwner,
             ts,
             ts
-          )
-          .run();
-
-        await env.DB.prepare(
-          `INSERT INTO user_school_memberships (id, school_id, user_id, role, is_active, created_at, updated_at, version)
-           VALUES (?, ?, ?, 'TenantAdmin', 1, ?, ?, 1)`
-        )
-          .bind(crypto.randomUUID(), schoolId, userId, ts, ts)
-          .run();
-
-        for (const code of recoveryCodes) {
-          const codeHash = await sha256Hex(code);
-          await env.DB.prepare(
-            `INSERT INTO recovery_codes (id, user_id, code_hash, created_at) VALUES (?, ?, ?, ?)`
-          )
-            .bind(crypto.randomUUID(), userId, codeHash, ts)
-            .run();
-        }
-
-        await writeAudit(env, {
-          schoolId,
-          actorId: userId,
-          actorName: body.adminName.trim(),
-          action: isBootstrap ? "INITIAL_SUPER_ADMIN_REGISTERED" : "SCHOOL_REGISTERED",
-          entityType: "school",
-          entityId: schoolId,
-          details: isBootstrap
-            ? `Registered initial Super Admin account for "${body.schoolName.trim()}" (${schoolId}).`
-            : `Registered "${body.schoolName.trim()}" (${level}, ${ownership}) with Pending approval status.`,
-          request,
-        });
+          ),
+          env.DB.prepare(
+            `INSERT INTO user_school_memberships (id, school_id, user_id, role, is_active, created_at, updated_at, version)
+             VALUES (?, ?, ?, 'TenantAdmin', 1, ?, ?, 1)`
+          ).bind(crypto.randomUUID(), schoolId, userId, ts, ts),
+          ...recoveryCodeStatements,
+          env.DB.prepare(
+            `INSERT INTO audit_logs (id, school_id, actor_id, actor_name, action, entity_type, entity_id, details, ip_address, created_at)
+             VALUES (?, ?, ?, ?, ?, 'school', ?, ?, ?, ?)`
+          ).bind(
+            crypto.randomUUID(),
+            schoolId,
+            userId,
+            body.adminName.trim(),
+            isBootstrap ? "INITIAL_SUPER_ADMIN_REGISTERED" : "SCHOOL_REGISTERED",
+            schoolId,
+            isBootstrap
+              ? `Registered initial Super Admin account for "${body.schoolName.trim()}" (${schoolId}).`
+              : `Registered "${body.schoolName.trim()}" (${level}, ${ownership}) with Pending approval status.`,
+            ip,
+            ts
+          ),
+        ]);
 
         return Response.json(
           {
@@ -633,7 +871,7 @@ export default {
             .run();
           userRow.is_platform_owner = 1;
           await writeAudit(env, {
-            schoolId: (schoolRow?.id as string) || targetSchoolId,
+            schoolId: schoolRow ? (schoolRow.id as string) : null,
             actorId: userRow.id,
             actorName: userRow.full_name,
             action: "INITIAL_SUPER_ADMIN_ACTIVATED",
@@ -642,12 +880,14 @@ export default {
           });
         }
 
-        const resolvedSchoolId = (schoolRow?.id as string) || targetSchoolId;
+        // Only store an existing school_id in user_sessions to satisfy FOREIGN KEY (active_school_id) -> schools(id)
+        const sessionSchoolId = schoolRow ? (schoolRow.id as string) : null;
+        const resolvedSchoolId = sessionSchoolId || targetSchoolId;
         await env.DB.prepare(`UPDATE users SET last_login_at = ? WHERE id = ?`)
           .bind(nowIso(), userRow.id)
           .run();
 
-        const { token, expiresAt } = await createSession(env, userRow.id, resolvedSchoolId, request);
+        const { token, expiresAt } = await createSession(env, userRow.id, sessionSchoolId, request);
         const role = effectiveRole(userRow);
 
         return Response.json({
@@ -1101,8 +1341,13 @@ export default {
       }
 
       return Response.json({ error: "Not found" }, { status: 404 });
-    } catch {
-      return Response.json({ error: "Internal server error" }, { status: 500 });
+    } catch (err) {
+      console.error("Worker API error:", request.method, url.pathname, err);
+      const classified = classifyServerError(err);
+      return Response.json(
+        { error: classified.error, code: classified.code },
+        { status: classified.status }
+      );
     }
   },
 } satisfies ExportedHandler<Env>;

@@ -2,8 +2,8 @@ import React, { useState, useEffect } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { getSettings, saveSettings, getCurrentSession, setCurrentSession } from '../db';
 import { backupData, restoreData } from '../utils/backup';
-import { Download, Upload, Lock, Unlock, ShieldCheck, Key, FilePlus, AlertTriangle, RotateCcw, Trash2, X } from 'lucide-react';
-import type { AppSettings, Student } from '../types';
+import { Download, Upload, Lock, Unlock, ShieldCheck, FilePlus, AlertTriangle, RotateCcw, Trash2, X, UserCircle, Save, CheckCircle2 } from 'lucide-react';
+import type { AppSettings } from '../types';
 import Papa from 'papaparse';
 import { db } from '../db';
 import Tooltip from '../components/Tooltip';
@@ -14,13 +14,39 @@ interface SettingsProps {
 
 export default function Settings({ onSignOut }: SettingsProps) {
   const session = getCurrentSession();
+  const isStudent = session?.role === 'Student';
   const activeSchoolId = session?.schoolId || 'comfort-academy';
   const [settings, setSettings] = useState<AppSettings>(() => getSettings(activeSchoolId));
   const [isRestoring, setIsRestoring] = useState(false);
   const [isImportingCSV, setIsImportingCSV] = useState(false);
 
-  // Real-time Database Stats count for Backup/Restore Information
+  // Personal student account profile state
+  const [profileFullName, setProfileFullName] = useState(session?.fullName || '');
+  const [profilePhone, setProfilePhone] = useState('');
+  const [profileEmail, setProfileEmail] = useState('');
+  const [profileSaved, setProfileSaved] = useState(false);
+  const [profileError, setProfileError] = useState('');
+  const [studentBackupDone, setStudentBackupDone] = useState(false);
+
+  useEffect(() => {
+    if (!isStudent || !session?.userId) return;
+    let cancelled = false;
+    void db.users.get(session.userId).then((user) => {
+      if (cancelled || !user) return;
+      setProfileFullName(user.fullName || session.fullName || '');
+      setProfilePhone(user.phone || '');
+      setProfileEmail(user.email || '');
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isStudent, session?.userId, session?.fullName]);
+
+  // Real-time Database Stats count (admin/staff only — never queried or shown for Students)
   const dbStats = useLiveQuery(async () => {
+    if (isStudent) {
+      return { students: 0, classes: 0, fees: 0, notices: 0, staff: 0, attendance: 0, calendarEvents: 0 };
+    }
     return {
       students: await db.students.count(),
       classes: await db.classes.count(),
@@ -30,7 +56,7 @@ export default function Settings({ onSignOut }: SettingsProps) {
       attendance: await db.attendance.count(),
       calendarEvents: await db.calendarEvents.count(),
     };
-  }) || { students: 0, classes: 0, fees: 0, notices: 0, staff: 0, attendance: 0, calendarEvents: 0 };
+  }, [isStudent]) || { students: 0, classes: 0, fees: 0, notices: 0, staff: 0, attendance: 0, calendarEvents: 0 };
 
   // App Lock system states
   const [appLockEnabled, setAppLockEnabled] = useState(() => {
@@ -56,8 +82,106 @@ export default function Settings({ onSignOut }: SettingsProps) {
   const [dangerError, setDangerError] = useState('');
 
   useEffect(() => {
+    if (isStudent) return;
     saveSettings(settings);
-  }, [settings]);
+  }, [settings, isStudent]);
+
+  const handleSaveStudentProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!session?.userId) return;
+    setProfileSaved(false);
+    setProfileError('');
+    const cleanName = profileFullName.trim();
+    if (cleanName.length < 2) {
+      setProfileError('Please enter your full name.');
+      return;
+    }
+    try {
+      await db.users.update(session.userId, {
+        fullName: cleanName,
+        phone: profilePhone.trim() || undefined,
+        email: profileEmail.trim() || undefined,
+      });
+      setCurrentSession({ ...session, fullName: cleanName });
+      setProfileSaved(true);
+      setTimeout(() => setProfileSaved(false), 3000);
+    } catch {
+      setProfileError('Could not save your profile right now. Please try again.');
+    }
+  };
+
+  const handleStudentPersonalBackup = async () => {
+    if (!session?.userId) return;
+    const user = await db.users.get(session.userId);
+    const linkedIds = user?.linkedStudentIds || [];
+    const linkedRecords =
+      linkedIds.length > 0
+        ? (await db.students.bulkGet(linkedIds)).filter(Boolean)
+        : [];
+    const exportData = {
+      type: 'student_personal_backup',
+      exportedAt: new Date().toISOString(),
+      account: {
+        id: session.userId,
+        schoolId: activeSchoolId,
+        username: session.username,
+        fullName: user?.fullName || session.fullName,
+        role: session.role,
+        email: user?.email || '',
+        phone: user?.phone || '',
+      },
+      studentRecords: linkedRecords,
+      preferences: {
+        themePreference: localStorage.getItem('themePreference') || 'light',
+        appFontSize: localStorage.getItem('app_font_size') || 'text-base',
+      },
+    };
+
+    const blob = new Blob([JSON.stringify(exportData, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `my-account-backup-${session.username}-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setStudentBackupDone(true);
+    setTimeout(() => setStudentBackupDone(false), 3000);
+  };
+
+  const handleStudentResetAccount = async () => {
+    if (dangerConfirmText.trim().toUpperCase() !== 'RESET') {
+      setDangerError('Please type RESET in capital letters to confirm resetting your personal account.');
+      return;
+    }
+
+    setDangerBusy(true);
+    setDangerError('');
+    try {
+      // Reset ONLY this student's personal preferences and local lock — never touch school records
+      localStorage.removeItem('themePreference');
+      localStorage.removeItem('app_font_size');
+      localStorage.removeItem('app_lock_enabled');
+      localStorage.removeItem('app_lock_pin');
+      document.documentElement.className = 'text-base';
+
+      if (session?.userId) {
+        await db.users.update(session.userId, {
+          phone: undefined,
+          email: undefined,
+        });
+        setProfilePhone('');
+        setProfileEmail('');
+      }
+
+      setDangerAction(null);
+      setDangerConfirmText('');
+      setDangerFeedback('Your personal account preferences and contact details have been reset cleanly. School records were not affected.');
+    } catch {
+      setDangerError('Could not reset your personal account right now. Please try again.');
+    } finally {
+      setDangerBusy(false);
+    }
+  };
 
   const openDangerModal = (action: 'reset' | 'delete') => {
     setDangerAction(action);
@@ -306,6 +430,228 @@ export default function Settings({ onSignOut }: SettingsProps) {
 
     e.target.value = '';
   };
+
+  if (isStudent) {
+    return (
+      <div className="max-w-3xl space-y-6 pb-12">
+        <div>
+          <h2 className="text-2xl sm:text-3xl font-black text-[#111111] dark:text-white tracking-tight">
+            Account Settings
+          </h2>
+          <p className="text-base text-slate-600 dark:text-slate-300 mt-1">
+            Manage your personal profile, export your account backup, or reset your personal preferences.
+          </p>
+        </div>
+
+        {/* Personal Account Profile */}
+        <section className="glass-card space-y-5">
+          <div className="flex items-center gap-3 border-b border-gray-100 dark:border-cyan-900/30 pb-3">
+            <div className="w-10 h-10 rounded-xl bg-primary/10 text-primary flex items-center justify-center shrink-0">
+              <UserCircle className="w-6 h-6" />
+            </div>
+            <div>
+              <h3 className="text-lg font-black text-[#111111] dark:text-white">Personal Account Profile</h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Username: <strong className="font-mono text-[#111111] dark:text-slate-200">@{session?.username}</strong> &bull; School: <strong className="font-mono text-[#111111] dark:text-slate-200">{activeSchoolId}</strong>
+              </p>
+            </div>
+          </div>
+
+          {profileError && (
+            <div className="p-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-300 dark:border-red-800 text-sm font-bold text-red-700 dark:text-red-300">
+              {profileError}
+            </div>
+          )}
+          {profileSaved && (
+            <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-500/15 border border-emerald-300 dark:border-emerald-500/30 text-sm font-bold text-emerald-800 dark:text-emerald-300 flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4" />
+              <span>Your personal profile has been updated.</span>
+            </div>
+          )}
+
+          <form onSubmit={handleSaveStudentProfile} className="space-y-4">
+            <div>
+              <label className="block text-sm font-bold text-[#111111] dark:text-slate-200 mb-1.5">
+                Full Name
+              </label>
+              <input
+                type="text"
+                required
+                value={profileFullName}
+                onChange={(e) => setProfileFullName(e.target.value)}
+                className="input-field min-h-[48px] text-base"
+                placeholder="Your full name"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-sm font-bold text-[#111111] dark:text-slate-200 mb-1.5">
+                  Phone Number (Optional)
+                </label>
+                <input
+                  type="tel"
+                  value={profilePhone}
+                  onChange={(e) => setProfilePhone(e.target.value)}
+                  className="input-field min-h-[48px] text-base"
+                  placeholder="+263..."
+                />
+              </div>
+              <div>
+                <label className="block text-sm font-bold text-[#111111] dark:text-slate-200 mb-1.5">
+                  Email Address (Optional)
+                </label>
+                <input
+                  type="email"
+                  value={profileEmail}
+                  onChange={(e) => setProfileEmail(e.target.value)}
+                  className="input-field min-h-[48px] text-base"
+                  placeholder="you@example.com"
+                />
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              className="min-h-[48px] px-6 rounded-xl bg-primary text-white font-extrabold text-base hover:opacity-95 transition-opacity flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <Save className="w-4 h-4" />
+              <span>Save Profile</span>
+            </button>
+          </form>
+        </section>
+
+        {/* Personal Backup */}
+        <section className="glass-card space-y-4">
+          <div className="border-b border-gray-100 dark:border-cyan-900/30 pb-2">
+            <h3 className="text-lg font-black text-[#111111] dark:text-white">Personal Data Backup</h3>
+          </div>
+          <p className="text-sm sm:text-base text-slate-600 dark:text-slate-300">
+            Download a personal backup copy of your account profile and linked student record as a JSON file.
+          </p>
+          {studentBackupDone && (
+            <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-500/15 border border-emerald-300 dark:border-emerald-500/30 text-sm font-bold text-emerald-800 dark:text-emerald-300 flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4" />
+              <span>Personal backup downloaded successfully.</span>
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={() => void handleStudentPersonalBackup()}
+            className="min-h-[48px] px-5 py-3 bg-primary text-white font-extrabold rounded-xl hover:opacity-95 transition-opacity flex items-center justify-center gap-2 text-base cursor-pointer"
+          >
+            <Download className="w-5 h-5" />
+            <span>Export My Backup (JSON)</span>
+          </button>
+        </section>
+
+        {/* Reset Account */}
+        <section className="rounded-3xl border-2 border-red-300 dark:border-red-800/70 bg-red-50/60 dark:bg-red-950/20 p-5 sm:p-6 space-y-4">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-red-100 dark:bg-red-900/40 text-red-700 dark:text-red-400 flex items-center justify-center shrink-0">
+              <AlertTriangle className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="text-lg font-black text-red-800 dark:text-red-300">Reset Account</h3>
+              <p className="text-sm text-red-900/80 dark:text-red-200/80 mt-1">
+                Resets your personal app preferences, local lock, and saved contact details on this device. This does not change school records or your login username.
+              </p>
+            </div>
+          </div>
+
+          {dangerFeedback && (
+            <div className="p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-500/15 border border-emerald-300 dark:border-emerald-500/30 text-emerald-800 dark:text-emerald-300 text-sm font-bold">
+              {dangerFeedback}
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => openDangerModal('reset')}
+            className="min-h-[48px] px-5 py-3 rounded-xl bg-red-600 hover:bg-red-700 text-white font-extrabold text-base flex items-center justify-center gap-2 transition-colors cursor-pointer"
+          >
+            <RotateCcw className="w-5 h-5" />
+            <span>Reset Account</span>
+          </button>
+        </section>
+
+        {dangerAction === 'reset' && (
+          <div
+            className="fixed inset-0 bg-black/70 z-[80] flex items-center justify-center p-3 overflow-hidden backdrop-blur-xs"
+            onClick={() => !dangerBusy && setDangerAction(null)}
+          >
+            <div
+              className="bg-white dark:bg-slate-900 border-2 border-red-600 rounded-2xl shadow-2xl w-full max-w-md p-6 space-y-5"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-start gap-3">
+                  <div className="w-11 h-11 rounded-2xl bg-red-100 dark:bg-red-950 text-red-600 dark:text-red-400 flex items-center justify-center shrink-0">
+                    <AlertTriangle className="w-6 h-6" />
+                  </div>
+                  <div>
+                    <h3 className="text-xl font-black text-red-700 dark:text-red-400">Confirm Account Reset</h3>
+                    <p className="text-sm text-slate-700 dark:text-slate-200 mt-1">
+                      This will clear your personal app preferences and optional contact details saved on this device.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={dangerBusy}
+                  onClick={() => setDangerAction(null)}
+                  className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 cursor-pointer shrink-0"
+                  aria-label="Close confirmation"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="p-4 rounded-xl bg-red-50 dark:bg-red-950/60 border border-red-300 dark:border-red-800 space-y-2">
+                <label className="block text-sm font-black text-red-800 dark:text-red-200">
+                  Type <span className="font-mono underline">RESET</span> below to confirm:
+                </label>
+                <input
+                  type="text"
+                  autoComplete="off"
+                  value={dangerConfirmText}
+                  onChange={(e) => {
+                    setDangerConfirmText(e.target.value);
+                    setDangerError('');
+                  }}
+                  placeholder="RESET"
+                  className="w-full min-h-[48px] px-4 rounded-xl border-2 border-red-400 dark:border-red-700 bg-white dark:bg-slate-950 text-base font-mono font-black tracking-widest text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-red-500"
+                />
+              </div>
+
+              {dangerError && (
+                <p className="text-sm font-bold text-red-700 dark:text-red-300">{dangerError}</p>
+              )}
+
+              <div className="flex flex-col sm:flex-row gap-3">
+                <button
+                  type="button"
+                  disabled={dangerBusy}
+                  onClick={() => void handleStudentResetAccount()}
+                  className="flex-1 min-h-[48px] px-5 py-3 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white font-extrabold text-base cursor-pointer"
+                >
+                  {dangerBusy ? 'Resetting...' : 'Yes, Reset My Account'}
+                </button>
+                <button
+                  type="button"
+                  disabled={dangerBusy}
+                  onClick={() => setDangerAction(null)}
+                  className="min-h-[48px] px-5 py-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-[#111111] dark:text-white font-bold text-base cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="max-w-4xl space-y-8 pb-12">
