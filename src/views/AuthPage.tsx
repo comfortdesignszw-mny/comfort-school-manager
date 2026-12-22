@@ -51,6 +51,16 @@ function slugifySchoolId(name: string): string {
   return base || `school-${Date.now()}`;
 }
 
+const INITIAL_SUPER_ADMIN_SCHOOL = 'comfort-private-school';
+const INITIAL_SUPER_ADMIN_USERNAME = 'superadmin';
+
+function isInitialSuperAdmin(schoolId?: string, username?: string): boolean {
+  return (
+    (schoolId || '').trim().toLowerCase() === INITIAL_SUPER_ADMIN_SCHOOL &&
+    (username || '').trim().toLowerCase() === INITIAL_SUPER_ADMIN_USERNAME
+  );
+}
+
 const DEMO_ACCOUNTS = [
   { label: 'Tenant Admin', schoolId: 'comfort-academy', username: 'admin', pin: '123456' },
   { label: 'Platform Owner', schoolId: 'comfort-academy', username: 'chris', pin: 'admin999' },
@@ -107,6 +117,7 @@ export default function AuthPage({
     schoolCode: string;
     username: string;
     recoveryCodes: string[];
+    requiresApproval: boolean;
   } | null>(null);
   const [copiedCodes, setCopiedCodes] = useState(false);
   const [activeLegalDoc, setActiveLegalDoc] = useState<LegalDocType | null>(null);
@@ -147,7 +158,31 @@ export default function AuthPage({
         return;
       }
 
-      if (user.role !== 'PlatformOwner') {
+      let activeUser: UserAccount = user;
+      const isBootstrapSuperAdmin = isInitialSuperAdmin(
+        user.schoolId || normalizedSchool,
+        user.username
+      );
+
+      if (isBootstrapSuperAdmin) {
+        const school = await db.schools.get(user.schoolId || normalizedSchool);
+        if (school?.status === 'Suspended') {
+          setAuthError(`"${school.name}" is currently suspended. Contact support for assistance.`);
+          return;
+        }
+        if (user.role !== 'PlatformOwner') {
+          await db.users.update(user.id, { role: 'PlatformOwner' });
+          activeUser = { ...user, role: 'PlatformOwner' };
+          await db.auditLogs.add({
+            timestamp: new Date().toISOString(),
+            actorId: user.id,
+            actorName: user.fullName,
+            schoolId: user.schoolId || normalizedSchool,
+            action: 'INITIAL_SUPER_ADMIN_ACTIVATED',
+            details: `Activated initial Super Admin access for "${user.username}" (${user.schoolId || normalizedSchool}).`,
+          });
+        }
+      } else if (user.role !== 'PlatformOwner') {
         const school = await db.schools.get(user.schoolId || normalizedSchool);
         if (!school) {
           setAuthError('The selected school account could not be found.');
@@ -165,12 +200,12 @@ export default function AuthPage({
         }
       }
 
-      if (user.mustChangePin) {
-        setPendingUser(user);
+      if (activeUser.mustChangePin) {
+        setPendingUser(activeUser);
         return;
       }
 
-      finalizeSession(user, user.schoolId || normalizedSchool || 'comfort-academy');
+      finalizeSession(activeUser, activeUser.schoolId || normalizedSchool || 'comfort-academy');
     } catch (err) {
       console.error(err);
       setAuthError('Unable to sign in right now. Please try again.');
@@ -231,6 +266,9 @@ export default function AuthPage({
         schoolId = `${schoolId}-${Math.floor(100 + Math.random() * 900)}`;
       }
 
+      const adminUsername = regAdminUsername.trim().toLowerCase().replace(/\s+/g, '');
+      const isBootstrapSuperAdmin = isInitialSuperAdmin(schoolId, adminUsername);
+
       const newSchool: School = {
         id: schoolId,
         name: regSchoolName.trim(),
@@ -241,20 +279,19 @@ export default function AuthPage({
         website: regWebsite.trim() || undefined,
         level: regLevel,
         ownership: regOwnership,
-        status: 'Pending',
+        status: isBootstrapSuperAdmin ? 'Approved' : 'Pending',
         currency: regCurrency,
         address: regAddress.trim(),
         createdAt: new Date().toISOString(),
       };
 
-      const adminUsername = regAdminUsername.trim().toLowerCase().replace(/\s+/g, '');
       const newAdmin: UserAccount = {
         id: `usr-${crypto.randomUUID ? crypto.randomUUID() : Date.now()}`,
         schoolId,
         username: adminUsername,
         pinHash: regAdminPin,
         mustChangePin: false,
-        role: 'TenantAdmin',
+        role: isBootstrapSuperAdmin ? 'PlatformOwner' : 'TenantAdmin',
         fullName: regAdminName.trim(),
         email: regAdminEmail.trim() || regEmail.trim(),
         phone: regAdminPhone.trim() || regPhone.trim(),
@@ -268,8 +305,10 @@ export default function AuthPage({
           actorId: newAdmin.id,
           actorName: newAdmin.fullName,
           schoolId,
-          action: 'SCHOOL_REGISTERED',
-          details: `Registered "${newSchool.name}" (${newSchool.level}, ${newSchool.ownership}) with Pending approval status.`,
+          action: isBootstrapSuperAdmin ? 'INITIAL_SUPER_ADMIN_REGISTERED' : 'SCHOOL_REGISTERED',
+          details: isBootstrapSuperAdmin
+            ? `Registered initial Super Admin account for "${newSchool.name}" (${schoolId}).`
+            : `Registered "${newSchool.name}" (${newSchool.level}, ${newSchool.ownership}) with Pending approval status.`,
         });
       });
 
@@ -279,6 +318,7 @@ export default function AuthPage({
         schoolCode: schoolId,
         username: adminUsername,
         recoveryCodes,
+        requiresApproval: !isBootstrapSuperAdmin,
       });
       setSchoolCode(schoolId);
       setUsername(adminUsername);
@@ -602,7 +642,15 @@ export default function AuthPage({
                 School Registration Submitted
               </h1>
               <p className="text-sm text-slate-700 dark:text-slate-300">
-                <strong>{regSuccess.schoolName}</strong> is now saved with status <strong>Pending</strong>. Once the Platform Owner (Chris) approves it, you can sign in and configure your school.
+                {regSuccess.requiresApproval ? (
+                  <>
+                    <strong>{regSuccess.schoolName}</strong> is now saved with status <strong>Pending</strong>. Once the Platform Owner approves it, you can sign in and configure your school.
+                  </>
+                ) : (
+                  <>
+                    <strong>{regSuccess.schoolName}</strong> is activated for the initial Super Admin account. You can sign in right away without waiting for approval.
+                  </>
+                )}
               </p>
             </div>
 
