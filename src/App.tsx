@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { Menu, ArrowLeft } from 'lucide-react';
+import { Menu, ArrowLeft, Cloud, CloudOff, RefreshCw } from 'lucide-react';
 import Sidebar, { type ViewType } from './components/Sidebar';
 import Dashboard from './views/Dashboard';
 import Students from './views/Students';
@@ -21,6 +21,14 @@ import { seedInitialData, getCurrentSession, setCurrentSession } from './db';
 import type { UserSession } from './types';
 import LegalModal from './components/LegalModal';
 import UserManagement from './views/UserManagement';
+import { apiFetch, getOnlineToken, setOnlineToken } from './services/apiClient';
+import {
+  getSyncStatus,
+  startAutoSync,
+  subscribeSyncStatus,
+  syncPendingQueue,
+  type SyncStatusState,
+} from './services/syncService';
 
 function getDefaultViewForRole(role?: UserSession['role']): ViewType {
   switch (role) {
@@ -48,9 +56,17 @@ export default function App() {
     return localStorage.getItem('themePreference') === 'dark';
   });
 
-  // Seed DB on mount
+  const [syncStatus, setSyncStatus] = useState<SyncStatusState>(() => getSyncStatus());
+
+  // Seed DB and start background D1 sync on mount
   useEffect(() => {
     seedInitialData().catch(console.error);
+    const stopSync = startAutoSync();
+    const unsubscribe = subscribeSyncStatus(setSyncStatus);
+    return () => {
+      unsubscribe();
+      stopSync();
+    };
   }, []);
 
   // App lock state
@@ -82,9 +98,16 @@ export default function App() {
     setSession(newSession);
     setCurrentView(getDefaultViewForRole(newSession.role));
     setUnauthPage('landing');
+    if (newSession.authMode === 'online') {
+      void syncPendingQueue();
+    }
   };
 
   const handleSignOut = () => {
+    if (getOnlineToken()) {
+      void apiFetch('/api/auth/logout', { method: 'POST' });
+    }
+    setOnlineToken(null);
     setCurrentSession(null);
     setSession(null);
     setIsSidebarOpen(false);
@@ -185,10 +208,49 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-3">
-            <div className="hidden sm:flex items-center gap-2 px-3 py-1 bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 rounded-lg text-xs font-bold border border-emerald-200 dark:border-emerald-500/25">
-              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-              <span>Offline-First Synced</span>
-            </div>
+            <button
+              type="button"
+              onClick={() => void syncPendingQueue()}
+              disabled={syncStatus.state === 'syncing'}
+              title={
+                syncStatus.state === 'syncing'
+                  ? 'Syncing changes to Cloudflare D1...'
+                  : syncStatus.pendingCount > 0
+                    ? `${syncStatus.pendingCount} pending change(s) queued — tap to sync now`
+                    : syncStatus.state === 'offline'
+                      ? 'Offline mode (saved locally) — tap to retry connection'
+                      : 'Connected to Cloudflare D1 — tap to sync now'
+              }
+              className={`hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors cursor-pointer ${
+                syncStatus.state === 'offline'
+                  ? 'bg-amber-50 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-500/30 hover:bg-amber-100'
+                  : syncStatus.pendingCount > 0
+                    ? 'bg-blue-50 dark:bg-cyan-500/15 text-blue-800 dark:text-cyan-300 border-blue-200 dark:border-cyan-500/30 hover:bg-blue-100'
+                    : 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-500/25 hover:bg-emerald-100'
+              }`}
+            >
+              {syncStatus.state === 'syncing' ? (
+                <>
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  <span>Syncing...</span>
+                </>
+              ) : syncStatus.state === 'offline' ? (
+                <>
+                  <CloudOff className="w-3.5 h-3.5" />
+                  <span>{syncStatus.pendingCount > 0 ? `Offline (${syncStatus.pendingCount})` : 'Offline'}</span>
+                </>
+              ) : syncStatus.pendingCount > 0 ? (
+                <>
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>{syncStatus.pendingCount} Pending</span>
+                </>
+              ) : (
+                <>
+                  <Cloud className="w-3.5 h-3.5" />
+                  <span>D1 Synced</span>
+                </>
+              )}
+            </button>
 
             <div className="flex-1 max-w-sm lg:max-w-md w-full ml-auto">
               <GlobalSearch onNavigate={(view) => setCurrentView(view as ViewType)} />

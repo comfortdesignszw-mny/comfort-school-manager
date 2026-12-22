@@ -1,0 +1,312 @@
+import { db } from '../db';
+import type { School, SyncActionType, SyncQueueItem, UserAccount } from '../types';
+import { hashSecret } from '../utils/authCrypto';
+import { apiFetch, checkApiHealth, getOnlineToken } from './apiClient';
+
+export interface SyncStatusState {
+  state: 'online' | 'offline' | 'syncing';
+  pendingCount: number;
+  lastSyncedAt: string | null;
+  lastError: string | null;
+}
+
+type SyncListener = (status: SyncStatusState) => void;
+
+const listeners = new Set<SyncListener>();
+let currentState: SyncStatusState = {
+  state: typeof navigator !== 'undefined' && navigator.onLine ? 'online' : 'offline',
+  pendingCount: 0,
+  lastSyncedAt: null,
+  lastError: null,
+};
+let isSyncRunning = false;
+let syncTimer: ReturnType<typeof setInterval> | null = null;
+let started = false;
+
+function emit(patch: Partial<SyncStatusState>) {
+  currentState = { ...currentState, ...patch };
+  for (const listener of listeners) {
+    listener(currentState);
+  }
+}
+
+export function getSyncStatus(): SyncStatusState {
+  return currentState;
+}
+
+export function subscribeSyncStatus(listener: SyncListener): () => void {
+  listeners.add(listener);
+  listener(currentState);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export async function refreshPendingCount(): Promise<number> {
+  try {
+    const count = await db.syncQueue.count();
+    emit({ pendingCount: count });
+    return count;
+  } catch {
+    return 0;
+  }
+}
+
+export async function enqueueSyncAction(
+  type: SyncActionType,
+  payload: Record<string, unknown>,
+  schoolId?: string
+): Promise<void> {
+  const item: SyncQueueItem = {
+    id: `sync-${crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`}`,
+    type,
+    schoolId,
+    payload,
+    createdAt: new Date().toISOString(),
+    attempts: 0,
+  };
+  await db.syncQueue.put(item);
+  await refreshPendingCount();
+}
+
+export async function cacheSchoolFromServer(school: School): Promise<void> {
+  await db.schools.put(school);
+}
+
+export async function cacheUserFromServer(
+  serverUser: {
+    id: string;
+    schoolId?: string;
+    username: string;
+    fullName: string;
+    role: UserAccount['role'];
+    mustChangePin?: boolean;
+    email?: string;
+    phone?: string;
+  },
+  plainSecretForOfflineCache?: string
+): Promise<void> {
+  const existing = await db.users.get(serverUser.id);
+  const pinHash = plainSecretForOfflineCache
+    ? await hashSecret(plainSecretForOfflineCache)
+    : existing?.pinHash || '';
+
+  await db.users.put({
+    id: serverUser.id,
+    schoolId: serverUser.schoolId,
+    username: serverUser.username,
+    fullName: serverUser.fullName,
+    role: serverUser.role,
+    mustChangePin: !!serverUser.mustChangePin,
+    email: serverUser.email,
+    phone: serverUser.phone,
+    pinHash,
+    linkedStudentIds: existing?.linkedStudentIds,
+    assignedClassIds: existing?.assignedClassIds,
+  });
+}
+
+export async function syncPendingQueue(): Promise<{ synced: number; failed: number; offline: boolean }> {
+  if (isSyncRunning) {
+    return { synced: 0, failed: 0, offline: currentState.state === 'offline' };
+  }
+
+  isSyncRunning = true;
+  let synced = 0;
+  let failed = 0;
+
+  try {
+    const apiUp = await checkApiHealth();
+    if (!apiUp) {
+      await refreshPendingCount();
+      emit({ state: 'offline' });
+      return { synced: 0, failed: 0, offline: true };
+    }
+
+    const items = await db.syncQueue.orderBy('createdAt').toArray();
+    if (items.length === 0) {
+      emit({ state: 'online', pendingCount: 0, lastError: null, lastSyncedAt: new Date().toISOString() });
+      return { synced: 0, failed: 0, offline: false };
+    }
+
+    emit({ state: 'syncing', pendingCount: items.length, lastError: null });
+
+    const hasOnlineToken = !!getOnlineToken();
+
+    for (const item of items) {
+      if (item.type === 'register_school') {
+        const res = await apiFetch<{
+          school: School;
+          user: {
+            id: string;
+            schoolId: string;
+            username: string;
+            fullName: string;
+            role: UserAccount['role'];
+            mustChangePin: boolean;
+            email?: string;
+            phone?: string;
+          };
+        }>('/api/auth/register-school', {
+          method: 'POST',
+          body: item.payload,
+          skipAuth: true,
+        });
+
+        if (res.ok && res.data) {
+          await cacheSchoolFromServer(res.data.school);
+          await cacheUserFromServer(
+            res.data.user,
+            typeof item.payload.adminPin === 'string' ? item.payload.adminPin : undefined
+          );
+          await db.syncQueue.delete(item.id);
+          synced++;
+        } else if (res.status === 409) {
+          // Already exists in D1 — treat as synced and clear queue item
+          await db.syncQueue.delete(item.id);
+          synced++;
+        } else if (res.offline) {
+          emit({ state: 'offline' });
+          return { synced, failed, offline: true };
+        } else {
+          await db.syncQueue.update(item.id, {
+            attempts: item.attempts + 1,
+            lastError: res.error || 'Sync failed',
+          });
+          failed++;
+        }
+        continue;
+      }
+
+      // Privileged mutations require an active online D1 session token
+      if (!hasOnlineToken) {
+        continue;
+      }
+
+      if (item.type === 'create_user') {
+        const res = await apiFetch<{
+          user: {
+            id: string;
+            schoolId: string;
+            username: string;
+            fullName: string;
+            role: UserAccount['role'];
+            mustChangePin: boolean;
+            email?: string;
+            phone?: string;
+          };
+        }>('/api/users', {
+          method: 'POST',
+          body: item.payload,
+        });
+
+        if (res.ok || res.status === 409) {
+          if (res.ok && res.data?.user) {
+            await cacheUserFromServer(
+              res.data.user,
+              typeof item.payload.tempPin === 'string' ? item.payload.tempPin : undefined
+            );
+          }
+          await db.syncQueue.delete(item.id);
+          synced++;
+        } else if (res.offline) {
+          emit({ state: 'offline' });
+          return { synced, failed, offline: true };
+        } else {
+          await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
+          failed++;
+        }
+      } else if (item.type === 'reset_pin') {
+        const userId = String(item.payload.userId || '');
+        const res = await apiFetch(`/api/users/${encodeURIComponent(userId)}/reset-pin`, {
+          method: 'POST',
+          body: { newPin: item.payload.newPin },
+        });
+        if (res.ok || res.status === 404) {
+          await db.syncQueue.delete(item.id);
+          synced++;
+        } else if (res.offline) {
+          emit({ state: 'offline' });
+          return { synced, failed, offline: true };
+        } else {
+          await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
+          failed++;
+        }
+      } else if (item.type === 'delete_user') {
+        const userId = String(item.payload.userId || '');
+        const res = await apiFetch(`/api/users/${encodeURIComponent(userId)}`, {
+          method: 'DELETE',
+        });
+        if (res.ok || res.status === 404) {
+          await db.syncQueue.delete(item.id);
+          synced++;
+        } else if (res.offline) {
+          emit({ state: 'offline' });
+          return { synced, failed, offline: true };
+        } else {
+          await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
+          failed++;
+        }
+      } else if (item.type === 'change_password') {
+        const res = await apiFetch('/api/auth/change-password', {
+          method: 'POST',
+          body: { newPin: item.payload.newPin },
+        });
+        if (res.ok) {
+          await db.syncQueue.delete(item.id);
+          synced++;
+        } else if (res.offline) {
+          emit({ state: 'offline' });
+          return { synced, failed, offline: true };
+        } else {
+          await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
+          failed++;
+        }
+      }
+    }
+
+    const remaining = await refreshPendingCount();
+    emit({
+      state: 'online',
+      pendingCount: remaining,
+      lastSyncedAt: new Date().toISOString(),
+      lastError: failed > 0 ? `${failed} item(s) need attention.` : null,
+    });
+    return { synced, failed, offline: false };
+  } finally {
+    isSyncRunning = false;
+  }
+}
+
+export function startAutoSync(): () => void {
+  if (started) return () => {};
+  started = true;
+
+  const handleOnline = () => {
+    void syncPendingQueue();
+  };
+  const handleOffline = () => {
+    emit({ state: 'offline' });
+  };
+
+  window.addEventListener('online', handleOnline);
+  window.addEventListener('offline', handleOffline);
+
+  void refreshPendingCount().then(() => {
+    void syncPendingQueue();
+  });
+
+  syncTimer = setInterval(() => {
+    if (navigator.onLine && currentState.pendingCount > 0) {
+      void syncPendingQueue();
+    }
+  }, 30000);
+
+  return () => {
+    window.removeEventListener('online', handleOnline);
+    window.removeEventListener('offline', handleOffline);
+    if (syncTimer) clearInterval(syncTimer);
+    syncTimer = null;
+    started = false;
+  };
+}

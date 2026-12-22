@@ -1,5 +1,5 @@
 import Dexie, { type Table } from 'dexie';
-import type { Student, Class, FeeTransaction, Notice, Staff, Attendance, CalendarEvent, School, UserAccount, PaymentProof, AuditLog } from './types';
+import type { Student, Class, FeeTransaction, Notice, Staff, Attendance, CalendarEvent, School, UserAccount, PaymentProof, AuditLog, SyncQueueItem } from './types';
 
 export class SchoolDatabase extends Dexie {
   schools!: Table<School, string>;
@@ -13,6 +13,7 @@ export class SchoolDatabase extends Dexie {
   attendance!: Table<Attendance, number>;
   calendarEvents!: Table<CalendarEvent, number>;
   auditLogs!: Table<AuditLog, number>;
+  syncQueue!: Table<SyncQueueItem, string>;
 
   constructor() {
     super('SchoolManagerEnterpriseDB');
@@ -28,6 +29,20 @@ export class SchoolDatabase extends Dexie {
       attendance: '++id, schoolId, [date+studentId], date, studentId, status',
       calendarEvents: '++id, schoolId, date, type',
       auditLogs: '++id, schoolId, timestamp, action',
+    });
+    this.version(2).stores({
+      schools: 'id, name, status, level',
+      users: 'id, schoolId, username, role',
+      students: '++id, schoolId, fullName, nationalId, schoolData.classId',
+      classes: '++id, schoolId, name',
+      fees: '++id, schoolId, studentId, termOrMonth, status, date',
+      paymentProofs: '++id, schoolId, studentId, status, date',
+      notices: '++id, schoolId, date, audience',
+      staff: '++id, schoolId, fullName, title',
+      attendance: '++id, schoolId, [date+studentId], date, studentId, status',
+      calendarEvents: '++id, schoolId, date, type',
+      auditLogs: '++id, schoolId, timestamp, action',
+      syncQueue: 'id, type, schoolId, createdAt',
     });
   }
 }

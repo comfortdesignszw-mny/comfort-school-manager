@@ -50,6 +50,26 @@ export interface UserSession {
   fullName: string;
   token: string;
   expiresAt: number;
+  authMode?: 'online' | 'offline';
+  mustChangePin?: boolean;
+  isPlatformOwner?: boolean;
+}
+
+export type SyncActionType =
+  | 'register_school'
+  | 'create_user'
+  | 'reset_pin'
+  | 'delete_user'
+  | 'change_password';
+
+export interface SyncQueueItem {
+  id: string;
+  type: SyncActionType;
+  schoolId?: string;
+  payload: Record<string, unknown>;
+  createdAt: string;
+  attempts: number;
+  lastError?: string;
 }
 
 export interface Guardian {

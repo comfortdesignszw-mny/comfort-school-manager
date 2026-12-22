@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
   UserPlus,
@@ -15,6 +15,9 @@ import {
 } from 'lucide-react';
 import { db, getCurrentSession } from '../db';
 import type { UserAccount, UserRole } from '../types';
+import { apiFetch, getOnlineToken } from '../services/apiClient';
+import { cacheUserFromServer, enqueueSyncAction } from '../services/syncService';
+import { hashSecret } from '../utils/authCrypto';
 
 const ALLOWED_MANAGER_ROLES = new Set<UserRole>(['TenantAdmin', 'HeadTeacher', 'PlatformOwner']);
 
@@ -91,11 +94,39 @@ export default function UserManagement() {
     role: string;
     pin: string;
     isReset?: boolean;
+    offlineSaved?: boolean;
   } | null>(null);
   const [copiedCreds, setCopiedCreds] = useState(false);
+  const [syncNotice, setSyncNotice] = useState<{ type: 'info' | 'error'; text: string } | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
 
   // Delete confirmation modal
   const [userToDelete, setUserToDelete] = useState<UserAccount | null>(null);
+
+  useEffect(() => {
+    if (!canManageUsers || !getOnlineToken()) return;
+    let cancelled = false;
+    void apiFetch<{
+      users: Array<{
+        id: string;
+        schoolId?: string;
+        username: string;
+        fullName: string;
+        role: UserRole;
+        mustChangePin?: boolean;
+        email?: string;
+        phone?: string;
+      }>;
+    }>('/api/users').then(async (res) => {
+      if (cancelled || !res.ok || !res.data?.users) return;
+      for (const u of res.data.users) {
+        await cacheUserFromServer(u);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [canManageUsers, activeSchoolId]);
 
   if (!canManageUsers) {
     return (
@@ -141,6 +172,7 @@ export default function UserManagement() {
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError('');
+    setSyncNotice(null);
 
     const normalizedUsername = username.trim().toLowerCase().replace(/\s+/g, '');
     if (!fullName.trim()) {
@@ -172,47 +204,120 @@ export default function UserManagement() {
       return;
     }
 
-    const newUser: UserAccount = {
-      id: `usr-${crypto.randomUUID ? crypto.randomUUID() : Date.now()}`,
+    const newId = `usr-${crypto.randomUUID ? crypto.randomUUID() : Date.now()}`;
+    const apiPayload = {
+      id: newId,
       schoolId: schoolCodeToUse,
-      username: normalizedUsername,
-      pinHash: tempPin,
-      mustChangePin: true,
-      role,
       fullName: fullName.trim(),
+      username: normalizedUsername,
+      role,
       email: email.trim() || undefined,
       phone: phone.trim() || undefined,
-      linkedStudentIds: role === 'Parent' || role === 'Student' ? linkedStudentIds : undefined,
+      tempPin,
     };
 
-    await db.transaction('rw', [db.users, db.auditLogs], async () => {
-      await db.users.put(newUser);
-      await db.auditLogs.add({
-        timestamp: new Date().toISOString(),
-        actorId: session.userId,
-        actorName: session.fullName,
-        schoolId: schoolCodeToUse,
-        action: 'USER_CREATED',
-        details: `Created user "${normalizedUsername}" with role ${role}. First-login password change required.`,
-      });
-    });
+    setIsSaving(true);
+    try {
+      let offlineSaved = false;
 
-    setIsCreateOpen(false);
-    setIssuedCreds({
-      fullName: newUser.fullName,
-      username: newUser.username,
-      schoolCode: schoolCodeToUse,
-      role: newUser.role,
-      pin: tempPin,
-      isReset: false,
-    });
+      if (getOnlineToken()) {
+        const res = await apiFetch<{
+          user: {
+            id: string;
+            schoolId: string;
+            username: string;
+            fullName: string;
+            role: UserRole;
+            mustChangePin?: boolean;
+            email?: string;
+            phone?: string;
+          };
+        }>('/api/users', {
+          method: 'POST',
+          body: apiPayload,
+        });
+
+        if (!res.ok && !res.offline) {
+          setFormError(res.error || 'Could not create user account.');
+          return;
+        }
+        offlineSaved = res.offline;
+      } else {
+        offlineSaved = true;
+      }
+
+      const hashedPin = await hashSecret(tempPin);
+      const newUser: UserAccount = {
+        id: newId,
+        schoolId: schoolCodeToUse,
+        username: normalizedUsername,
+        pinHash: hashedPin,
+        mustChangePin: true,
+        role,
+        fullName: fullName.trim(),
+        email: email.trim() || undefined,
+        phone: phone.trim() || undefined,
+        linkedStudentIds: role === 'Parent' || role === 'Student' ? linkedStudentIds : undefined,
+      };
+
+      await db.transaction('rw', [db.users, db.auditLogs], async () => {
+        await db.users.put(newUser);
+        await db.auditLogs.add({
+          timestamp: new Date().toISOString(),
+          actorId: session.userId,
+          actorName: session.fullName,
+          schoolId: schoolCodeToUse,
+          action: 'USER_CREATED',
+          details: `Created user "${normalizedUsername}" with role ${role}.${offlineSaved ? ' Queued for D1 sync.' : ' Synced to D1.'}`,
+        });
+      });
+
+      if (offlineSaved) {
+        await enqueueSyncAction('create_user', apiPayload, schoolCodeToUse);
+        setSyncNotice({
+          type: 'info',
+          text: `Saved "@${normalizedUsername}" offline. It will sync to Cloudflare D1 automatically when connected.`,
+        });
+      }
+
+      setIsCreateOpen(false);
+      setIssuedCreds({
+        fullName: newUser.fullName,
+        username: newUser.username,
+        schoolCode: schoolCodeToUse,
+        role: newUser.role,
+        pin: tempPin,
+        isReset: false,
+        offlineSaved,
+      });
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   const handleResetPin = async (user: UserAccount) => {
+    setSyncNotice(null);
     const newPin = generateSixDigitPin();
+    let offlineSaved = false;
+
+    if (getOnlineToken()) {
+      const res = await apiFetch(`/api/users/${encodeURIComponent(user.id)}/reset-pin`, {
+        method: 'POST',
+        body: { newPin },
+      });
+      if (!res.ok && !res.offline) {
+        setSyncNotice({ type: 'error', text: res.error || 'Could not reset PIN on the server.' });
+        return;
+      }
+      offlineSaved = res.offline;
+    } else {
+      offlineSaved = true;
+    }
+
+    const hashedPin = await hashSecret(newPin);
     await db.transaction('rw', [db.users, db.auditLogs], async () => {
       await db.users.update(user.id, {
-        pinHash: newPin,
+        pinHash: hashedPin,
         mustChangePin: true,
       });
       await db.auditLogs.add({
@@ -221,9 +326,13 @@ export default function UserManagement() {
         actorName: session.fullName,
         schoolId: user.schoolId || activeSchoolId,
         action: 'USER_PIN_RESET',
-        details: `Issued a new temporary 6-digit PIN for "${user.username}". First-login change required.`,
+        details: `Issued a new temporary 6-digit PIN for "${user.username}".${offlineSaved ? ' Queued for D1 sync.' : ''}`,
       });
     });
+
+    if (offlineSaved) {
+      await enqueueSyncAction('reset_pin', { userId: user.id, newPin }, user.schoolId || activeSchoolId);
+    }
 
     setIssuedCreds({
       fullName: user.fullName,
@@ -232,6 +341,7 @@ export default function UserManagement() {
       role: user.role,
       pin: newPin,
       isReset: true,
+      offlineSaved,
     });
   };
 
@@ -242,6 +352,23 @@ export default function UserManagement() {
       return;
     }
 
+    setSyncNotice(null);
+    let offlineSaved = false;
+
+    if (getOnlineToken()) {
+      const res = await apiFetch(`/api/users/${encodeURIComponent(userToDelete.id)}`, {
+        method: 'DELETE',
+      });
+      if (!res.ok && !res.offline && res.status !== 404) {
+        setSyncNotice({ type: 'error', text: res.error || 'Could not delete user on the server.' });
+        setUserToDelete(null);
+        return;
+      }
+      offlineSaved = res.offline;
+    } else {
+      offlineSaved = true;
+    }
+
     await db.transaction('rw', [db.users, db.auditLogs], async () => {
       await db.users.delete(userToDelete.id);
       await db.auditLogs.add({
@@ -250,9 +377,17 @@ export default function UserManagement() {
         actorName: session.fullName,
         schoolId: userToDelete.schoolId || activeSchoolId,
         action: 'USER_DELETED',
-        details: `Deleted user account "${userToDelete.username}" (${userToDelete.role}).`,
+        details: `Deleted user account "${userToDelete.username}" (${userToDelete.role}).${offlineSaved ? ' Queued for D1 sync.' : ''}`,
       });
     });
+
+    if (offlineSaved) {
+      await enqueueSyncAction('delete_user', { userId: userToDelete.id }, userToDelete.schoolId || activeSchoolId);
+      setSyncNotice({
+        type: 'info',
+        text: `Removed "@${userToDelete.username}" locally. The deletion will sync to Cloudflare D1 once connected.`,
+      });
+    }
 
     setUserToDelete(null);
   };
@@ -296,6 +431,26 @@ export default function UserManagement() {
           <span>Create New User</span>
         </button>
       </div>
+
+      {syncNotice && (
+        <div
+          className={`p-4 rounded-2xl border text-sm sm:text-base font-bold flex items-start justify-between gap-3 ${
+            syncNotice.type === 'error'
+              ? 'bg-red-50 dark:bg-red-950/40 border-red-300 dark:border-red-800 text-red-800 dark:text-red-200'
+              : 'bg-amber-50 dark:bg-amber-500/10 border-amber-200 dark:border-amber-500/30 text-amber-900 dark:text-amber-200'
+          }`}
+        >
+          <span>{syncNotice.text}</span>
+          <button
+            type="button"
+            onClick={() => setSyncNotice(null)}
+            className="shrink-0 p-1 rounded-lg hover:bg-black/5 cursor-pointer"
+            aria-label="Dismiss notice"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {/* Stats Summary */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
@@ -595,9 +750,10 @@ export default function UserManagement() {
               <button
                 type="submit"
                 form="create-user-form"
-                className="min-h-[48px] px-6 rounded-xl bg-primary text-white font-extrabold text-base hover:opacity-95 transition-opacity cursor-pointer"
+                disabled={isSaving}
+                className="min-h-[48px] px-6 rounded-xl bg-primary text-white font-extrabold text-base hover:opacity-95 transition-opacity cursor-pointer disabled:opacity-60"
               >
-                Create User &amp; Issue PIN
+                {isSaving ? 'Saving...' : 'Create User & Issue PIN'}
               </button>
             </div>
           </div>
@@ -659,6 +815,11 @@ export default function UserManagement() {
             <p className="text-sm text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 rounded-xl p-3 font-semibold">
               First-login security: this user will be required to change their PIN and advised to set a long password (12+ characters).
             </p>
+            {issuedCreds.offlineSaved && (
+              <p className="text-xs font-bold text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 rounded-xl px-3 py-2">
+                Saved offline on this device — will sync to Cloudflare D1 automatically upon connection.
+              </p>
+            )}
 
             <div className="flex flex-col sm:flex-row gap-2">
               <button

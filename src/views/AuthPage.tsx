@@ -18,6 +18,14 @@ import {
 import { db, setCurrentSession } from '../db';
 import type { School, SchoolLevel, SchoolOwnership, UserAccount, UserSession } from '../types';
 import LegalModal, { type LegalDocType } from '../components/LegalModal';
+import { apiFetch, getOnlineToken, setOnlineToken } from '../services/apiClient';
+import {
+  cacheSchoolFromServer,
+  cacheUserFromServer,
+  enqueueSyncAction,
+  syncPendingQueue,
+} from '../services/syncService';
+import { hashSecret, isHashedSecret, verifySecret } from '../utils/authCrypto';
 
 interface AuthPageProps {
   initialMode?: 'signin' | 'register';
@@ -86,6 +94,7 @@ export default function AuthPage({
   const [pin, setPin] = useState('');
   const [showPin, setShowPin] = useState(false);
   const [authError, setAuthError] = useState('');
+  const [authNotice, setAuthNotice] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [showDemoHelp, setShowDemoHelp] = useState(false);
 
@@ -118,19 +127,29 @@ export default function AuthPage({
     username: string;
     recoveryCodes: string[];
     requiresApproval: boolean;
+    offlineSaved?: boolean;
   } | null>(null);
   const [copiedCodes, setCopiedCodes] = useState(false);
   const [activeLegalDoc, setActiveLegalDoc] = useState<LegalDocType | null>(null);
 
-  const finalizeSession = (user: UserAccount, activeSchoolId: string) => {
+  const finalizeSession = (
+    user: UserAccount,
+    activeSchoolId: string,
+    authMode: 'online' | 'offline',
+    expiresAt?: number
+  ) => {
     const session: UserSession = {
       userId: user.id,
       schoolId: activeSchoolId,
       username: user.username,
       role: user.role,
       fullName: user.fullName,
-      token: `local_${Date.now()}_${Math.random().toString(36).slice(2)}`,
-      expiresAt: Date.now() + 24 * 60 * 60 * 1000,
+      // Online Bearer token stays strictly in memory (apiClient.ts); never written to localStorage
+      token: authMode === 'online' ? 'online_session' : `offline_${Date.now()}_${Math.random().toString(36).slice(2)}`,
+      expiresAt: expiresAt || Date.now() + 24 * 60 * 60 * 1000,
+      authMode,
+      mustChangePin: !!user.mustChangePin,
+      isPlatformOwner: user.role === 'PlatformOwner',
     };
     setCurrentSession(session);
     onAuthSuccess(session);
@@ -139,51 +158,128 @@ export default function AuthPage({
   const handleSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError('');
+    setAuthNotice('');
     setIsSubmitting(true);
 
     try {
       const normalizedSchool = schoolCode.trim().toLowerCase();
       const normalizedUser = username.trim().toLowerCase();
-      const users = await db.users.toArray();
 
-      // Match by username and school (PlatformOwner can sign in with any school code)
+      // 1. Try Cloudflare D1 Worker API first
+      const apiRes = await apiFetch<{
+        token: string;
+        expiresAt: number;
+        user: {
+          id: string;
+          schoolId: string;
+          username: string;
+          fullName: string;
+          email?: string;
+          phone?: string;
+          role: UserAccount['role'];
+          mustChangePin?: boolean;
+          isPlatformOwner?: boolean;
+        };
+        school: School | null;
+      }>('/api/auth/login', {
+        method: 'POST',
+        body: { schoolCode: normalizedSchool, username: normalizedUser, pin },
+        skipAuth: true,
+      });
+
+      // Server explicitly rejected credentials or school status — do NOT bypass offline
+      if (!apiRes.ok && !apiRes.offline) {
+        setAuthError(apiRes.error || 'Invalid school code, username, or PIN/password. Please try again.');
+        return;
+      }
+
+      if (apiRes.ok && apiRes.data) {
+        setOnlineToken(apiRes.data.token);
+        if (apiRes.data.school) {
+          await cacheSchoolFromServer(apiRes.data.school);
+        }
+        await cacheUserFromServer(apiRes.data.user, pin);
+
+        const cachedUser: UserAccount = {
+          id: apiRes.data.user.id,
+          schoolId: apiRes.data.user.schoolId,
+          username: apiRes.data.user.username,
+          fullName: apiRes.data.user.fullName,
+          email: apiRes.data.user.email,
+          phone: apiRes.data.user.phone,
+          role: apiRes.data.user.role,
+          mustChangePin: !!apiRes.data.user.mustChangePin,
+          pinHash: '',
+        };
+
+        void syncPendingQueue();
+
+        if (cachedUser.mustChangePin) {
+          setPendingUser(cachedUser);
+          return;
+        }
+
+        finalizeSession(
+          cachedUser,
+          cachedUser.schoolId || normalizedSchool || 'comfort-academy',
+          'online',
+          apiRes.data.expiresAt
+        );
+        return;
+      }
+
+      // 2. Offline fallback: verify locally against IndexedDB (supports PBKDF2 & legacy local accounts)
+      const users = await db.users.toArray();
       const user = users.find(
         (u) =>
           u.username.toLowerCase() === normalizedUser &&
           (u.role === 'PlatformOwner' || (u.schoolId || '').toLowerCase() === normalizedSchool)
       );
 
-      if (!user || user.pinHash !== pin) {
+      if (!user) {
+        setAuthError('Offline mode: no cached account matches those details on this device. Connect to the internet to sign in for the first time.');
+        return;
+      }
+
+      const secretValid = await verifySecret(pin, user.pinHash);
+      if (!secretValid) {
         setAuthError('Invalid school code, username, or PIN/password. Please try again.');
         return;
       }
 
+      // Upgrade any legacy plaintext local secret to PBKDF2 immediately
       let activeUser: UserAccount = user;
+      if (!isHashedSecret(user.pinHash)) {
+        const upgradedHash = await hashSecret(pin);
+        await db.users.update(user.id, { pinHash: upgradedHash });
+        activeUser = { ...user, pinHash: upgradedHash };
+      }
+
       const isBootstrapSuperAdmin = isInitialSuperAdmin(
-        user.schoolId || normalizedSchool,
-        user.username
+        activeUser.schoolId || normalizedSchool,
+        activeUser.username
       );
 
       if (isBootstrapSuperAdmin) {
-        const school = await db.schools.get(user.schoolId || normalizedSchool);
+        const school = await db.schools.get(activeUser.schoolId || normalizedSchool);
         if (school?.status === 'Suspended') {
           setAuthError(`"${school.name}" is currently suspended. Contact support for assistance.`);
           return;
         }
-        if (user.role !== 'PlatformOwner') {
-          await db.users.update(user.id, { role: 'PlatformOwner' });
-          activeUser = { ...user, role: 'PlatformOwner' };
+        if (activeUser.role !== 'PlatformOwner') {
+          await db.users.update(activeUser.id, { role: 'PlatformOwner' });
+          activeUser = { ...activeUser, role: 'PlatformOwner' };
           await db.auditLogs.add({
             timestamp: new Date().toISOString(),
-            actorId: user.id,
-            actorName: user.fullName,
-            schoolId: user.schoolId || normalizedSchool,
+            actorId: activeUser.id,
+            actorName: activeUser.fullName,
+            schoolId: activeUser.schoolId || normalizedSchool,
             action: 'INITIAL_SUPER_ADMIN_ACTIVATED',
-            details: `Activated initial Super Admin access for "${user.username}" (${user.schoolId || normalizedSchool}).`,
+            details: `Activated initial Super Admin access for "${activeUser.username}" (${activeUser.schoolId || normalizedSchool}).`,
           });
         }
-      } else if (user.role !== 'PlatformOwner') {
-        const school = await db.schools.get(user.schoolId || normalizedSchool);
+      } else if (activeUser.role !== 'PlatformOwner') {
+        const school = await db.schools.get(activeUser.schoolId || normalizedSchool);
         if (!school) {
           setAuthError('The selected school account could not be found.');
           return;
@@ -200,12 +296,14 @@ export default function AuthPage({
         }
       }
 
+      setAuthNotice('Signed in offline using this device’s saved records. Changes will sync automatically once connected.');
+
       if (activeUser.mustChangePin) {
         setPendingUser(activeUser);
         return;
       }
 
-      finalizeSession(activeUser, activeUser.schoolId || normalizedSchool || 'comfort-academy');
+      finalizeSession(activeUser, activeUser.schoolId || normalizedSchool || 'comfort-academy', 'offline');
     } catch (err) {
       console.error(err);
       setAuthError('Unable to sign in right now. Please try again.');
@@ -232,13 +330,41 @@ export default function AuthPage({
       return;
     }
 
-    await db.users.update(pendingUser.id, {
-      pinHash: newPin,
-      mustChangePin: false,
-    });
-    const updatedUser = { ...pendingUser, pinHash: newPin, mustChangePin: false };
-    setPendingUser(null);
-    finalizeSession(updatedUser, updatedUser.schoolId || 'comfort-academy');
+    setIsSubmitting(true);
+    try {
+      let authMode: 'online' | 'offline' = getOnlineToken() ? 'online' : 'offline';
+
+      if (authMode === 'online') {
+        const res = await apiFetch('/api/auth/change-password', {
+          method: 'POST',
+          body: { newPin },
+        });
+        if (!res.ok && !res.offline) {
+          setAuthError(res.error || 'Could not update your password. Please try again.');
+          return;
+        }
+        if (res.offline) {
+          authMode = 'offline';
+          await enqueueSyncAction('change_password', { newPin }, pendingUser.schoolId);
+        }
+      } else {
+        await enqueueSyncAction('change_password', { newPin }, pendingUser.schoolId);
+      }
+
+      const hashedPin = await hashSecret(newPin);
+      await db.users.update(pendingUser.id, {
+        pinHash: hashedPin,
+        mustChangePin: false,
+      });
+      const updatedUser = { ...pendingUser, pinHash: hashedPin, mustChangePin: false };
+      setPendingUser(null);
+      finalizeSession(updatedUser, updatedUser.schoolId || 'comfort-academy', authMode);
+    } catch (err) {
+      console.error(err);
+      setAuthError('Unable to update password right now. Please try again.');
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   const handleRegisterSchool = async (e: React.FormEvent) => {
@@ -260,14 +386,77 @@ export default function AuthPage({
 
     setIsSubmitting(true);
     try {
-      let schoolId = slugifySchoolId(regSchoolName);
+      const baseSlug = slugifySchoolId(regSchoolName);
+      const adminUsername = regAdminUsername.trim().toLowerCase().replace(/\s+/g, '');
+
+      const registrationPayload = {
+        schoolId: baseSlug,
+        schoolName: regSchoolName.trim(),
+        motto: regMotto.trim() || 'Excellence in Education',
+        address: regAddress.trim(),
+        phone: regPhone.trim(),
+        email: regEmail.trim(),
+        website: regWebsite.trim() || undefined,
+        level: regLevel,
+        ownership: regOwnership,
+        currency: regCurrency,
+        adminName: regAdminName.trim(),
+        adminUsername,
+        adminPhone: regAdminPhone.trim() || regPhone.trim(),
+        adminEmail: regAdminEmail.trim() || regEmail.trim(),
+        adminPin: regAdminPin,
+      };
+
+      // 1. Try Cloudflare D1 Worker API first
+      const apiRes = await apiFetch<{
+        school: School;
+        user: {
+          id: string;
+          schoolId: string;
+          username: string;
+          fullName: string;
+          role: UserAccount['role'];
+          mustChangePin?: boolean;
+          email?: string;
+          phone?: string;
+        };
+        recoveryCodes: string[];
+        requiresApproval: boolean;
+      }>('/api/auth/register-school', {
+        method: 'POST',
+        body: registrationPayload,
+        skipAuth: true,
+      });
+
+      if (!apiRes.ok && !apiRes.offline) {
+        setRegError(apiRes.error || 'Could not complete school registration. Please check your entries.');
+        return;
+      }
+
+      if (apiRes.ok && apiRes.data) {
+        await cacheSchoolFromServer(apiRes.data.school);
+        await cacheUserFromServer(apiRes.data.user, regAdminPin);
+        setRegSuccess({
+          schoolName: apiRes.data.school.name,
+          schoolCode: apiRes.data.school.id,
+          username: apiRes.data.user.username,
+          recoveryCodes: apiRes.data.recoveryCodes,
+          requiresApproval: apiRes.data.requiresApproval,
+          offlineSaved: false,
+        });
+        setSchoolCode(apiRes.data.school.id);
+        setUsername(apiRes.data.user.username);
+        return;
+      }
+
+      // 2. Offline fallback: save in IndexedDB with PBKDF2 hash and queue automatic D1 sync
+      let schoolId = baseSlug;
       const existing = await db.schools.get(schoolId);
       if (existing) {
         schoolId = `${schoolId}-${Math.floor(100 + Math.random() * 900)}`;
       }
-
-      const adminUsername = regAdminUsername.trim().toLowerCase().replace(/\s+/g, '');
       const isBootstrapSuperAdmin = isInitialSuperAdmin(schoolId, adminUsername);
+      const hashedPin = await hashSecret(regAdminPin);
 
       const newSchool: School = {
         id: schoolId,
@@ -289,7 +478,7 @@ export default function AuthPage({
         id: `usr-${crypto.randomUUID ? crypto.randomUUID() : Date.now()}`,
         schoolId,
         username: adminUsername,
-        pinHash: regAdminPin,
+        pinHash: hashedPin,
         mustChangePin: false,
         role: isBootstrapSuperAdmin ? 'PlatformOwner' : 'TenantAdmin',
         fullName: regAdminName.trim(),
@@ -307,10 +496,16 @@ export default function AuthPage({
           schoolId,
           action: isBootstrapSuperAdmin ? 'INITIAL_SUPER_ADMIN_REGISTERED' : 'SCHOOL_REGISTERED',
           details: isBootstrapSuperAdmin
-            ? `Registered initial Super Admin account for "${newSchool.name}" (${schoolId}).`
-            : `Registered "${newSchool.name}" (${newSchool.level}, ${newSchool.ownership}) with Pending approval status.`,
+            ? `Registered initial Super Admin account offline for "${newSchool.name}" (${schoolId}). Queued for D1 sync.`
+            : `Registered "${newSchool.name}" (${newSchool.level}, ${newSchool.ownership}) offline. Queued for D1 sync.`,
         });
       });
+
+      await enqueueSyncAction(
+        'register_school',
+        { ...registrationPayload, schoolId },
+        schoolId
+      );
 
       const recoveryCodes = generateRecoveryCodes();
       setRegSuccess({
@@ -319,6 +514,7 @@ export default function AuthPage({
         username: adminUsername,
         recoveryCodes,
         requiresApproval: !isBootstrapSuperAdmin,
+        offlineSaved: true,
       });
       setSchoolCode(schoolId);
       setUsername(adminUsername);
@@ -517,9 +713,10 @@ export default function AuthPage({
               </div>
               <button
                 type="submit"
-                className="w-full min-h-[52px] bg-primary text-white font-extrabold text-base rounded-xl shadow-sm hover:opacity-95 transition-opacity cursor-pointer"
+                disabled={isSubmitting}
+                className="w-full min-h-[52px] bg-primary text-white font-extrabold text-base rounded-xl shadow-sm hover:opacity-95 transition-opacity cursor-pointer disabled:opacity-60"
               >
-                Save Password &amp; Continue
+                {isSubmitting ? 'Saving...' : 'Save Password & Continue'}
               </button>
             </form>
           </div>
@@ -541,6 +738,13 @@ export default function AuthPage({
                 </div>
               )}
 
+              {authNotice && (
+                <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 text-amber-900 dark:text-amber-200 text-sm flex items-start gap-2.5">
+                  <ShieldCheck className="w-5 h-5 mt-0.5 shrink-0" />
+                  <span>{authNotice}</span>
+                </div>
+              )}
+
               <form onSubmit={handleSignIn} className="space-y-4">
                 <div>
                   <label className="block text-sm font-bold text-[#111111] dark:text-slate-200 mb-1.5">
@@ -550,6 +754,9 @@ export default function AuthPage({
                     type="text"
                     required
                     list="available-schools"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
                     value={schoolCode}
                     onChange={(e) => setSchoolCode(e.target.value)}
                     placeholder="e.g. comfort-academy"
@@ -571,6 +778,10 @@ export default function AuthPage({
                   <input
                     type="text"
                     required
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
+                    autoComplete="username"
                     value={username}
                     onChange={(e) => setUsername(e.target.value)}
                     placeholder="e.g. admin, teacher, parent, or admission no."
@@ -586,6 +797,10 @@ export default function AuthPage({
                     <input
                       type={showPin ? 'text' : 'password'}
                       required
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      autoComplete="current-password"
                       value={pin}
                       onChange={(e) => setPin(e.target.value)}
                       placeholder="Enter your PIN or password"
@@ -710,6 +925,15 @@ export default function AuthPage({
                   </>
                 )}
               </p>
+              {regSuccess.offlineSaved ? (
+                <p className="text-xs font-bold text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 rounded-xl px-3 py-2">
+                  Saved offline on this device. It will automatically sync to Cloudflare D1 once connected.
+                </p>
+              ) : (
+                <p className="text-xs font-bold text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/30 rounded-xl px-3 py-2">
+                  Saved to Cloudflare D1 database — you can now access this account from any device.
+                </p>
+              )}
             </div>
 
             <div className="p-4 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 space-y-1 text-sm">
