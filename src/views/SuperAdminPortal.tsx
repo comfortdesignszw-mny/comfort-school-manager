@@ -1,11 +1,30 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../db';
-import { ShieldCheck, CheckCircle, XCircle, Building2, AlertTriangle } from 'lucide-react';
+import type { School, SchoolStatus } from '../types';
+import { ShieldCheck, CheckCircle, XCircle, Building2, X } from 'lucide-react';
+import { apiFetch, getOnlineToken } from '../services/apiClient';
+import { cacheSchoolFromServer, enqueueSyncAction } from '../services/syncService';
 
 export default function SuperAdminPortal() {
   const schools = useLiveQuery(() => db.schools.toArray()) || [];
   const [filter, setFilter] = useState<'All' | 'Pending' | 'Approved'>('All');
+  const [notice, setNotice] = useState<{ type: 'info' | 'error'; text: string } | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!getOnlineToken()) return;
+    let cancelled = false;
+    void apiFetch<{ schools: School[] }>('/api/schools').then(async (res) => {
+      if (cancelled || !res.ok || !res.data?.schools) return;
+      for (const s of res.data.schools) {
+        await cacheSchoolFromServer(s);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const filteredSchools = schools.filter(s => {
     if (filter === 'Pending') return s.status === 'Pending';
@@ -13,13 +32,41 @@ export default function SuperAdminPortal() {
     return true;
   });
 
-  const handleApprove = async (id: string) => {
-    await db.schools.update(id, { status: 'Approved' });
+  const updateSchoolStatus = async (id: string, status: SchoolStatus) => {
+    setNotice(null);
+    setBusyId(id);
+    try {
+      let offlineSaved = false;
+      if (getOnlineToken()) {
+        const res = await apiFetch(`/api/schools/${encodeURIComponent(id)}/status`, {
+          method: 'PATCH',
+          body: { status },
+        });
+        if (!res.ok && !res.offline) {
+          setNotice({ type: 'error', text: res.error || 'Could not update school status on server.' });
+          return;
+        }
+        offlineSaved = res.offline;
+      } else {
+        offlineSaved = true;
+      }
+
+      await db.schools.update(id, { status });
+
+      if (offlineSaved) {
+        await enqueueSyncAction('update_school_status', { schoolId: id, status }, id);
+        setNotice({
+          type: 'info',
+          text: `Saved "${status}" locally. It will sync to Cloudflare D1 automatically when connected.`,
+        });
+      }
+    } finally {
+      setBusyId(null);
+    }
   };
 
-  const handleSuspend = async (id: string) => {
-    await db.schools.update(id, { status: 'Suspended' });
-  };
+  const handleApprove = (id: string) => updateSchoolStatus(id, 'Approved');
+  const handleSuspend = (id: string) => updateSchoolStatus(id, 'Suspended');
 
   return (
     <div className="space-y-6">
@@ -45,6 +92,26 @@ export default function SuperAdminPortal() {
           ))}
         </div>
       </div>
+
+      {notice && (
+        <div
+          className={`p-4 rounded-2xl border text-sm font-bold flex items-start justify-between gap-3 ${
+            notice.type === 'error'
+              ? 'bg-red-50 dark:bg-red-950/40 border-red-300 dark:border-red-800 text-red-800 dark:text-red-200'
+              : 'bg-amber-50 dark:bg-amber-500/10 border-amber-200 dark:border-amber-500/30 text-amber-900 dark:text-amber-200'
+          }`}
+        >
+          <span>{notice.text}</span>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            className="shrink-0 p-1 rounded-lg hover:bg-black/5 cursor-pointer"
+            aria-label="Dismiss notice"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
         {filteredSchools.map(school => (
@@ -77,24 +144,27 @@ export default function SuperAdminPortal() {
             <div className="mt-6 pt-4 border-t border-gray-100 dark:border-slate-800 flex justify-end gap-2">
               {school.status === 'Pending' && (
                 <button
-                  onClick={() => handleApprove(school.id)}
-                  className="px-4 py-2 bg-emerald-600 text-white rounded-xl text-xs font-bold hover:bg-emerald-700 transition-colors flex items-center gap-1.5 cursor-pointer"
+                  disabled={busyId === school.id}
+                  onClick={() => void handleApprove(school.id)}
+                  className="px-4 py-2 bg-emerald-600 text-white rounded-xl text-xs font-bold hover:bg-emerald-700 disabled:opacity-60 transition-colors flex items-center gap-1.5 cursor-pointer"
                 >
                   <CheckCircle className="w-4 h-4" /> Approve Tenant
                 </button>
               )}
               {school.status === 'Approved' && (
                 <button
-                  onClick={() => handleSuspend(school.id)}
-                  className="px-4 py-2 bg-rose-600 text-white rounded-xl text-xs font-bold hover:bg-rose-700 transition-colors flex items-center gap-1.5 cursor-pointer"
+                  disabled={busyId === school.id}
+                  onClick={() => void handleSuspend(school.id)}
+                  className="px-4 py-2 bg-rose-600 text-white rounded-xl text-xs font-bold hover:bg-rose-700 disabled:opacity-60 transition-colors flex items-center gap-1.5 cursor-pointer"
                 >
                   <XCircle className="w-4 h-4" /> Suspend
                 </button>
               )}
               {school.status === 'Suspended' && (
                 <button
-                  onClick={() => handleApprove(school.id)}
-                  className="px-4 py-2 bg-primary text-white rounded-xl text-xs font-bold hover:bg-primary/95 transition-colors flex items-center gap-1.5 cursor-pointer"
+                  disabled={busyId === school.id}
+                  onClick={() => void handleApprove(school.id)}
+                  className="px-4 py-2 bg-primary text-white rounded-xl text-xs font-bold hover:bg-primary/95 disabled:opacity-60 transition-colors flex items-center gap-1.5 cursor-pointer"
                 >
                   Reactivate
                 </button>

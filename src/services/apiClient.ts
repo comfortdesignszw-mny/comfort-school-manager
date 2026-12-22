@@ -17,7 +17,7 @@ export interface ApiResult<T = Record<string, unknown>> {
   error?: string;
 }
 
-const REQUEST_TIMEOUT_MS = 8000;
+const REQUEST_TIMEOUT_MS = 6000;
 
 export async function apiFetch<T = Record<string, unknown>>(
   path: string,
@@ -26,23 +26,16 @@ export async function apiFetch<T = Record<string, unknown>>(
     body?: unknown;
     token?: string | null;
     skipAuth?: boolean;
+    timeoutMs?: number;
   } = {}
 ): Promise<ApiResult<T>> {
-  if (typeof navigator !== 'undefined' && !navigator.onLine) {
-    return {
-      ok: false,
-      offline: true,
-      status: 0,
-      error: 'No network connection detected.',
-    };
-  }
-
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? REQUEST_TIMEOUT_MS);
 
   try {
     const headers: Record<string, string> = {
       Accept: 'application/json',
+      'Cache-Control': 'no-cache',
     };
 
     if (options.body !== undefined) {
@@ -54,12 +47,14 @@ export async function apiFetch<T = Record<string, unknown>>(
       headers['Authorization'] = `Bearer ${tokenToUse}`;
     }
 
+    // Always attempt the real network request immediately; do not trust stale navigator.onLine on mobile
     const response = await fetch(path, {
       method: options.method || 'GET',
       headers,
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
       signal: controller.signal,
       credentials: 'same-origin',
+      cache: 'no-store',
     });
 
     const contentType = response.headers.get('content-type') || '';

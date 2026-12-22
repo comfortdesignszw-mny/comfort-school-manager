@@ -60,7 +60,8 @@ export type SyncActionType =
   | 'create_user'
   | 'reset_pin'
   | 'delete_user'
-  | 'change_password';
+  | 'change_password'
+  | 'update_school_status';
 
 export interface SyncQueueItem {
   id: string;

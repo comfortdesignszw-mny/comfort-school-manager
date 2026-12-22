@@ -1,9 +1,11 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
   ArrowLeft,
   Building2,
   CheckCircle2,
+  Cloud,
+  CloudOff,
   Copy,
   Eye,
   EyeOff,
@@ -18,7 +20,7 @@ import {
 import { db, setCurrentSession } from '../db';
 import type { School, SchoolLevel, SchoolOwnership, UserAccount, UserSession } from '../types';
 import LegalModal, { type LegalDocType } from '../components/LegalModal';
-import { apiFetch, getOnlineToken, setOnlineToken } from '../services/apiClient';
+import { apiFetch, checkApiHealth, getOnlineToken, setOnlineToken } from '../services/apiClient';
 import {
   cacheSchoolFromServer,
   cacheUserFromServer,
@@ -87,6 +89,38 @@ export default function AuthPage({
 }: AuthPageProps) {
   const [mode, setMode] = useState<'signin' | 'register'>(initialMode);
   const schools = useLiveQuery(() => db.schools.toArray()) || [];
+  const [connectionState, setConnectionState] = useState<'checking' | 'online' | 'offline'>('checking');
+
+  useEffect(() => {
+    let active = true;
+    const probe = () => {
+      void checkApiHealth().then((up) => {
+        if (!active) return;
+        setConnectionState(up ? 'online' : 'offline');
+        if (up) {
+          void syncPendingQueue();
+        }
+      });
+    };
+    probe();
+    const onFocus = () => probe();
+    const onOnline = () => probe();
+    const onOffline = () => setConnectionState('offline');
+    const onVis = () => {
+      if (document.visibilityState === 'visible') probe();
+    };
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      active = false;
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, []);
 
   // Sign In state
   const [schoolCode, setSchoolCode] = useState('comfort-academy');
@@ -189,11 +223,13 @@ export default function AuthPage({
 
       // Server explicitly rejected credentials or school status — do NOT bypass offline
       if (!apiRes.ok && !apiRes.offline) {
+        setConnectionState('online');
         setAuthError(apiRes.error || 'Invalid school code, username, or PIN/password. Please try again.');
         return;
       }
 
       if (apiRes.ok && apiRes.data) {
+        setConnectionState('online');
         setOnlineToken(apiRes.data.token);
         if (apiRes.data.school) {
           await cacheSchoolFromServer(apiRes.data.school);
@@ -229,6 +265,7 @@ export default function AuthPage({
       }
 
       // 2. Offline fallback: verify locally against IndexedDB (supports PBKDF2 & legacy local accounts)
+      setConnectionState('offline');
       const users = await db.users.toArray();
       const user = users.find(
         (u) =>
@@ -429,11 +466,13 @@ export default function AuthPage({
       });
 
       if (!apiRes.ok && !apiRes.offline) {
+        setConnectionState('online');
         setRegError(apiRes.error || 'Could not complete school registration. Please check your entries.');
         return;
       }
 
       if (apiRes.ok && apiRes.data) {
+        setConnectionState('online');
         await cacheSchoolFromServer(apiRes.data.school);
         await cacheUserFromServer(apiRes.data.user, regAdminPin);
         setRegSuccess({
@@ -450,6 +489,7 @@ export default function AuthPage({
       }
 
       // 2. Offline fallback: save in IndexedDB with PBKDF2 hash and queue automatic D1 sync
+      setConnectionState('offline');
       let schoolId = baseSlug;
       const existing = await db.schools.get(schoolId);
       if (existing) {
@@ -571,6 +611,23 @@ export default function AuthPage({
       </header>
 
       <main className="flex-1 w-full max-w-5xl mx-auto px-4 sm:px-6 py-8 sm:py-12">
+        {/* Live Connection Indicator */}
+        {connectionState !== 'checking' && (
+          <div className="max-w-xl mx-auto mb-3 flex items-center justify-center">
+            {connectionState === 'online' ? (
+              <span className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-700 dark:text-emerald-400">
+                <Cloud className="w-3.5 h-3.5" />
+                Connected — verifying directly with Cloudflare D1
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-700 dark:text-amber-300">
+                <CloudOff className="w-3.5 h-3.5" />
+                Offline — will try live connection first, then use saved local cache
+              </span>
+            )}
+          </div>
+        )}
+
         {/* Mode Switcher Tabs */}
         <div className="max-w-xl mx-auto mb-8 flex gap-2 p-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-xs">
           <button

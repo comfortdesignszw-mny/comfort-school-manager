@@ -262,6 +262,23 @@ export async function syncPendingQueue(): Promise<{ synced: number; failed: numb
           await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
           failed++;
         }
+      } else if (item.type === 'update_school_status') {
+        const schoolId = String(item.payload.schoolId || '');
+        const status = String(item.payload.status || '');
+        const res = await apiFetch(`/api/schools/${encodeURIComponent(schoolId)}/status`, {
+          method: 'PATCH',
+          body: { status },
+        });
+        if (res.ok || res.status === 404) {
+          await db.syncQueue.delete(item.id);
+          synced++;
+        } else if (res.offline) {
+          emit({ state: 'offline' });
+          return { synced, failed, offline: true };
+        } else {
+          await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
+          failed++;
+        }
       }
     }
 
@@ -288,16 +305,26 @@ export function startAutoSync(): () => void {
   const handleOffline = () => {
     emit({ state: 'offline' });
   };
+  const handleVisibility = () => {
+    if (document.visibilityState === 'visible') {
+      void syncPendingQueue();
+    }
+  };
+  const handleFocus = () => {
+    void syncPendingQueue();
+  };
 
   window.addEventListener('online', handleOnline);
   window.addEventListener('offline', handleOffline);
+  window.addEventListener('focus', handleFocus);
+  document.addEventListener('visibilitychange', handleVisibility);
 
   void refreshPendingCount().then(() => {
     void syncPendingQueue();
   });
 
   syncTimer = setInterval(() => {
-    if (navigator.onLine && currentState.pendingCount > 0) {
+    if (currentState.pendingCount > 0 || currentState.state === 'offline') {
       void syncPendingQueue();
     }
   }, 30000);
@@ -305,6 +332,8 @@ export function startAutoSync(): () => void {
   return () => {
     window.removeEventListener('online', handleOnline);
     window.removeEventListener('offline', handleOffline);
+    window.removeEventListener('focus', handleFocus);
+    document.removeEventListener('visibilitychange', handleVisibility);
     if (syncTimer) clearInterval(syncTimer);
     syncTimer = null;
     started = false;
