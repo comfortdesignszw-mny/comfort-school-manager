@@ -1,0 +1,56 @@
+#:schema node_modules/wrangler/config-schema.json
+name = "comfort-school-manager"
+compatibility_date = "2026-01-01"
+
+# Uncomment once you add your Cloudflare Worker API entry point (worker/index.ts)
+# main = "worker/index.ts"
+
+# Serve the built Vite React app from ./dist
+[assets]
+directory = "./dist"
+not_found_handling = "single-page-application"
+# Uncomment once `main = "worker/index.ts"` is enabled so /api/* hits the Worker first:
+# binding = "ASSETS"
+# run_worker_first = ["/api/*"]
+
+# ---------------------------------------------------------------------
+# Cloudflare D1 Database Binding
+# Replace database_name and database_id with the values from your
+# Cloudflare Dashboard -> Workers & Pages -> D1 SQL Database
+# ---------------------------------------------------------------------
+[[d1_databases]]
+binding = "DB"
+database_name = "comfort-school-manager"
+database_id = "name = "comfort-school-manager"
+main = "worker/index.ts"
+compatibility_date = "2026-01-01"
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "comfort-school-manager"
+database_id = "b6b59774-df28-4f8d-af9c-4a4da67b88f7"
+
+# Optional for photos, payment slips & documents:
+[[r2_buckets]]
+binding = "FILES"
+bucket_name = "comfort-school-files"
+migrations_dir = "migrations"
+
+# ---------------------------------------------------------------------
+# Optional: Cloudflare R2 Bucket Binding for compressed photos,
+# payment slips, assignments, and school documents
+# ---------------------------------------------------------------------
+# [[r2_buckets]]
+# binding = "FILES"
+# bucket_name = "comfort-school-files"
+
+# ---------------------------------------------------------------------
+# IMPORTANT: Never store secrets (SESSION_SECRET, API keys, etc.) here.
+# Set secrets via Cloudflare Dashboard -> Settings -> Variables & Secrets
+# or run: npx wrangler secret put SESSION_SECRET
+# ---------------------------------------------------------------------
