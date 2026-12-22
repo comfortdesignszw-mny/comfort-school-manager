@@ -222,6 +222,8 @@ export interface Notice {
 export interface Staff {
   id?: number;
   schoolId?: string;
+  userId?: string;
+  username?: string;
   fullName: string;
   title: string;
   contact?: string;
