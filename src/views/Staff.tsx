@@ -179,6 +179,7 @@ function StaffFormModal({ staff, onClose }: StaffFormModalProps) {
               >
                 <option value="Teacher">Teacher</option>
                 <option value="Lecturer">Lecturer</option>
+                <option value="Bursar">Bursar</option>
                 <option value="Principal">Principal</option>
                 <option value="Dean">Dean</option>
                 <option value="Administrator">Administrator</option>

@@ -2,12 +2,13 @@ import React, { useState, useEffect } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { getSettings, saveSettings, getCurrentSession, setCurrentSession, wipeOtherSchoolsLocalData } from '../db';
 import { backupData, restoreData } from '../utils/backup';
-import { Download, Upload, Lock, Unlock, ShieldCheck, FilePlus, AlertTriangle, RotateCcw, Trash2, X, UserCircle, Save, CheckCircle2, Clock, Banknote, Camera } from 'lucide-react';
+import { Download, Upload, Lock, Unlock, ShieldCheck, FilePlus, AlertTriangle, RotateCcw, Trash2, X, UserCircle, Save, CheckCircle2, Clock, Banknote, Camera, Users } from 'lucide-react';
 import type { AppSettings } from '../types';
 import Papa from 'papaparse';
 import { db } from '../db';
 import Tooltip from '../components/Tooltip';
 import { apiFetch, getOnlineToken } from '../services/apiClient';
+import UserManagement from './UserManagement';
 
 interface SettingsProps {
   onSignOut?: () => void;
@@ -26,6 +27,7 @@ export default function Settings({ onSignOut }: SettingsProps) {
   const [needsOnboarding, setNeedsOnboarding] = useState(() =>
     Boolean(isAdmin && localStorage.getItem(`school_setup_done_${activeSchoolId}`) !== 'true')
   );
+  const [activeSettingsTab, setActiveSettingsTab] = useState<'general' | 'users'>('general');
 
   // Personal account profile state (all roles including Admin, Student, Parent)
   const [profileFullName, setProfileFullName] = useState(session?.fullName || '');
@@ -769,11 +771,50 @@ export default function Settings({ onSignOut }: SettingsProps) {
   }
 
   return (
-    <div className="max-w-4xl space-y-8 pb-12">
-      <div>
-        <h2 className="text-2xl sm:text-3xl font-black text-[#111111] dark:text-white tracking-tight">System Settings</h2>
-        <p className="text-base text-slate-600 dark:text-slate-300 mt-1">Configure your registered school profile, personal account, fee structure, start time, security, and backups.</p>
+    <div className={`${isAdmin && activeSettingsTab === 'users' ? 'max-w-6xl' : 'max-w-4xl'} space-y-8 pb-12`}>
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+        <div>
+          <h2 className="text-2xl sm:text-3xl font-black text-[#111111] dark:text-white tracking-tight">System Settings</h2>
+          <p className="text-base text-slate-600 dark:text-slate-300 mt-1">
+            {isAdmin
+              ? 'Configure your registered school profile, personal account, user accounts, fee structure, start time, security, and backups.'
+              : 'Configure your personal account, preferences, security, and backups.'}
+          </p>
+        </div>
+
+        {isAdmin && (
+          <div className="inline-flex p-1 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shrink-0 self-start sm:self-auto">
+            <button
+              type="button"
+              onClick={() => setActiveSettingsTab('general')}
+              className={`px-4 py-2 rounded-lg text-sm font-bold transition-colors cursor-pointer ${
+                activeSettingsTab === 'general'
+                  ? 'bg-white dark:bg-slate-900 text-primary dark:text-cyan-400 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              School &amp; Profile
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveSettingsTab('users')}
+              className={`px-4 py-2 rounded-lg text-sm font-bold transition-colors flex items-center gap-1.5 cursor-pointer ${
+                activeSettingsTab === 'users'
+                  ? 'bg-white dark:bg-slate-900 text-primary dark:text-cyan-400 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              <Users className="w-4 h-4" />
+              User Accounts
+            </button>
+          </div>
+        )}
       </div>
+
+      {isAdmin && activeSettingsTab === 'users' ? (
+        <UserManagement />
+      ) : (
+        <>
 
       {needsOnboarding && (
         <div className="p-4 sm:p-5 rounded-2xl bg-blue-50 dark:bg-cyan-500/10 border-2 border-primary/40 text-sm sm:text-base text-[#111111] dark:text-cyan-100 font-semibold">
@@ -1478,6 +1519,8 @@ export default function Settings({ onSignOut }: SettingsProps) {
             </div>
           </div>
         </div>
+      )}
+        </>
       )}
     </div>
   );

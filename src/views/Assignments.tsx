@@ -59,21 +59,34 @@ export default function Assignments() {
       currentUserRecord.assignedClassIds.forEach((id) => ids.add(id));
     }
     const myName = (session?.fullName || '').trim().toLowerCase();
-    classes.forEach((c) => {
-      if (c.id && c.assignedTeacherName && c.assignedTeacherName.trim().toLowerCase() === myName) {
-        ids.add(c.id);
-      }
-      if (c.id && c.subjectTeachers?.some((st) => st.teacherName.trim().toLowerCase() === myName)) {
-        ids.add(c.id);
-      }
-    });
+    if (myName) {
+      classes.forEach((c) => {
+        if (!c.id) return;
+        if (c.assignedTeacherName && c.assignedTeacherName.trim().toLowerCase() === myName) {
+          ids.add(c.id);
+        }
+        if (c.subjectTeachers?.some((st) => st.teacherName.trim().toLowerCase() === myName)) {
+          ids.add(c.id);
+        }
+        if (c.courses?.some((co) => co.lecturer?.trim().toLowerCase() === myName)) {
+          ids.add(c.id);
+        }
+      });
+    }
     return ids;
   }, [isAdmin, classes, currentUserRecord?.assignedClassIds, session?.fullName]);
 
   const [selectedClassId, setSelectedClassId] = useState<number | null>(null);
-  const activeClassId = selectedClassId ?? classes[0]?.id ?? null;
+  const firstWritableClass = useMemo(
+    () => classes.find((c) => c.id && writableClassIds.has(c.id)),
+    [classes, writableClassIds]
+  );
+  const activeClassId =
+    selectedClassId ?? (isTeacher ? firstWritableClass?.id : undefined) ?? classes[0]?.id ?? null;
   const activeClass = classes.find((c) => c.id === activeClassId);
   const canWriteActiveClass = Boolean(activeClassId && writableClassIds.has(activeClassId));
+  // Strict privacy: only the assigned teacher or school administrators can view private student answers & marks
+  const canViewPrivateSubmissions = isAdmin || canWriteActiveClass;
 
   const students = useLiveQuery(
     async () => {
@@ -110,6 +123,7 @@ export default function Assignments() {
   const [gradeFeedback, setGradeFeedback] = useState('');
   const [classNote, setClassNote] = useState('');
   const [noteSaved, setNoteSaved] = useState(false);
+  const [publishToast, setPublishToast] = useState('');
   const [gradingModeOverride, setGradingModeOverride] = useState<'auto' | 'standard' | 'units' | 'points'>('auto');
 
   // Create Assignment form state
@@ -189,11 +203,16 @@ export default function Assignments() {
       details: `Published batch assignment "${title.trim()}" (${subject.trim()}) to ${activeClass?.name || activeClassId}.`,
     });
 
+    const publishedTitle = title.trim();
     setTitle('');
     setInstructions('');
     setAttachments([]);
     setUploadError('');
     setShowCreateModal(false);
+    setPublishToast(
+      `Assignment "${publishedTitle}" sent to all ${students.length} student${students.length === 1 ? '' : 's'} in ${activeClass?.name || 'this class'}.`
+    );
+    setTimeout(() => setPublishToast(''), 5000);
   };
 
   const handleDeleteAssignment = async (assignment: Assignment) => {
@@ -330,10 +349,28 @@ export default function Assignments() {
         })}
       </div>
 
+      {activeClass && (
+        <div className="text-xs font-bold text-slate-600 dark:text-slate-300 flex flex-wrap items-center gap-2">
+          <span>
+            Class Teacher:{' '}
+            <strong className="text-primary dark:text-cyan-400">
+              {activeClass.assignedTeacherName || 'Not assigned yet (assign from Classes section)'}
+            </strong>
+          </span>
+        </div>
+      )}
+
+      {publishToast && (
+        <div className="p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-sm font-bold text-emerald-800 dark:text-emerald-300 flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          <span>{publishToast}</span>
+        </div>
+      )}
+
       {!canWriteActiveClass && isTeacher && activeClass && (
         <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 text-sm font-bold text-amber-900 dark:text-amber-200 flex items-center gap-2">
           <Lock className="w-4 h-4 shrink-0" />
-          <span>Viewing {activeClass.name} in read-only mode. You have write permission only for classes assigned to you.</span>
+          <span>Viewing {activeClass.name} in read-only mode. Private student submissions and grading are restricted to the assigned class teacher and school administrators.</span>
         </div>
       )}
 
@@ -352,7 +389,7 @@ export default function Assignments() {
         <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs">
           <Clock className="w-5 h-5 text-amber-600 mb-1" />
           <span className="text-2xl font-black text-[#111111] dark:text-white">
-            {submissions.filter((s) => s.score === undefined).length}
+            {canViewPrivateSubmissions ? submissions.filter((s) => s.score === undefined).length : '—'}
           </span>
           <span className="block text-xs font-bold text-slate-500 uppercase">Awaiting Grading</span>
         </div>
@@ -497,17 +534,29 @@ export default function Assignments() {
                   )}
                 </div>
 
-                {/* Per-student submission list */}
+                {/* Per-student submission list (STRICT PRIVACY: assigned teacher or admin only) */}
                 <div className="space-y-3">
-                  <h4 className="font-black text-base text-[#111111] dark:text-white">
-                    Student Submissions ({activeAssignmentSubs.length})
+                  <h4 className="font-black text-base text-[#111111] dark:text-white flex items-center gap-2">
+                    <Lock className="w-4 h-4 text-primary" />
+                    Private Student Submissions {canViewPrivateSubmissions ? `(${activeAssignmentSubs.length})` : ''}
                   </h4>
-                  {activeAssignmentSubs.length === 0 ? (
+                  {!canViewPrivateSubmissions ? (
+                    <div className="p-6 rounded-2xl border border-amber-200 dark:border-amber-800/40 bg-amber-50/70 dark:bg-amber-950/20 text-sm text-amber-900 dark:text-amber-200 flex items-center gap-3">
+                      <Lock className="w-5 h-5 shrink-0" />
+                      <span>
+                        Student answers, attachments, and grades for <strong>{activeClass?.name}</strong> are private and visible only to the assigned class teacher ({activeClass?.assignedTeacherName || 'Unassigned'}) and school administrators.
+                      </span>
+                    </div>
+                  ) : activeAssignmentSubs.length === 0 ? (
                     <div className="p-6 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 text-center text-sm text-slate-500">
                       No students have submitted answers for this assignment yet.
                     </div>
                   ) : (
-                    activeAssignmentSubs.map((sub) => (
+                    activeAssignmentSubs.map((sub) => {
+                      const subMax = sub.maxScore || activeAssignment.maxScore || 100;
+                      const subPct =
+                        sub.score !== undefined ? Math.round((sub.score / subMax) * 100) : null;
+                      return (
                       <div
                         key={sub.id}
                         className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3"
@@ -518,14 +567,14 @@ export default function Assignments() {
                               {sub.studentName}
                             </p>
                             <p className="text-xs text-emerald-700 dark:text-emerald-400 font-bold">
-                              Assignment [{activeAssignment.title}] submitted on{' '}
+                              Assignment [{activeAssignment.title}] submitted privately on{' '}
                               {new Date(sub.submittedAt).toLocaleString()}
                             </p>
                           </div>
                           <div className="flex items-center gap-2">
-                            {sub.score !== undefined ? (
+                            {sub.score !== undefined && subPct !== null ? (
                               <span className="px-3 py-1 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300 text-xs font-black">
-                                {sub.score}/{sub.maxScore || activeAssignment.maxScore} (Grade {sub.grade})
+                                {sub.score}/{subMax} &bull; {subPct}% (Grade {sub.grade})
                               </span>
                             ) : (
                               <span className="px-3 py-1 rounded-full bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300 text-xs font-bold">
@@ -574,7 +623,8 @@ export default function Assignments() {
                           </p>
                         )}
                       </div>
-                    ))
+                      );
+                    })
                   )}
                 </div>
               </>
@@ -588,111 +638,122 @@ export default function Assignments() {
       ) : (
         /* Class Stats, Auto Rankings, Units/Points & Monthly Fees Status */
         <div className="space-y-6">
-          {/* Top Performers */}
-          {topPerformers.length > 0 && (
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-              {topPerformers.map((tp, i) => (
-                <div
-                  key={tp.studentId}
-                  className="p-4 rounded-2xl bg-gradient-to-br from-emerald-50 to-cyan-50 dark:from-emerald-950/30 dark:to-cyan-950/30 border border-emerald-200 dark:border-emerald-800/40"
-                >
-                  <span className="text-[11px] font-black uppercase text-emerald-700 dark:text-emerald-400">
-                    Top Performer #{i + 1}
-                  </span>
-                  <h4 className="text-lg font-black text-[#111111] dark:text-white mt-0.5">{tp.fullName}</h4>
-                  <p className="text-xs text-slate-600 dark:text-slate-300 font-bold mt-1">
-                    Avg: {tp.averagePercent}% &bull; Passed: {tp.subjectsPassed}/{tp.subjectsCount}
-                    {gradingMode === 'units' && ` • ${tp.totalUnits} Units`}
-                    {gradingMode === 'points' && ` • ${tp.totalPoints} Points`}
-                  </p>
-                </div>
-              ))}
+          {!canViewPrivateSubmissions ? (
+            <div className="p-6 rounded-2xl border border-amber-200 dark:border-amber-800/40 bg-amber-50/70 dark:bg-amber-950/20 text-sm text-amber-900 dark:text-amber-200 flex items-center gap-3">
+              <Lock className="w-5 h-5 shrink-0" />
+              <span>
+                Individual student marks, rankings, and fee statuses for <strong>{activeClass?.name}</strong> are restricted to the assigned class teacher ({activeClass?.assignedTeacherName || 'Unassigned'}) and school administrators. You can still view the combined class average ({classAvg}%) and teacher summary below.
+              </span>
             </div>
-          )}
+          ) : (
+            <>
+              {/* Top Performers */}
+              {topPerformers.length > 0 && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  {topPerformers.map((tp, i) => (
+                    <div
+                      key={tp.studentId}
+                      className="p-4 rounded-2xl bg-gradient-to-br from-emerald-50 to-cyan-50 dark:from-emerald-950/30 dark:to-cyan-950/30 border border-emerald-200 dark:border-emerald-800/40"
+                    >
+                      <span className="text-[11px] font-black uppercase text-emerald-700 dark:text-emerald-400">
+                        Top Performer #{i + 1}
+                      </span>
+                      <h4 className="text-lg font-black text-[#111111] dark:text-white mt-0.5">{tp.fullName}</h4>
+                      <p className="text-xs text-slate-600 dark:text-slate-300 font-bold mt-1">
+                        Avg: {tp.averagePercent}% &bull; Passed: {tp.subjectsPassed}/{tp.subjectsCount}
+                        {gradingMode === 'units' && ` • ${tp.totalUnits} Units`}
+                        {gradingMode === 'points' && ` • ${tp.totalPoints} Points`}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              )}
 
-          {/* Grading Scale Selector */}
-          <div className="flex flex-wrap items-center justify-between gap-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 rounded-2xl">
-            <span className="text-sm font-bold text-[#111111] dark:text-white">
-              Performance Calculation Mode ({activeClass?.name}):
-            </span>
-            <select
-              value={gradingModeOverride}
-              onChange={(e) => setGradingModeOverride(e.target.value as any)}
-              className="min-h-[40px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm font-bold"
-            >
-              <option value="auto">Auto-detect ({gradingMode === 'units' ? 'Grade 6/7 Units' : gradingMode === 'points' ? 'Form 5/6 Points' : 'Standard %'})</option>
-              <option value="units">Primary Grade 6 / 7 (Units)</option>
-              <option value="points">Lower / Upper 6 — Form 5 &amp; 6 (Points)</option>
-              <option value="standard">Standard Percentage &amp; Grade</option>
-            </select>
-          </div>
+              {/* Grading Scale Selector */}
+              <div className="flex flex-wrap items-center justify-between gap-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 rounded-2xl">
+                <span className="text-sm font-bold text-[#111111] dark:text-white">
+                  Performance Calculation Mode ({activeClass?.name}):
+                </span>
+                <select
+                  value={gradingModeOverride}
+                  onChange={(e) => setGradingModeOverride(e.target.value as any)}
+                  className="min-h-[40px] px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm font-bold"
+                >
+                  <option value="auto">Auto-detect ({gradingMode === 'units' ? 'Grade 6/7 Units' : gradingMode === 'points' ? 'Form 5/6 Points' : 'Standard %'})</option>
+                  <option value="units">Primary Grade 6 / 7 (Units)</option>
+                  <option value="points">Lower / Upper 6 — Form 5 &amp; 6 (Points)</option>
+                  <option value="standard">Standard Percentage &amp; Grade</option>
+                </select>
+              </div>
 
-          {/* Per-Student Class Stats Table */}
-          <div className="overflow-x-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl">
-            <table className="w-full text-left border-collapse min-w-[780px] text-sm">
-              <thead className="bg-slate-50 dark:bg-slate-800/70 text-xs uppercase text-slate-500">
-                <tr>
-                  <th className="py-3 px-4">Pos</th>
-                  <th className="py-3 px-4">Student</th>
-                  <th className="py-3 px-4">Avg %</th>
-                  <th className="py-3 px-4">Subjects Passed</th>
-                  <th className="py-3 px-4">{gradingMode === 'units' ? 'Units (G6/7)' : gradingMode === 'points' ? 'Points (F5/6)' : 'Grade'}</th>
-                  <th className="py-3 px-4">Submissions</th>
-                  <th className="py-3 px-4">Fees Status</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {rankings.map((r) => {
-                  const stSubs = submissions.filter((s) => s.studentId === r.studentId);
-                  const stFees = allFees.filter((f) => f.studentId === r.studentId);
-                  const expectedFee = activeClass?.feeAmount || settings.standardFeeAmount || 450;
-                  const feeStatus = computeStudentFeeStatus(stFees, expectedFee);
-                  return (
-                    <tr key={r.studentId}>
-                      <td className="py-3 px-4 font-black text-primary">{formatOrdinal(r.position)}</td>
-                      <td className="py-3 px-4 font-bold text-[#111111] dark:text-white">{r.fullName}</td>
-                      <td className="py-3 px-4 font-black">{r.averagePercent}%</td>
-                      <td className="py-3 px-4 font-bold">{r.subjectsPassed} / {r.subjectsCount}</td>
-                      <td className="py-3 px-4 font-black">
-                        {gradingMode === 'units'
-                          ? `${r.totalUnits} Units`
-                          : gradingMode === 'points'
-                            ? `${r.totalPoints} Pts`
-                            : calculateLetterGrade(r.averagePercent)}
-                      </td>
-                      <td className="py-3 px-4 text-xs">
-                        {stSubs.length === 0 ? (
-                          <span className="text-slate-400">None submitted</span>
-                        ) : (
-                          stSubs.slice(0, 2).map((s) => {
-                            const asg = assignments.find((a) => a.id === s.assignmentId);
-                            return (
-                              <div key={s.id} className="text-emerald-700 dark:text-emerald-400 font-semibold">
-                                {asg?.title || 'Assignment'} • {new Date(s.submittedAt).toLocaleDateString()}
-                              </div>
-                            );
-                          })
-                        )}
-                      </td>
-                      <td className="py-3 px-4">
-                        <span
-                          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold ${
-                            feeStatus === 'Paid'
-                              ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300'
-                              : feeStatus === 'Part Paid'
-                                ? 'bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300'
-                                : 'bg-rose-100 text-rose-800 dark:bg-rose-500/20 dark:text-rose-300'
-                          }`}
-                        >
-                          <DollarSign className="w-3 h-3" /> {feeStatus}
-                        </span>
-                      </td>
+              {/* Per-Student Class Stats Table */}
+              <div className="overflow-x-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl">
+                <table className="w-full text-left border-collapse min-w-[780px] text-sm">
+                  <thead className="bg-slate-50 dark:bg-slate-800/70 text-xs uppercase text-slate-500">
+                    <tr>
+                      <th className="py-3 px-4">Pos</th>
+                      <th className="py-3 px-4">Student</th>
+                      <th className="py-3 px-4">Avg %</th>
+                      <th className="py-3 px-4">Subjects Passed</th>
+                      <th className="py-3 px-4">{gradingMode === 'units' ? 'Units (G6/7)' : gradingMode === 'points' ? 'Points (F5/6)' : 'Grade'}</th>
+                      <th className="py-3 px-4">Submissions</th>
+                      <th className="py-3 px-4">Fees Status</th>
                     </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {rankings.map((r) => {
+                      const stSubs = submissions.filter((s) => s.studentId === r.studentId);
+                      const stFees = allFees.filter((f) => f.studentId === r.studentId);
+                      const expectedFee = activeClass?.feeAmount || settings.standardFeeAmount || 450;
+                      const feeStatus = computeStudentFeeStatus(stFees, expectedFee);
+                      return (
+                        <tr key={r.studentId}>
+                          <td className="py-3 px-4 font-black text-primary">{formatOrdinal(r.position)}</td>
+                          <td className="py-3 px-4 font-bold text-[#111111] dark:text-white">{r.fullName}</td>
+                          <td className="py-3 px-4 font-black">{r.averagePercent}%</td>
+                          <td className="py-3 px-4 font-bold">{r.subjectsPassed} / {r.subjectsCount}</td>
+                          <td className="py-3 px-4 font-black">
+                            {gradingMode === 'units'
+                              ? `${r.totalUnits} Units`
+                              : gradingMode === 'points'
+                                ? `${r.totalPoints} Pts`
+                                : calculateLetterGrade(r.averagePercent)}
+                          </td>
+                          <td className="py-3 px-4 text-xs">
+                            {stSubs.length === 0 ? (
+                              <span className="text-slate-400">None submitted</span>
+                            ) : (
+                              stSubs.slice(0, 2).map((s) => {
+                                const asg = assignments.find((a) => a.id === s.assignmentId);
+                                return (
+                                  <div key={s.id} className="text-emerald-700 dark:text-emerald-400 font-semibold">
+                                    {asg?.title || 'Assignment'} • {new Date(s.submittedAt).toLocaleDateString()}
+                                  </div>
+                                );
+                              })
+                            )}
+                          </td>
+                          <td className="py-3 px-4">
+                            <span
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-bold ${
+                                feeStatus === 'Paid'
+                                  ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300'
+                                  : feeStatus === 'Part Paid'
+                                    ? 'bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300'
+                                    : 'bg-rose-100 text-rose-800 dark:bg-rose-500/20 dark:text-rose-300'
+                              }`}
+                            >
+                              <DollarSign className="w-3 h-3" /> {feeStatus}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
 
           {/* Combined Class Performance Summary (Visible to Class Students) */}
           <section className="p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
@@ -801,40 +862,82 @@ export default function Assignments() {
         </div>
       )}
 
-      {/* Grade Submission Modal */}
-      {gradingSubmission && (
-        <div className="fixed inset-0 bg-black/60 z-[70] flex items-center justify-center p-3" onClick={() => setGradingSubmission(null)}>
-          <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-md p-6 space-y-4" onClick={(e) => e.stopPropagation()}>
-            <h3 className="text-lg font-black text-[#111111] dark:text-white">
-              Grade {gradingSubmission.studentName}
-            </h3>
-            <form onSubmit={handleSaveGrade} className="space-y-4">
-              <div>
-                <label className="block text-xs font-bold uppercase text-slate-500 mb-1">
-                  Score (out of {activeAssignment?.maxScore || gradingSubmission.maxScore || 100})
-                </label>
-                <input
-                  required
-                  type="number"
-                  min={0}
-                  max={activeAssignment?.maxScore || gradingSubmission.maxScore || 100}
-                  value={gradeScore}
-                  onChange={(e) => setGradeScore(e.target.value)}
-                  className="input-field font-black text-lg"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Teacher Feedback</label>
-                <textarea rows={3} value={gradeFeedback} onChange={(e) => setGradeFeedback(e.target.value)} className="input-field text-sm" placeholder="Great work! Check question 3..." />
-              </div>
-              <div className="flex justify-end gap-2">
-                <button type="button" onClick={() => setGradingSubmission(null)} className="px-4 py-2 rounded-xl border font-bold text-sm cursor-pointer">Cancel</button>
-                <button type="submit" className="px-5 py-2 rounded-xl bg-emerald-600 text-white font-extrabold text-sm cursor-pointer">Save Grade &amp; Sync</button>
-              </div>
-            </form>
+      {/* Grade Submission Modal with Live Auto-Calculated Percentage */}
+      {gradingSubmission && (() => {
+        const gradeMax = activeAssignment?.maxScore || gradingSubmission.maxScore || 100;
+        const parsedScore = gradeScore.trim() === '' ? null : Number(gradeScore);
+        const clampedScore =
+          parsedScore !== null && !Number.isNaN(parsedScore)
+            ? Math.max(0, Math.min(gradeMax, parsedScore))
+            : null;
+        const previewPercent =
+          clampedScore !== null && gradeMax > 0 ? Math.round((clampedScore / gradeMax) * 100) : null;
+        const previewGrade = previewPercent !== null ? calculateLetterGrade(previewPercent) : null;
+
+        return (
+          <div className="fixed inset-0 bg-black/60 z-[70] flex items-center justify-center p-3" onClick={() => setGradingSubmission(null)}>
+            <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-md p-6 space-y-4" onClick={(e) => e.stopPropagation()}>
+              <h3 className="text-lg font-black text-[#111111] dark:text-white">
+                Grade {gradingSubmission.studentName}
+              </h3>
+              <form onSubmit={handleSaveGrade} className="space-y-4">
+                <div>
+                  <label className="block text-xs font-bold uppercase text-slate-500 mb-1">
+                    Score (out of {gradeMax})
+                  </label>
+                  <input
+                    required
+                    type="number"
+                    min={0}
+                    max={gradeMax}
+                    value={gradeScore}
+                    onChange={(e) => setGradeScore(e.target.value)}
+                    className="input-field font-black text-lg"
+                    placeholder={`0 - ${gradeMax}`}
+                  />
+                </div>
+
+                {previewPercent !== null && previewGrade && (
+                  <div
+                    className={`p-3.5 rounded-xl border flex items-center justify-between ${
+                      previewPercent >= 75
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-900 dark:bg-emerald-950/30 dark:border-emerald-800 dark:text-emerald-200'
+                        : previewPercent >= 50
+                          ? 'bg-blue-50 border-blue-200 text-blue-900 dark:bg-blue-950/30 dark:border-blue-800 dark:text-blue-200'
+                          : 'bg-rose-50 border-rose-200 text-rose-900 dark:bg-rose-950/30 dark:border-rose-800 dark:text-rose-200'
+                    }`}
+                  >
+                    <div>
+                      <span className="block text-[10px] font-black uppercase tracking-wider opacity-80">
+                        Auto-Calculated Percentage
+                      </span>
+                      <span className="text-2xl font-black">{previewPercent}%</span>
+                    </div>
+                    <div className="text-right">
+                      <span className="block text-[10px] font-black uppercase tracking-wider opacity-80">
+                        Letter Grade
+                      </span>
+                      <span className="text-2xl font-black">{previewGrade}</span>
+                    </div>
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Teacher Feedback (Private)</label>
+                  <textarea rows={3} value={gradeFeedback} onChange={(e) => setGradeFeedback(e.target.value)} className="input-field text-sm" placeholder="Great work! Check question 3..." />
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Only <strong>{gradingSubmission.studentName}</strong>, their linked parent/guardian, school admin, and you can see this mark and feedback.
+                </p>
+                <div className="flex justify-end gap-2">
+                  <button type="button" onClick={() => setGradingSubmission(null)} className="px-4 py-2 rounded-xl border font-bold text-sm cursor-pointer">Cancel</button>
+                  <button type="submit" className="px-5 py-2 rounded-xl bg-emerald-600 text-white font-extrabold text-sm cursor-pointer">Save Grade &amp; Sync</button>
+                </div>
+              </form>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 }

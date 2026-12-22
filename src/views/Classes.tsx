@@ -1,12 +1,83 @@
 import React, { useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db, getCurrentSession, getSettings } from '../db';
-import { Plus, X, Trash2, Edit2, BookOpen, User, BarChart2, Award, UserPlus, Clock, Lock, Calendar } from 'lucide-react';
-import type { Class, Student, TimetableSlot } from '../types';
+import { Plus, X, Trash2, Edit2, BookOpen, User, BarChart2, Award, UserPlus, Clock, Lock, Calendar, Users, CheckCircle2 } from 'lucide-react';
+import type { Class, Student, TimetableSlot, UserAccount } from '../types';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, ResponsiveContainer } from 'recharts';
 import Tooltip from '../components/Tooltip';
 
 const WEEKDAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+interface AvailableTeacher {
+  key: string;
+  fullName: string;
+  title: string;
+  userId?: string;
+  source: 'account' | 'staff' | 'both';
+  assignedClassIds: number[];
+}
+
+async function syncTeacherClassAssignments(params: {
+  classId: number;
+  className: string;
+  schoolId: string;
+  newTeacherNames: string[];
+  previousTeacherNames: string[];
+  actorId: string;
+  actorName: string;
+}) {
+  const { classId, className, schoolId, newTeacherNames, previousTeacherNames, actorId, actorName } = params;
+  const normalize = (s: string) => s.trim().toLowerCase();
+  const nextSet = new Set(newTeacherNames.map(normalize).filter(Boolean));
+  const prevSet = new Set(previousTeacherNames.map(normalize).filter(Boolean));
+
+  const allUsers = await db.users.toArray();
+  const schoolTeachers = allUsers.filter(
+    (u) => (!u.schoolId || u.schoolId === schoolId) && u.role === 'Teacher'
+  );
+
+  for (const teacher of schoolTeachers) {
+    const tName = normalize(teacher.fullName || '');
+    if (!tName) continue;
+    const currentIds = Array.isArray(teacher.assignedClassIds) ? [...teacher.assignedClassIds] : [];
+    const shouldHave = nextSet.has(tName);
+    const hadBefore = prevSet.has(tName);
+
+    if (shouldHave && !currentIds.includes(classId)) {
+      await db.users.update(teacher.id, {
+        assignedClassIds: [...currentIds, classId],
+      });
+    } else if (!shouldHave && hadBefore && currentIds.includes(classId)) {
+      await db.users.update(teacher.id, {
+        assignedClassIds: currentIds.filter((id) => id !== classId),
+      });
+    }
+  }
+
+  if (newTeacherNames.length > 0 || previousTeacherNames.length > 0) {
+    await db.auditLogs.add({
+      timestamp: new Date().toISOString(),
+      actorId,
+      actorName,
+      schoolId,
+      action: 'TEACHER_ASSIGNED_TO_CLASS',
+      details: `Updated teacher assignment(s) for ${className}: ${newTeacherNames.length > 0 ? newTeacherNames.join(', ') : 'Unassigned'}.`,
+    });
+  }
+}
+
+function collectClassTeacherNames(cls?: Partial<Class> | null): string[] {
+  if (!cls) return [];
+  const names: string[] = [];
+  if (cls.assignedTeacherName?.trim()) names.push(cls.assignedTeacherName.trim());
+  cls.subjectTeachers?.forEach((st) => {
+    if (st.teacherName?.trim()) names.push(st.teacherName.trim());
+  });
+  cls.courses?.forEach((c) => {
+    if (c.lecturer?.trim()) names.push(c.lecturer.trim());
+  });
+  return Array.from(new Set(names));
+}
 
 export default function Classes() {
   const [isAdding, setIsAdding] = useState(false);
@@ -14,6 +85,7 @@ export default function Classes() {
   const [selectedClassId, setSelectedClassId] = useState<number | null>(null);
   const [editingStudentMarks, setEditingStudentMarks] = useState<Student | null>(null);
   const [isSeeding, setIsSeeding] = useState(false);
+  const [assignToast, setAssignToast] = useState('');
 
   const session = getCurrentSession();
   const isTeacher = session?.role === 'Teacher';
@@ -27,6 +99,67 @@ export default function Classes() {
     const list = await db.classes.toArray();
     return list.filter((c) => !c.schoolId || c.schoolId === activeSchoolId);
   }, [activeSchoolId]) || [];
+
+  const schoolUsers = useLiveQuery(async () => {
+    const list = await db.users.toArray();
+    return list.filter((u) => !u.schoolId || u.schoolId === activeSchoolId);
+  }, [activeSchoolId]) || [];
+
+  const schoolStaff = useLiveQuery(async () => {
+    const list = await db.staff.toArray();
+    return list.filter((s) => (!s.schoolId || s.schoolId === activeSchoolId) && s.status === 'Active');
+  }, [activeSchoolId]) || [];
+
+  // Unified available teachers list combining Teacher User Accounts and active Staff
+  const availableTeachers: AvailableTeacher[] = React.useMemo(() => {
+    const map = new Map<string, AvailableTeacher>();
+    schoolUsers
+      .filter((u: UserAccount) => u.role === 'Teacher')
+      .forEach((u) => {
+        const key = (u.fullName || u.username || '').trim().toLowerCase();
+        if (!key) return;
+        map.set(key, {
+          key,
+          fullName: u.fullName || u.username,
+          title: 'Teacher Account',
+          userId: u.id,
+          source: 'account',
+          assignedClassIds: [...(u.assignedClassIds || [])],
+        });
+      });
+
+    schoolStaff.forEach((s) => {
+      const key = (s.fullName || '').trim().toLowerCase();
+      if (!key) return;
+      const existing = map.get(key);
+      if (existing) {
+        existing.source = 'both';
+        existing.title = s.title || existing.title;
+      } else {
+        map.set(key, {
+          key,
+          fullName: s.fullName,
+          title: s.title || 'Staff',
+          source: 'staff',
+          assignedClassIds: [],
+        });
+      }
+    });
+
+    // Also include classes where teacher is linked by name
+    classes.forEach((c) => {
+      if (!c.id) return;
+      collectClassTeacherNames(c).forEach((name) => {
+        const entry = map.get(name.trim().toLowerCase());
+        if (entry && !entry.assignedClassIds.includes(c.id!)) {
+          entry.assignedClassIds.push(c.id!);
+        }
+      });
+    });
+
+    return Array.from(map.values()).sort((a, b) => a.fullName.localeCompare(b.fullName));
+  }, [schoolUsers, schoolStaff, classes]);
+
   const settings = getSettings(activeSchoolId);
 
   const canWriteClass = (cls?: Class | null): boolean => {
@@ -36,7 +169,39 @@ export default function Classes() {
     const lowerName = (session?.fullName || '').trim().toLowerCase();
     if (!lowerName) return false;
     if ((cls.assignedTeacherName || '').trim().toLowerCase() === lowerName) return true;
-    return !!cls.subjectTeachers?.some((st) => (st.teacherName || '').trim().toLowerCase() === lowerName);
+    if (cls.subjectTeachers?.some((st) => (st.teacherName || '').trim().toLowerCase() === lowerName)) return true;
+    return !!cls.courses?.some((co) => (co.lecturer || '').trim().toLowerCase() === lowerName);
+  };
+
+  const handleQuickAssignTeacher = async (cls: Class, nextTeacherName: string) => {
+    if (!cls.id || isTeacher) return;
+    const trimmed = nextTeacherName.trim();
+    const prevNames = collectClassTeacherNames(cls);
+    const updatedClass: Class = {
+      ...cls,
+      assignedTeacherName: trimmed || undefined,
+    };
+    await db.classes.put(updatedClass);
+    await syncTeacherClassAssignments({
+      classId: cls.id,
+      className: cls.name,
+      schoolId: activeSchoolId,
+      newTeacherNames: collectClassTeacherNames(updatedClass),
+      previousTeacherNames: prevNames,
+      actorId: session?.userId || 'system',
+      actorName: session?.fullName || 'Admin',
+    });
+    const matchedAccount = schoolUsers.find(
+      (u) => u.role === 'Teacher' && u.fullName.trim().toLowerCase() === trimmed.toLowerCase()
+    );
+    setAssignToast(
+      trimmed
+        ? `${trimmed} assigned to ${cls.name}${
+            matchedAccount ? ' — synced across Assignments, Attendance & Fees.' : ' (add a Teacher login in Settings → User Accounts for portal access).'
+          }`
+        : `Class teacher removed from ${cls.name}.`
+    );
+    setTimeout(() => setAssignToast(''), 5000);
   };
 
   const getSubjectsForClass = (cls: Class, mode: string) => {
@@ -144,6 +309,72 @@ export default function Classes() {
         )}
       </div>
 
+      {assignToast && (
+        <div className="p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-sm font-bold text-emerald-800 dark:text-emerald-300 flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          <span>{assignToast}</span>
+        </div>
+      )}
+
+      {/* Available Teachers Overview (Admin Only) */}
+      {!isTeacher && (
+        <div className="glass-card p-5 space-y-3 border border-primary/15">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-base font-bold text-gray-900 dark:text-white flex items-center gap-2">
+                <Users className="w-5 h-5 text-primary" />
+                Available Teachers ({availableTeachers.length})
+              </h3>
+              <p className="text-xs text-gray-500 dark:text-slate-400">
+                Assign any available teacher below to a class. Assigned teachers automatically gain access to post assignments, grade submissions privately, monitor attendance, and view class fees.
+              </p>
+            </div>
+          </div>
+
+          {availableTeachers.length === 0 ? (
+            <p className="text-xs text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-800/40 rounded-lg p-3 font-medium">
+              No teachers found yet. Create Teacher login accounts in <strong>Settings &rarr; User Accounts</strong> or add them in the <strong>Staff Directory</strong> so they appear here.
+            </p>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {availableTeachers.map((t) => {
+                const assignedNames = t.assignedClassIds
+                  .map((id) => classes.find((c) => c.id === id)?.name)
+                  .filter(Boolean) as string[];
+                return (
+                  <div
+                    key={t.key}
+                    className="p-3 rounded-xl bg-gray-50 dark:bg-slate-900/60 border border-gray-200 dark:border-slate-800 flex items-start justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-bold text-sm text-gray-900 dark:text-white truncate">{t.fullName}</div>
+                      <div className="text-[11px] text-gray-500 flex items-center gap-1.5 mt-0.5 flex-wrap">
+                        <span>{t.title}</span>
+                        {t.source === 'both' || t.source === 'account' ? (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300 text-[10px] font-bold">
+                            Login Ready
+                          </span>
+                        ) : (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300 text-[10px] font-bold">
+                            Staff Only
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] mt-1 font-semibold text-primary dark:text-cyan-400">
+                        {assignedNames.length > 0 ? assignedNames.join(', ') : 'Unassigned'}
+                      </div>
+                    </div>
+                    <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-primary/10 text-primary dark:text-cyan-300 shrink-0">
+                      {assignedNames.length} {assignedNames.length === 1 ? 'class' : 'classes'}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
         {classes.length === 0 ? (
           <div className="col-span-full py-16 text-center border-dashed border-2 bg-gray-50/50 dark:bg-slate-900/40 rounded-xl border-gray-200 dark:border-cyan-900/20">
@@ -209,14 +440,40 @@ export default function Classes() {
                   </div>
                   
                   <div className="space-y-3 text-sm">
-                    {settings.systemMode === 'Primary' && (
-                      <div className="bg-gray-55/60 dark:bg-slate-900/20 p-2.5 rounded-lg border border-gray-150/50 dark:border-cyan-900/10">
-                        <span className="block text-[10px] font-semibold text-gray-400 uppercase tracking-wider mb-0.5">Class Teacher</span>
+                    <div
+                      className="bg-gray-55/60 dark:bg-slate-900/20 p-2.5 rounded-lg border border-gray-150/50 dark:border-cyan-900/10 space-y-1.5"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <span className="block text-[10px] font-semibold text-gray-400 uppercase tracking-wider">
+                        Assigned Class Teacher
+                      </span>
+                      {!isTeacher ? (
+                        <select
+                          value={cls.assignedTeacherName || ''}
+                          onChange={(e) => void handleQuickAssignTeacher(cls, e.target.value)}
+                          className="w-full rounded-lg border border-gray-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-bold text-gray-900 dark:text-white cursor-pointer"
+                        >
+                          <option value="">-- Unassigned (Select Teacher) --</option>
+                          {availableTeachers.map((t) => (
+                            <option key={t.key} value={t.fullName}>
+                              {t.fullName} {t.source === 'staff' ? '(Staff)' : '(Account)'}
+                            </option>
+                          ))}
+                          {cls.assignedTeacherName &&
+                            !availableTeachers.some(
+                              (t) => t.fullName.toLowerCase() === cls.assignedTeacherName!.toLowerCase()
+                            ) && (
+                              <option value={cls.assignedTeacherName}>
+                                {cls.assignedTeacherName}
+                              </option>
+                            )}
+                        </select>
+                      ) : (
                         <span className="font-bold text-gray-900 dark:text-gray-100 flex items-center gap-1.5 text-xs">
                           <User className="w-3.5 h-3.5 text-primary" /> {cls.assignedTeacherName || 'Not Assigned'}
                         </span>
-                      </div>
-                    )}
+                      )}
+                    </div>
 
                     {/* Subject/Course Enrolment Stats (Dynamically Auto-detected from Students) */}
                     <div>
@@ -496,6 +753,7 @@ export default function Classes() {
         <ClassModal 
           onClose={() => setIsAdding(false)} 
           systemMode={settings.systemMode} 
+          availableTeachers={availableTeachers}
         />
       )}
 
@@ -504,6 +762,7 @@ export default function Classes() {
           classToEdit={editingClass} 
           onClose={() => setEditingClass(null)} 
           systemMode={settings.systemMode} 
+          availableTeachers={availableTeachers}
         />
       )}
 
@@ -521,7 +780,8 @@ export default function Classes() {
 interface ClassModalProps {
   classToEdit?: Class | null;
   onClose: () => void;
-  systemMode: 'Primary' | 'Secondary' | 'Tertiary';
+  systemMode: 'Primary' | 'Secondary' | 'Tertiary' | 'Combined';
+  availableTeachers: AvailableTeacher[];
 }
 
 const SECONDARY_SUBJECT_OPTIONS = [
@@ -547,10 +807,11 @@ const SECONDARY_SUBJECT_OPTIONS = [
   'Visual Arts'
 ];
 
-function ClassModal({ classToEdit, onClose, systemMode }: ClassModalProps) {
+function ClassModal({ classToEdit, onClose, systemMode, availableTeachers }: ClassModalProps) {
   const [name, setName] = useState(classToEdit?.name || '');
+  const [formError, setFormError] = useState('');
   
-  // Primary Teacher State
+  // Class Teacher State
   const [teacher, setTeacher] = useState(classToEdit?.assignedTeacherName || '');
 
   // Secondary Subject-Teachers State
@@ -573,10 +834,6 @@ function ClassModal({ classToEdit, onClose, systemMode }: ClassModalProps) {
   const [ttSubject, setTtSubject] = useState('');
   const [ttTeacher, setTtTeacher] = useState('');
 
-  // Fetch staff list to easily import assigned teachers
-  const staff = useLiveQuery(() => db.staff.toArray(), []) || [];
-  const teachersList = staff.filter(s => s.status === 'Active');
-
   const addTimetableSlot = () => {
     if (!ttSubject.trim() || !ttTime.trim()) return;
     setTimetable([...timetable, { day: ttDay, time: ttTime.trim(), subject: ttSubject.trim(), teacherName: ttTeacher.trim() || teacher || undefined }]);
@@ -589,16 +846,16 @@ function ClassModal({ classToEdit, onClose, systemMode }: ClassModalProps) {
   };
 
   const addSubjectTeacher = () => {
+    setFormError('');
     if (!newSubjTeacher.trim()) {
-      alert('Please enter or select a teacher name.');
+      setFormError('Please select or enter a teacher name for the subject.');
       return;
     }
-    // Prevent duplicated subject in same class
     if (subjectTeachers.some(st => st.subject === newSubject)) {
-      alert(`Subject "${newSubject}" is already assigned to a teacher in this class. Remove the previous one first.`);
+      setFormError(`Subject "${newSubject}" is already assigned in this class. Remove the previous entry first.`);
       return;
     }
-    setSubjectTeachers([...subjectTeachers, { subject: newSubject, teacherName: newSubjTeacher }]);
+    setSubjectTeachers([...subjectTeachers, { subject: newSubject, teacherName: newSubjTeacher.trim() }]);
     setNewSubjTeacher('');
   };
 
@@ -607,8 +864,9 @@ function ClassModal({ classToEdit, onClose, systemMode }: ClassModalProps) {
   };
 
   const addCourse = () => {
+    setFormError('');
     if (!newCourseCode.trim() || !newCourseTitle.trim() || !newCourseLecturer.trim()) {
-      alert('Please fill out all course details (Code, Title, Lecturer).');
+      setFormError('Please fill out all course details (Code, Title, Lecturer).');
       return;
     }
     setCourses([...courses, {
@@ -631,23 +889,40 @@ function ClassModal({ classToEdit, onClose, systemMode }: ClassModalProps) {
     e.preventDefault();
     if (!name.trim()) return;
 
+    const session = getCurrentSession();
+    const schoolId = classToEdit?.schoolId || session?.schoolId || 'comfort-academy';
+    const prevTeacherNames = collectClassTeacherNames(classToEdit);
+
     const parsedFee = parseFloat(feeAmount);
     const data: Class = {
       ...(classToEdit || {}),
       name: name.trim(),
-      schoolId: classToEdit?.schoolId || getCurrentSession()?.schoolId || 'comfort-academy',
+      schoolId,
       assignedTeacherName: teacher.trim() || undefined,
-      subjectTeachers: systemMode === 'Secondary' ? subjectTeachers : (classToEdit?.subjectTeachers || []),
+      subjectTeachers: systemMode === 'Secondary' || systemMode === 'Combined' ? subjectTeachers : (classToEdit?.subjectTeachers || []),
       courses: systemMode === 'Tertiary' ? courses : (classToEdit?.courses || []),
       feeAmount: !Number.isNaN(parsedFee) && parsedFee > 0 ? parsedFee : undefined,
       timetable,
     };
 
+    let savedClassId: number;
     if (classToEdit && classToEdit.id) {
       await db.classes.put({ ...data, id: classToEdit.id });
+      savedClassId = classToEdit.id;
     } else {
-      await db.classes.add(data);
+      savedClassId = await db.classes.add(data) as number;
     }
+
+    await syncTeacherClassAssignments({
+      classId: savedClassId,
+      className: data.name,
+      schoolId,
+      newTeacherNames: collectClassTeacherNames(data),
+      previousTeacherNames: prevTeacherNames,
+      actorId: session?.userId || 'system',
+      actorName: session?.fullName || 'Admin',
+    });
+
     onClose();
   };
 
@@ -677,40 +952,43 @@ function ClassModal({ classToEdit, onClose, systemMode }: ClassModalProps) {
             </div>
           </div>
 
-          {systemMode !== 'Primary' && (
-            <div>
-              <label className="block text-sm font-medium text-gray-700 dark:text-slate-200 mb-1">Class Teacher / Patron (optional)</label>
-              <input type="text" value={teacher} onChange={e=>setTeacher(e.target.value)} className="input-field" placeholder="e.g. Mrs. T. Moyo" />
+          {formError && (
+            <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-xs font-bold text-rose-700 dark:text-rose-300">
+              {formError}
             </div>
           )}
 
-          {systemMode === 'Primary' && (
-            <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">Assign Class Teacher</label>
-              <div className="flex gap-2">
-                <select 
-                  value={teacher} 
-                  onChange={e => setTeacher(e.target.value)} 
-                  className="input-field flex-1"
-                >
-                  <option value="">Select an Active Teacher</option>
-                  {teachersList.map(t => (
-                    <option key={t.id} value={t.fullName}>{t.fullName} ({t.title})</option>
-                  ))}
-                </select>
-                <input 
-                  type="text" 
-                  value={teacher} 
-                  onChange={e => setTeacher(e.target.value)} 
-                  placeholder="Or type name manually" 
-                  className="input-field flex-1"
-                />
-              </div>
-              <p className="text-[11px] text-gray-400 mt-1">Select from staff dropdown or type manually if staff is not recorded yet.</p>
+          <div>
+            <label className="block text-sm font-medium text-gray-700 dark:text-slate-200 mb-1">
+              Assign Class Teacher {systemMode === 'Tertiary' ? '/ Program Coordinator' : ''}
+            </label>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <select
+                value={teacher}
+                onChange={e => setTeacher(e.target.value)}
+                className="input-field flex-1"
+              >
+                <option value="">Select an Available Teacher</option>
+                {availableTeachers.map(t => (
+                  <option key={t.key} value={t.fullName}>
+                    {t.fullName} ({t.title})
+                  </option>
+                ))}
+              </select>
+              <input
+                type="text"
+                value={teacher}
+                onChange={e => setTeacher(e.target.value)}
+                placeholder="Or type name manually"
+                className="input-field flex-1"
+              />
             </div>
-          )}
+            <p className="text-[11px] text-gray-400 mt-1">
+              Selecting a Teacher Account automatically grants them access to manage assignments, grading, attendance, and class stats.
+            </p>
+          </div>
 
-          {systemMode === 'Secondary' && (
+          {(systemMode === 'Secondary' || systemMode === 'Combined') && (
             <div className="space-y-4 border-t pt-4 border-gray-100">
               <div>
                 <span className="block text-sm font-semibold text-gray-800 mb-2">Subject - Teacher Assignments</span>
@@ -749,9 +1027,9 @@ function ClassModal({ classToEdit, onClose, systemMode }: ClassModalProps) {
                   <div>
                     <label className="block text-[10px] font-bold text-gray-400 uppercase">Assign Teacher</label>
                     <select value={newSubjTeacher} onChange={e=>setNewSubjTeacher(e.target.value)} className="input-field py-1 text-xs">
-                      <option value="">Select Active Teacher</option>
-                      {teachersList.map(t => (
-                        <option key={t.id} value={t.fullName}>{t.fullName}</option>
+                      <option value="">Select Available Teacher</option>
+                      {availableTeachers.map(t => (
+                        <option key={t.key} value={t.fullName}>{t.fullName}</option>
                       ))}
                     </select>
                   </div>
@@ -814,9 +1092,9 @@ function ClassModal({ classToEdit, onClose, systemMode }: ClassModalProps) {
                   <div className="col-span-2">
                     <label className="block text-[10px] text-gray-400 uppercase font-semibold">Lecturer / Instructor</label>
                     <select value={newCourseLecturer} onChange={e=>setNewCourseLecturer(e.target.value)} className="input-field py-1 text-xs mb-1">
-                      <option value="">Select Lecturer from staff list</option>
-                      {teachersList.map(t => (
-                        <option key={t.id} value={t.fullName}>{t.fullName}</option>
+                      <option value="">Select Available Lecturer / Teacher</option>
+                      {availableTeachers.map(t => (
+                        <option key={t.key} value={t.fullName}>{t.fullName}</option>
                       ))}
                     </select>
                     <div className="flex gap-2">

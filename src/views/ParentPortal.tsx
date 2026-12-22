@@ -232,6 +232,11 @@ export default function ParentPortal() {
               <p className="text-xs font-bold text-primary dark:text-cyan-400 mt-1">
                 {childClass?.name || 'Class not assigned'}
               </p>
+              {childClass?.assignedTeacherName && (
+                <p className="text-[11px] text-gray-500 mt-0.5">
+                  Class Teacher: <strong className="text-gray-700 dark:text-slate-200">{childClass.assignedTeacherName}</strong>
+                </p>
+              )}
 
               <div className="mt-5 pt-5 border-t border-gray-100 dark:border-slate-800 grid grid-cols-2 gap-4 text-left">
                 <div>
@@ -461,11 +466,15 @@ export default function ParentPortal() {
                               <span className="ml-2 text-xs font-semibold text-primary dark:text-cyan-400">{info.subject}</span>
                             )}
                           </div>
-                          {sub.score !== undefined ? (
-                            <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800">
-                              {sub.score}/{sub.maxScore || 100} {sub.grade ? `(${sub.grade})` : ''}
-                            </span>
-                          ) : (
+                          {sub.score !== undefined ? (() => {
+                            const max = sub.maxScore || 100;
+                            const pct = Math.round((sub.score / max) * 100);
+                            return (
+                              <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-100 text-emerald-800">
+                                {sub.score}/{max} &bull; {pct}% {sub.grade ? `(${sub.grade})` : ''}
+                              </span>
+                            );
+                          })() : (
                             <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-800">
                               Awaiting Grading
                             </span>

@@ -14,10 +14,14 @@ import {
   TrendingDown,
   ScanLine,
   Calendar,
+  Lock,
 } from 'lucide-react';
 import {
   AreaChart,
   Area,
+  BarChart,
+  Bar,
+  Legend,
   XAxis,
   YAxis,
   CartesianGrid,
@@ -43,7 +47,14 @@ function deriveTermLabel(dateStr: string): string {
 export default function AttendanceTracker() {
   const session = getCurrentSession();
   const activeSchoolId = session?.schoolId || 'comfort-academy';
+  const role = session?.role;
+  const isTeacher = role === 'Teacher';
+  const isAdmin = !!role && ['TenantAdmin', 'HeadTeacher', 'PlatformOwner'].includes(role);
   const schoolRecord = useLiveQuery(() => db.schools.get(activeSchoolId), [activeSchoolId]);
+  const currentUserRecord = useLiveQuery(
+    () => (session?.userId ? db.users.get(session.userId) : undefined),
+    [session?.userId]
+  );
   const settings = getSettings(activeSchoolId);
   const schoolStartTime = schoolRecord?.schoolStartTime || settings.schoolStartTime || '07:30';
 
@@ -51,6 +62,22 @@ export default function AttendanceTracker() {
     const list = await db.classes.toArray();
     return list.filter((c) => !c.schoolId || c.schoolId === activeSchoolId);
   }, [activeSchoolId]) || [];
+
+  const writableClassIds = useMemo(() => {
+    if (isAdmin || !isTeacher) return new Set(classes.map((c) => c.id!).filter(Boolean));
+    const ids = new Set<number>();
+    currentUserRecord?.assignedClassIds?.forEach((id) => ids.add(id));
+    const myName = (session?.fullName || '').trim().toLowerCase();
+    if (myName) {
+      classes.forEach((c) => {
+        if (!c.id) return;
+        if ((c.assignedTeacherName || '').trim().toLowerCase() === myName) ids.add(c.id);
+        if (c.subjectTeachers?.some((st) => (st.teacherName || '').trim().toLowerCase() === myName)) ids.add(c.id);
+        if (c.courses?.some((co) => (co.lecturer || '').trim().toLowerCase() === myName)) ids.add(c.id);
+      });
+    }
+    return ids;
+  }, [isAdmin, isTeacher, classes, currentUserRecord?.assignedClassIds, session?.fullName]);
 
   const [selectedClassId, setSelectedClassId] = useState<number | null>(null);
   const [selectedDate, setSelectedDate] = useState<string>(() => {
@@ -71,9 +98,17 @@ export default function AttendanceTracker() {
 
   useEffect(() => {
     if (classes.length > 0 && selectedClassId === null) {
-      setSelectedClassId(classes[0].id || null);
+      if (isTeacher && writableClassIds.size > 0) {
+        const firstAssigned = classes.find((c) => c.id && writableClassIds.has(c.id));
+        setSelectedClassId(firstAssigned?.id || classes[0].id || null);
+      } else {
+        setSelectedClassId(classes[0].id || null);
+      }
     }
-  }, [classes, selectedClassId]);
+  }, [classes, selectedClassId, isTeacher, writableClassIds]);
+
+  const activeClass = classes.find((c) => c.id === selectedClassId);
+  const canWriteActiveClass = Boolean(selectedClassId && writableClassIds.has(selectedClassId));
 
   const students = useLiveQuery(
     () => (selectedClassId ? db.students.where('schoolData.classId').equals(selectedClassId).toArray() : []),
@@ -115,11 +150,13 @@ export default function AttendanceTracker() {
   }, [students, existingAttendance]);
 
   const handleUpdateStatus = (studentId: number, status: 'Present' | 'Absent' | 'Late') => {
+    if (!canWriteActiveClass) return;
     setSheet((prev) => ({ ...prev, [studentId]: status }));
     setSaveStatus('idle');
   };
 
   const handleBulkMark = (status: 'Present' | 'Absent' | 'Late') => {
+    if (!canWriteActiveClass) return;
     const newSheet = { ...sheet };
     students.forEach((s) => {
       if (s.id) newSheet[s.id] = status;
@@ -128,7 +165,7 @@ export default function AttendanceTracker() {
   };
 
   const handleSaveSheet = async () => {
-    if (!selectedClassId) return;
+    if (!selectedClassId || !canWriteActiveClass) return;
     try {
       const nowTime = getCurrentTimeHHMM();
       const recordsToSave: Attendance[] = [];
@@ -182,15 +219,25 @@ export default function AttendanceTracker() {
     );
 
     if (scannedStudent && scannedStudent.id) {
-      if (scannedStudent.schoolData?.classId && scannedStudent.schoolData.classId !== selectedClassId) {
-        setSelectedClassId(scannedStudent.schoolData.classId);
+      const studentClassId = scannedStudent.schoolData?.classId;
+      if (isTeacher && studentClassId && !writableClassIds.has(studentClassId)) {
+        setScanMessage({
+          text: `${scannedStudent.fullName} belongs to an unassigned class (read-only).`,
+          type: 'error',
+        });
+        setTimeout(() => setScanMessage(null), 4000);
+        return;
+      }
+
+      if (studentClassId && studentClassId !== selectedClassId) {
+        setSelectedClassId(studentClassId);
       }
 
       const nowTime = getCurrentTimeHHMM();
       const isLate = nowTime > schoolStartTime;
       const status: 'Present' | 'Late' = isLate ? 'Late' : 'Present';
 
-      handleUpdateStatus(scannedStudent.id, status);
+      setSheet((prev) => ({ ...prev, [scannedStudent.id!]: status }));
       setCheckInTimes((prev) => ({ ...prev, [scannedStudent.id!]: nowTime }));
 
       try {
@@ -329,6 +376,36 @@ export default function AttendanceTracker() {
     });
   }, [classAttendanceRecords]);
 
+  // Weekly Attendance Trends & Late Arrivals Bar Graph data (last 8 weeks)
+  const weeklyBarData = useMemo(() => {
+    const weekMap = new Map<string, { weekKey: string; Present: number; Late: number; Absent: number }>();
+    classAttendanceRecords.forEach((r) => {
+      if (!r.date) return;
+      const parts = r.date.split('-').map(Number);
+      if (parts.length !== 3 || parts.some(Number.isNaN)) return;
+      const dt = new Date(parts[0], parts[1] - 1, parts[2]);
+      const day = dt.getDay();
+      const diffToMonday = day === 0 ? -6 : 1 - day;
+      const monday = new Date(dt);
+      monday.setDate(dt.getDate() + diffToMonday);
+      const key = `${monday.getFullYear()}-${String(monday.getMonth() + 1).padStart(2, '0')}-${String(monday.getDate()).padStart(2, '0')}`;
+      const cur = weekMap.get(key) || { weekKey: key, Present: 0, Late: 0, Absent: 0 };
+      if (r.status === 'Present') cur.Present += 1;
+      else if (r.status === 'Late') cur.Late += 1;
+      else cur.Absent += 1;
+      weekMap.set(key, cur);
+    });
+    return Array.from(weekMap.values())
+      .sort((a, b) => a.weekKey.localeCompare(b.weekKey))
+      .slice(-8)
+      .map((w) => ({
+        week: `Wk ${w.weekKey.slice(5)}`,
+        Present: w.Present,
+        'Late Arrivals': w.Late,
+        Absent: w.Absent,
+      }));
+  }, [classAttendanceRecords]);
+
   return (
     <div className="space-y-6">
       {/* Controls Row */}
@@ -343,7 +420,7 @@ export default function AttendanceTracker() {
             >
               {classes.map((c) => (
                 <option key={c.id} value={c.id}>
-                  {c.name}
+                  {c.name}{isTeacher && c.id && !writableClassIds.has(c.id) ? ' (Read-Only)' : ''}
                 </option>
               ))}
             </select>
@@ -377,14 +454,22 @@ export default function AttendanceTracker() {
             School Start: {schoolStartTime}
           </div>
           <button
+            disabled={!canWriteActiveClass}
             onClick={() => setShowScanner(true)}
-            className="px-3.5 py-2 bg-indigo-600 text-white hover:bg-indigo-700 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-all shadow-xs"
+            className="px-3.5 py-2 bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-all shadow-xs"
           >
             <ScanLine className="w-4 h-4" />
             Scan Student Card
           </button>
         </div>
       </div>
+
+      {!canWriteActiveClass && isTeacher && activeClass && (
+        <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 text-sm font-bold text-amber-900 dark:text-amber-200 flex items-center gap-2">
+          <Lock className="w-4 h-4 shrink-0" />
+          <span>Viewing {activeClass.name} in read-only mode. Only the assigned class teacher or school admin can mark attendance.</span>
+        </div>
+      )}
 
       {/* Live Daily Register Summary (Total, Present, Absent Names, Late Names) */}
       {students.length > 0 && (
@@ -520,20 +605,22 @@ export default function AttendanceTracker() {
                     Mark every student and save to update stats
                   </p>
                 </div>
-                <div className="flex gap-1.5">
-                  <button
-                    onClick={() => handleBulkMark('Present')}
-                    className="p-1 px-2.5 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-600 hover:text-white rounded text-[11px] font-bold cursor-pointer"
-                  >
-                    All Present
-                  </button>
-                  <button
-                    onClick={() => handleBulkMark('Absent')}
-                    className="p-1 px-2.5 bg-rose-500/10 text-rose-700 hover:bg-rose-600 hover:text-white rounded text-[11px] font-bold cursor-pointer"
-                  >
-                    All Absent
-                  </button>
-                </div>
+                {canWriteActiveClass && (
+                  <div className="flex gap-1.5">
+                    <button
+                      onClick={() => handleBulkMark('Present')}
+                      className="p-1 px-2.5 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-600 hover:text-white rounded text-[11px] font-bold cursor-pointer"
+                    >
+                      All Present
+                    </button>
+                    <button
+                      onClick={() => handleBulkMark('Absent')}
+                      className="p-1 px-2.5 bg-rose-500/10 text-rose-700 hover:bg-rose-600 hover:text-white rounded text-[11px] font-bold cursor-pointer"
+                    >
+                      All Absent
+                    </button>
+                  </div>
+                )}
               </div>
 
               <div className="divide-y divide-gray-100 dark:divide-cyan-900/10 max-h-[480px] overflow-y-auto">
@@ -566,28 +653,31 @@ export default function AttendanceTracker() {
                       <div className="flex rounded-lg bg-gray-100 dark:bg-slate-950/80 p-0.5 shrink-0">
                         <button
                           type="button"
+                          disabled={!canWriteActiveClass}
                           onClick={() => handleUpdateStatus(studentId, 'Present')}
-                          className={`flex items-center gap-1 p-1.5 px-2.5 rounded-md text-[10px] font-bold cursor-pointer ${
+                          className={`flex items-center gap-1 p-1.5 px-2.5 rounded-md text-[10px] font-bold ${
                             currentStatus === 'Present' ? 'bg-emerald-500 text-white shadow-xs' : 'text-gray-500'
-                          }`}
+                          } ${canWriteActiveClass ? 'cursor-pointer' : 'opacity-70 cursor-not-allowed'}`}
                         >
                           <CheckCircle className="w-3 h-3" /> Present
                         </button>
                         <button
                           type="button"
+                          disabled={!canWriteActiveClass}
                           onClick={() => handleUpdateStatus(studentId, 'Late')}
-                          className={`flex items-center gap-1 p-1.5 px-2.5 rounded-md text-[10px] font-bold cursor-pointer ${
+                          className={`flex items-center gap-1 p-1.5 px-2.5 rounded-md text-[10px] font-bold ${
                             currentStatus === 'Late' ? 'bg-amber-500 text-white shadow-xs' : 'text-gray-500'
-                          }`}
+                          } ${canWriteActiveClass ? 'cursor-pointer' : 'opacity-70 cursor-not-allowed'}`}
                         >
                           <Clock className="w-3 h-3" /> Late
                         </button>
                         <button
                           type="button"
+                          disabled={!canWriteActiveClass}
                           onClick={() => handleUpdateStatus(studentId, 'Absent')}
-                          className={`flex items-center gap-1 p-1.5 px-2.5 rounded-md text-[10px] font-bold cursor-pointer ${
+                          className={`flex items-center gap-1 p-1.5 px-2.5 rounded-md text-[10px] font-bold ${
                             currentStatus === 'Absent' ? 'bg-rose-500 text-white shadow-xs' : 'text-gray-500'
-                          }`}
+                          } ${canWriteActiveClass ? 'cursor-pointer' : 'opacity-70 cursor-not-allowed'}`}
                         >
                           <XCircle className="w-3 h-3" /> Absent
                         </button>
@@ -614,14 +704,20 @@ export default function AttendanceTracker() {
                   <span className="text-gray-500">{Object.keys(sheet).length} students ready to save</span>
                 )}
               </div>
-              <button
-                type="button"
-                onClick={handleSaveSheet}
-                className="px-5 py-2 bg-primary text-white font-bold text-xs rounded-lg hover:bg-primary/95 shadow-md cursor-pointer flex items-center gap-1.5"
-              >
-                <CheckSquare className="w-4 h-4" />
-                Save Session Register
-              </button>
+              {canWriteActiveClass ? (
+                <button
+                  type="button"
+                  onClick={handleSaveSheet}
+                  className="px-5 py-2 bg-primary text-white font-bold text-xs rounded-lg hover:bg-primary/95 shadow-md cursor-pointer flex items-center gap-1.5"
+                >
+                  <CheckSquare className="w-4 h-4" />
+                  Save Session Register
+                </button>
+              ) : (
+                <span className="inline-flex items-center gap-1 text-xs font-bold text-gray-400">
+                  <Lock className="w-3.5 h-3.5" /> Read-Only Class
+                </span>
+              )}
             </div>
           </div>
 
@@ -737,6 +833,51 @@ export default function AttendanceTracker() {
               )}
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Weekly Attendance Trends & Late Arrivals Bar Graph */}
+      {students.length > 0 && (
+        <div className="bg-white dark:bg-slate-900 border border-gray-200 dark:border-cyan-950/20 rounded-xl p-5 shadow-xs space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h4 className="text-base font-extrabold text-gray-950 dark:text-white">
+                Weekly Attendance Trends &amp; Late Arrivals
+              </h4>
+              <p className="text-xs text-gray-500 dark:text-slate-400">
+                Comparison of present students, late arrivals (after {schoolStartTime}), and absences across recent weeks.
+              </p>
+            </div>
+          </div>
+
+          {weeklyBarData.length === 0 ? (
+            <div className="py-10 text-center text-gray-400 italic text-xs border border-dashed border-gray-200 dark:border-slate-700 rounded-xl">
+              Save attendance registers or scan student cards to display weekly trends and late arrivals.
+            </div>
+          ) : (
+            <div className="w-full h-72">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={weeklyBarData} margin={{ top: 16, right: 16, left: -12, bottom: 4 }}>
+                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#E2E8F0" opacity={0.4} />
+                  <XAxis dataKey="week" stroke="#64748B" fontSize={11} tickLine={false} axisLine={false} />
+                  <YAxis stroke="#64748B" fontSize={11} allowDecimals={false} tickLine={false} axisLine={false} />
+                  <RechartsTooltip
+                    contentStyle={{
+                      backgroundColor: '#0F172A',
+                      border: 'none',
+                      borderRadius: '10px',
+                      color: '#FFF',
+                      fontSize: '12px',
+                    }}
+                  />
+                  <Legend wrapperStyle={{ fontSize: '12px', fontWeight: 700, paddingTop: '8px' }} />
+                  <Bar dataKey="Present" fill="#10B981" radius={[6, 6, 0, 0]} maxBarSize={36} />
+                  <Bar dataKey="Late Arrivals" fill="#F59E0B" radius={[6, 6, 0, 0]} maxBarSize={36} />
+                  <Bar dataKey="Absent" fill="#F43F5E" radius={[6, 6, 0, 0]} maxBarSize={36} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          )}
         </div>
       )}
     </div>

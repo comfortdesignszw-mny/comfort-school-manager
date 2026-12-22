@@ -21,7 +21,6 @@ import GlobalSearch from './components/GlobalSearch';
 import { seedInitialData, getCurrentSession, setCurrentSession } from './db';
 import type { UserSession } from './types';
 import LegalModal from './components/LegalModal';
-import UserManagement from './views/UserManagement';
 import { apiFetch, getOnlineToken, setOnlineToken } from './services/apiClient';
 import {
   getSyncStatus,
@@ -68,12 +67,6 @@ const BURSAR_ALLOWED_VIEWS = new Set<ViewType>([
   'settings',
 ]);
 
-const USER_MANAGER_ROLES = new Set<UserSession['role']>([
-  'TenantAdmin',
-  'HeadTeacher',
-  'PlatformOwner',
-]);
-
 function getDefaultViewForRole(role?: UserSession['role'], schoolId?: string): ViewType {
   // Redirect newly registered school admins once to finish setting up school & personal profile
   if (
@@ -99,7 +92,6 @@ function getDefaultViewForRole(role?: UserSession['role'], schoolId?: string): V
 
 function isViewAllowedForRole(view: ViewType, role?: UserSession['role']): boolean {
   if (view === 'super-admin' && role !== 'PlatformOwner') return false;
-  if (view === 'user-management' && (!role || !USER_MANAGER_ROLES.has(role))) return false;
   if (role === 'Student' && !STUDENT_ALLOWED_VIEWS.has(view)) return false;
   if (role === 'Parent' && !PARENT_ALLOWED_VIEWS.has(view)) return false;
   if (role === 'Teacher' && !TEACHER_ALLOWED_VIEWS.has(view)) return false;
@@ -234,7 +226,6 @@ export default function App() {
           />
         );
       case 'notices': return <Noticeboard />;
-      case 'user-management': return USER_MANAGER_ROLES.has(session.role) ? <UserManagement /> : <Dashboard />;
       case 'settings': return <Settings onSignOut={handleSignOut} />;
       default: return isStudent ? <StudentPortal /> : isParent ? <ParentPortal /> : <Dashboard />;
     }

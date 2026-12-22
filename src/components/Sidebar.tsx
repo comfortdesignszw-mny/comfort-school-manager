@@ -15,7 +15,6 @@ import {
   Globe,
   BookOpen,
   LogOut,
-  UserPlus,
   FileText,
 } from 'lucide-react';
 import { getSettings, getCurrentSession } from '../db';
@@ -36,8 +35,7 @@ export type ViewType =
   | 'fee-verification'
   | 'super-admin'
   | 'school-ai'
-  | 'school-website'
-  | 'user-management';
+  | 'school-website';
 
 interface SidebarProps {
   currentView: ViewType;
@@ -83,7 +81,6 @@ export default function Sidebar({
   const isParent = role === 'Parent';
   const isTeacher = role === 'Teacher';
   const isBursar = role === 'Bursar';
-  const canManageUsers = !!role && ['TenantAdmin', 'HeadTeacher', 'PlatformOwner'].includes(role);
 
   let menuItems: ReadonlyArray<{ id: ViewType; label: string; icon: typeof LayoutDashboard }>;
 
@@ -131,7 +128,6 @@ export default function Sidebar({
       { id: 'classes', label: 'Classes', icon: GraduationCap },
       { id: 'assignments', label: 'Assignments & Grading', icon: FileText },
       { id: 'staff', label: 'Staff Section', icon: Contact },
-      ...(canManageUsers ? [{ id: 'user-management' as ViewType, label: 'User Accounts', icon: UserPlus }] : []),
       { id: 'fees', label: 'Fees Ledger', icon: Banknote },
       { id: 'fee-verification', label: 'Fee Verification', icon: DollarSign },
       { id: 'parent-portal', label: 'Parent Portal', icon: Users },

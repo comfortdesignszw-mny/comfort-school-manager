@@ -161,6 +161,7 @@ export default function StudentPortal() {
           <p className="text-sm text-emerald-100 mt-1">
             ID: <span className="font-mono font-bold">{student.nationalId}</span>
             {studentClass ? ` • Class: ${studentClass.name}` : ''}
+            {studentClass?.assignedTeacherName ? ` • Teacher: ${studentClass.assignedTeacherName}` : ''}
           </p>
         </div>
       </div>
@@ -243,25 +244,53 @@ export default function StudentPortal() {
           <div className="space-y-4">
             {assignments.map((a) => {
               const mySub = mySubmissions.find((s) => s.assignmentId === a.id);
+              const subMax = mySub?.maxScore || a.maxScore || 100;
+              const subPct =
+                mySub?.score !== undefined ? Math.round((mySub.score / subMax) * 100) : null;
+              const openSubmission = () => {
+                setSubmittingFor(a);
+                setAnswerText(mySub?.answerText || '');
+                setAttachments(mySub?.attachments || []);
+                setUploadError('');
+              };
               return (
-                <div key={a.id} className="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 space-y-3">
+                <div
+                  key={a.id}
+                  onClick={openSubmission}
+                  className="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 hover:border-primary/50 hover:shadow-sm transition-all space-y-3 cursor-pointer"
+                >
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div>
-                      <span className="text-[10px] font-extrabold uppercase text-primary">{a.subject}</span>
+                      <div className="flex flex-wrap items-center gap-2 mb-1">
+                        <span className="text-[10px] font-extrabold uppercase text-primary">{a.subject}</span>
+                        {mySub ? (
+                          subPct !== null ? (
+                            <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300 text-[10px] font-black">
+                              Graded: {subPct}% ({mySub.grade})
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded-full bg-blue-100 text-blue-800 dark:bg-blue-500/20 dark:text-blue-300 text-[10px] font-black">
+                              Submitted &bull; Awaiting Grading
+                            </span>
+                          )
+                        ) : (
+                          <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300 text-[10px] font-black">
+                            Not Submitted
+                          </span>
+                        )}
+                      </div>
                       <h4 className="font-black text-base text-[#111111] dark:text-white">{a.title}</h4>
                       <p className="text-xs text-slate-500">By {a.teacherName} &bull; Due {a.dueDate} &bull; Out of {a.maxScore}</p>
                     </div>
                     <button
                       type="button"
-                      onClick={() => {
-                        setSubmittingFor(a);
-                        setAnswerText(mySub?.answerText || '');
-                        setAttachments(mySub?.attachments || []);
-                        setUploadError('');
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openSubmission();
                       }}
                       className="min-h-[38px] px-4 rounded-xl bg-primary text-white text-xs font-extrabold flex items-center gap-1.5 cursor-pointer"
                     >
-                      <Upload className="w-3.5 h-3.5" /> {mySub ? 'Update My Answer' : 'Submit My Answer'}
+                      <Upload className="w-3.5 h-3.5" /> {mySub ? 'Update My Answer' : 'Click to Answer'}
                     </button>
                   </div>
 
@@ -275,7 +304,10 @@ export default function StudentPortal() {
                         <button
                           key={idx}
                           type="button"
-                          onClick={() => downloadAttachment(att)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            downloadAttachment(att);
+                          }}
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-bold hover:border-primary cursor-pointer"
                         >
                           <Download className="w-3.5 h-3.5 text-primary" />
@@ -291,12 +323,12 @@ export default function StudentPortal() {
                         <CheckCircle2 className="w-4 h-4" />
                         Submitted privately on {new Date(mySub.submittedAt).toLocaleString()}
                       </p>
-                      {mySub.score !== undefined ? (
+                      {mySub.score !== undefined && subPct !== null ? (
                         <p className="text-sm font-black text-emerald-900 dark:text-emerald-200">
-                          My Grade: {mySub.score}/{mySub.maxScore || a.maxScore} (Grade {mySub.grade})
+                          My Grade: {mySub.score}/{subMax} &mdash; {subPct}% (Grade {mySub.grade})
                         </p>
                       ) : (
-                        <p className="text-xs text-slate-600 dark:text-slate-400">Waiting for teacher grading.</p>
+                        <p className="text-xs text-slate-600 dark:text-slate-400">Waiting for your teacher to grade this privately.</p>
                       )}
                       {mySub.feedback && (
                         <p className="text-xs italic text-slate-700 dark:text-slate-300">Teacher comment: {mySub.feedback}</p>
@@ -307,7 +339,10 @@ export default function StudentPortal() {
                             <button
                               key={idx}
                               type="button"
-                              onClick={() => downloadAttachment(att)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                downloadAttachment(att);
+                              }}
                               className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-white dark:bg-slate-900 border text-[11px] font-bold cursor-pointer"
                             >
                               <Download className="w-3 h-3 text-emerald-600" /> {att.name}
