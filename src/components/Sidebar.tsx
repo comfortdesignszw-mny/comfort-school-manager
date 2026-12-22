@@ -17,6 +17,7 @@ import {
   LogOut,
 } from 'lucide-react';
 import { getSettings, getCurrentSession } from '../db';
+import { PWAInstallButton } from './PWAInstallButton';
 import type { AppSettings } from '../types';
 
 export type ViewType =
@@ -105,14 +106,22 @@ export default function Sidebar({
           flex flex-col text-[#111111] dark:text-slate-100
         `}
       >
-        <div className="p-5 border-b border-slate-200 dark:border-slate-800 flex flex-col gap-1 bg-white dark:bg-slate-900">
-          <h1
-            className="font-extrabold text-[1.05rem] text-[#111111] dark:text-white tracking-tight leading-none truncate w-full"
-            title="Comfort School Manager"
-          >
-            Comfort School Manager
-          </h1>
-          <p className="text-xs text-slate-600 dark:text-blue-400 font-medium">Enterprise Multi-School System</p>
+        <div className="p-5 border-b border-slate-200 dark:border-slate-800 flex items-center gap-3 bg-white dark:bg-slate-900">
+          <img
+            src="/pwa-192x192.png"
+            alt="Comfort School Manager"
+            referrerPolicy="no-referrer"
+            className="w-10 h-10 rounded-xl shrink-0 shadow-sm object-cover"
+          />
+          <div className="min-w-0 flex flex-col gap-0.5">
+            <h1
+              className="font-extrabold text-[1rem] text-[#111111] dark:text-white tracking-tight leading-tight truncate"
+              title="Comfort School Manager"
+            >
+              Comfort School Manager
+            </h1>
+            <p className="text-[11px] text-slate-600 dark:text-blue-400 font-medium truncate">Enterprise Multi-School System</p>
+          </div>
         </div>
 
         {session && (
@@ -125,7 +134,7 @@ export default function Sidebar({
         {(settings.schoolName || settings.schoolLogo) && (
           <div className="px-5 py-3 flex items-center gap-3 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
             {settings.schoolLogo ? (
-              <img src={settings.schoolLogo} alt="Logo" className="w-8 h-8 object-contain shrink-0 bg-white rounded border border-slate-200" />
+              <img src={settings.schoolLogo} alt="Logo" referrerPolicy="no-referrer" className="w-8 h-8 object-contain shrink-0 bg-white rounded border border-slate-200" />
             ) : (
               <div className="w-8 h-8 rounded bg-primary text-white flex items-center justify-center font-bold shrink-0 text-sm">
                 {settings.schoolName.charAt(0) || 'S'}
@@ -190,6 +199,8 @@ export default function Sidebar({
               </button>
             </div>
           </div>
+
+          <PWAInstallButton />
 
           <button
             onClick={toggleTheme}

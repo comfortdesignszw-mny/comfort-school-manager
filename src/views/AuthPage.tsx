@@ -235,7 +235,7 @@ export default function AuthPage({
         id: schoolId,
         name: regSchoolName.trim(),
         motto: regMotto.trim() || 'Excellence in Education',
-        logo: '/icon.png',
+        logo: '/pwa-512x512.png',
         phone: regPhone.trim(),
         email: regEmail.trim(),
         website: regWebsite.trim() || undefined,
