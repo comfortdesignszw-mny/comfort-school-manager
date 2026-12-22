@@ -4,6 +4,7 @@ import Sidebar, { type ViewType } from './components/Sidebar';
 import Dashboard from './views/Dashboard';
 import Students from './views/Students';
 import Classes from './views/Classes';
+import Assignments from './views/Assignments';
 import Fees from './views/Fees';
 import Noticeboard from './views/Noticeboard';
 import Settings from './views/Settings';
@@ -38,13 +39,50 @@ const STUDENT_ALLOWED_VIEWS = new Set<ViewType>([
   'settings',
 ]);
 
+const PARENT_ALLOWED_VIEWS = new Set<ViewType>([
+  'parent-portal',
+  'school-website',
+  'notices',
+  'settings',
+]);
+
+const TEACHER_ALLOWED_VIEWS = new Set<ViewType>([
+  'dashboard',
+  'classes',
+  'assignments',
+  'students',
+  'fees',
+  'notices',
+  'school-website',
+  'school-ai',
+  'settings',
+]);
+
+const BURSAR_ALLOWED_VIEWS = new Set<ViewType>([
+  'fees',
+  'fee-verification',
+  'students',
+  'notices',
+  'school-website',
+  'school-ai',
+  'settings',
+]);
+
 const USER_MANAGER_ROLES = new Set<UserSession['role']>([
   'TenantAdmin',
   'HeadTeacher',
   'PlatformOwner',
 ]);
 
-function getDefaultViewForRole(role?: UserSession['role']): ViewType {
+function getDefaultViewForRole(role?: UserSession['role'], schoolId?: string): ViewType {
+  // Redirect newly registered school admins once to finish setting up school & personal profile
+  if (
+    schoolId &&
+    (role === 'TenantAdmin' || role === 'PlatformOwner') &&
+    localStorage.getItem(`school_setup_done_${schoolId}`) !== 'true'
+  ) {
+    return 'settings';
+  }
   switch (role) {
     case 'PlatformOwner':
       return 'super-admin';
@@ -53,7 +91,7 @@ function getDefaultViewForRole(role?: UserSession['role']): ViewType {
     case 'Student':
       return 'student-portal';
     case 'Bursar':
-      return 'fee-verification';
+      return 'fees';
     default:
       return 'dashboard';
   }
@@ -63,6 +101,9 @@ function isViewAllowedForRole(view: ViewType, role?: UserSession['role']): boole
   if (view === 'super-admin' && role !== 'PlatformOwner') return false;
   if (view === 'user-management' && (!role || !USER_MANAGER_ROLES.has(role))) return false;
   if (role === 'Student' && !STUDENT_ALLOWED_VIEWS.has(view)) return false;
+  if (role === 'Parent' && !PARENT_ALLOWED_VIEWS.has(view)) return false;
+  if (role === 'Teacher' && !TEACHER_ALLOWED_VIEWS.has(view)) return false;
+  if (role === 'Bursar' && !BURSAR_ALLOWED_VIEWS.has(view)) return false;
   return true;
 }
 
@@ -71,7 +112,10 @@ export default function App() {
   const [unauthPage, setUnauthPage] = useState<'landing' | 'auth'>('landing');
   const [authInitialMode, setAuthInitialMode] = useState<'signin' | 'register'>('signin');
 
-  const [currentView, setCurrentView] = useState<ViewType>(() => getDefaultViewForRole(getCurrentSession()?.role));
+  const [currentView, setCurrentView] = useState<ViewType>(() => {
+    const s = getCurrentSession();
+    return getDefaultViewForRole(s?.role, s?.schoolId);
+  });
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [isDark, setIsDark] = useState(() => {
     return localStorage.getItem('themePreference') === 'dark';
@@ -79,7 +123,6 @@ export default function App() {
 
   const [syncStatus, setSyncStatus] = useState<SyncStatusState>(() => getSyncStatus());
 
-  // Seed DB and start background D1 sync on mount
   useEffect(() => {
     seedInitialData().catch(console.error);
     const stopSync = startAutoSync();
@@ -90,12 +133,10 @@ export default function App() {
     };
   }, []);
 
-  // App lock state
   const [isAppLocked, setIsAppLocked] = useState(() => {
     return localStorage.getItem('app_lock_enabled') === 'true';
   });
 
-  // Footer document modal state
   const [activeDocModal, setActiveDocModal] = useState<'terms' | 'privacy' | null>(null);
 
   useEffect(() => {
@@ -117,7 +158,7 @@ export default function App() {
 
   const handleAuthSuccess = (newSession: UserSession) => {
     setSession(newSession);
-    setCurrentView(getDefaultViewForRole(newSession.role));
+    setCurrentView(getDefaultViewForRole(newSession.role, newSession.schoolId));
     setUnauthPage('landing');
     if (newSession.authMode === 'online') {
       void syncPendingQueue();
@@ -135,7 +176,6 @@ export default function App() {
     setUnauthPage('landing');
   };
 
-  // Show Landing Page (same as SchoolWebsite) or Auth Page before any user is signed in
   if (!session) {
     if (unauthPage === 'auth') {
       return (
@@ -160,7 +200,8 @@ export default function App() {
   }
 
   const isStudent = session.role === 'Student';
-  const defaultView = getDefaultViewForRole(session.role);
+  const isParent = session.role === 'Parent';
+  const defaultView = getDefaultViewForRole(session.role, session.schoolId);
   const effectiveView: ViewType = isViewAllowedForRole(currentView, session.role)
     ? currentView
     : defaultView;
@@ -174,6 +215,7 @@ export default function App() {
       case 'dashboard': return <Dashboard />;
       case 'students': return <Students />;
       case 'classes': return <Classes />;
+      case 'assignments': return <Assignments />;
       case 'staff': return <StaffView />;
       case 'fees': return <Fees />;
       case 'fee-verification': return <FeeVerification />;
@@ -194,7 +236,7 @@ export default function App() {
       case 'notices': return <Noticeboard />;
       case 'user-management': return USER_MANAGER_ROLES.has(session.role) ? <UserManagement /> : <Dashboard />;
       case 'settings': return <Settings onSignOut={handleSignOut} />;
-      default: return isStudent ? <StudentPortal /> : <Dashboard />;
+      default: return isStudent ? <StudentPortal /> : isParent ? <ParentPortal /> : <Dashboard />;
     }
   };
 
@@ -226,10 +268,18 @@ export default function App() {
               <button
                 onClick={() => navigateView(defaultView)}
                 className="flex items-center gap-1.5 px-3 py-1.5 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-[#111111] dark:text-slate-100 text-xs font-bold rounded-lg transition-colors cursor-pointer border border-slate-300 dark:border-slate-700"
-                title={isStudent ? 'Return to Student Portal' : 'Return to Home View'}
+                title={isStudent ? 'Return to Student Portal' : isParent ? 'Return to Parent Portal' : 'Return to Home View'}
               >
                 <ArrowLeft className="w-4 h-4 text-primary" />
-                <span>{isStudent ? 'Back to Student Portal' : session.role === 'PlatformOwner' ? 'Back to Super Admin' : 'Back to Dashboard'}</span>
+                <span>
+                  {isStudent
+                    ? 'Back to Student Portal'
+                    : isParent
+                      ? 'Back to Parent Portal'
+                      : session.role === 'PlatformOwner'
+                        ? 'Back to Super Admin'
+                        : 'Back to Dashboard'}
+                </span>
               </button>
             ) : (
               <span className="font-bold text-[#111111] dark:text-white capitalize hidden sm:block">
@@ -283,7 +333,7 @@ export default function App() {
               )}
             </button>
 
-            {!isStudent && (
+            {!isStudent && !isParent && (
               <div className="flex-1 max-w-sm lg:max-w-md w-full ml-auto">
                 <GlobalSearch onNavigate={(view) => navigateView(view as ViewType)} />
               </div>
@@ -299,7 +349,6 @@ export default function App() {
               </div>
             </div>
 
-            {/* Global Styled Footnote */}
             <footer className="mt-16 pt-6 border-t border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row items-center justify-between gap-4 text-center sm:text-left text-xs text-slate-600 dark:text-slate-400 w-full shrink-0 select-none pb-2">
               <div className="space-y-1">
                 <p className="font-bold tracking-tight text-[#111111] dark:text-slate-200">

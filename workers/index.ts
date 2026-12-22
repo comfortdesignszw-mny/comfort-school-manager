@@ -1433,6 +1433,109 @@ export default {
         return Response.json({ ok: true });
       }
 
+      const promoteMatch = url.pathname.match(/^\/api\/users\/([^/]+)\/platform-owner$/);
+      if (promoteMatch && request.method === "PATCH") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session) return Response.json({ error: "Unauthorized" }, { status: 401 });
+        if (session.role !== "PlatformOwner") {
+          return Response.json({ error: "Only an existing Super Admin can promote or revoke Super Admin access." }, { status: 403 });
+        }
+
+        const targetUserId = decodeURIComponent(promoteMatch[1]);
+        const body = await readJson<{ isPlatformOwner?: boolean }>(request);
+        const flag = body?.isPlatformOwner ? 1 : 0;
+
+        if (targetUserId === session.user_id && flag === 0) {
+          return Response.json({ error: "You cannot revoke your own Super Admin access." }, { status: 400 });
+        }
+
+        const ts = nowIso();
+        await env.DB.prepare(
+          `UPDATE users SET is_platform_owner = ?, updated_at = ?, version = version + 1 WHERE id = ? AND deleted_at IS NULL`
+        )
+          .bind(flag, ts, targetUserId)
+          .run();
+
+        await writeAudit(env, {
+          schoolId: session.active_school_id,
+          actorId: session.user_id,
+          actorName: session.full_name,
+          action: flag === 1 ? "SUPER_ADMIN_PROMOTED" : "SUPER_ADMIN_REVOKED",
+          entityType: "user",
+          entityId: targetUserId,
+          details: `${flag === 1 ? "Promoted" : "Revoked"} Platform Owner (Super Admin) access for user ${targetUserId}.`,
+          request,
+        });
+
+        return Response.json({ ok: true, id: targetUserId, isPlatformOwner: flag === 1 });
+      }
+
+      const schoolUpdateMatch = url.pathname.match(/^\/api\/schools\/([^/]+)$/);
+      if (schoolUpdateMatch && request.method === "PATCH") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session) return Response.json({ error: "Unauthorized" }, { status: 401 });
+        const schoolId = decodeURIComponent(schoolUpdateMatch[1]);
+        if (
+          session.role !== "PlatformOwner" &&
+          !(["TenantAdmin", "HeadTeacher"].includes(session.role) && session.active_school_id === schoolId)
+        ) {
+          return Response.json({ error: "Forbidden" }, { status: 403 });
+        }
+
+        const body = await readJson<{
+          name?: string;
+          motto?: string;
+          phone?: string;
+          email?: string;
+          website?: string;
+          address?: string;
+          currency?: string;
+          logo?: string;
+        }>(request);
+
+        const ts = nowIso();
+        await env.DB.prepare(
+          `UPDATE schools
+           SET name = COALESCE(?, name),
+               motto = COALESCE(?, motto),
+               phone = COALESCE(?, phone),
+               email = COALESCE(?, email),
+               website = COALESCE(?, website),
+               physical_address = COALESCE(?, physical_address),
+               currency_code = COALESCE(?, currency_code),
+               logo_url = COALESCE(?, logo_url),
+               updated_at = ?,
+               version = version + 1
+           WHERE id = ? AND deleted_at IS NULL`
+        )
+          .bind(
+            body?.name?.trim() || null,
+            body?.motto?.trim() || null,
+            body?.phone?.trim() || null,
+            body?.email?.trim() || null,
+            body?.website?.trim() || null,
+            body?.address?.trim() || null,
+            body?.currency?.trim().toUpperCase().slice(0, 8) || null,
+            body?.logo && body.logo.length < 500000 ? body.logo : null,
+            ts,
+            schoolId
+          )
+          .run();
+
+        await writeAudit(env, {
+          schoolId,
+          actorId: session.user_id,
+          actorName: session.full_name,
+          action: "SCHOOL_PROFILE_UPDATED",
+          entityType: "school",
+          entityId: schoolId,
+          details: `Updated school profile settings for "${schoolId}".`,
+          request,
+        });
+
+        return Response.json({ ok: true, id: schoolId });
+      }
+
       const deleteUserMatch = url.pathname.match(/^\/api\/users\/([^/]+)$/);
       if (deleteUserMatch && request.method === "DELETE") {
         const session = await getAuthenticatedSession(request, env);

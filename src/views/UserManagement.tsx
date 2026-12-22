@@ -12,6 +12,7 @@ import {
   ShieldCheck,
   AlertTriangle,
   Search,
+  BookOpen,
 } from 'lucide-react';
 import { db, getCurrentSession } from '../db';
 import type { UserAccount, UserRole } from '../types';
@@ -70,6 +71,10 @@ export default function UserManagement() {
   ) || [];
 
   const schools = useLiveQuery(() => db.schools.toArray()) || [];
+  const schoolClasses = useLiveQuery(async () => {
+    const all = await db.classes.toArray();
+    return all.filter((c) => !c.schoolId || c.schoolId === activeSchoolId);
+  }, [activeSchoolId]) || [];
 
   const [search, setSearch] = useState('');
   const [roleFilter, setRoleFilter] = useState<string>('All');
@@ -83,8 +88,13 @@ export default function UserManagement() {
   const [phone, setPhone] = useState('');
   const [tempPin, setTempPin] = useState(() => generateSixDigitPin());
   const [linkedStudentIds, setLinkedStudentIds] = useState<number[]>([]);
+  const [assignedClassIds, setAssignedClassIds] = useState<number[]>([]);
   const [targetSchoolId, setTargetSchoolId] = useState(activeSchoolId);
   const [formError, setFormError] = useState('');
+
+  // Teacher class assignment modal
+  const [assigningTeacher, setAssigningTeacher] = useState<UserAccount | null>(null);
+  const [editTeacherClassIds, setEditTeacherClassIds] = useState<number[]>([]);
 
   // Feedback / credentials summary card
   const [issuedCreds, setIssuedCreds] = useState<{
@@ -164,6 +174,7 @@ export default function UserManagement() {
     setPhone('');
     setTempPin(generateSixDigitPin());
     setLinkedStudentIds([]);
+    setAssignedClassIds([]);
     setTargetSchoolId(activeSchoolId);
     setFormError('');
     setIsCreateOpen(true);
@@ -258,6 +269,7 @@ export default function UserManagement() {
         email: email.trim() || undefined,
         phone: phone.trim() || undefined,
         linkedStudentIds: role === 'Parent' || role === 'Student' ? linkedStudentIds : undefined,
+        assignedClassIds: role === 'Teacher' ? assignedClassIds : undefined,
       };
 
       await db.transaction('rw', [db.users, db.auditLogs], async () => {
@@ -410,6 +422,60 @@ export default function UserManagement() {
     );
   };
 
+  const toggleAssignedClass = (id: number) => {
+    setAssignedClassIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
+
+  const handleSaveTeacherClasses = async () => {
+    if (!assigningTeacher) return;
+    await db.users.update(assigningTeacher.id, { assignedClassIds: editTeacherClassIds });
+    await db.auditLogs.add({
+      timestamp: new Date().toISOString(),
+      actorId: session.userId,
+      actorName: session.fullName,
+      schoolId: assigningTeacher.schoolId || activeSchoolId,
+      action: 'TEACHER_CLASSES_ASSIGNED',
+      details: `Assigned ${editTeacherClassIds.length} class(es) to "${assigningTeacher.fullName}".`,
+    });
+    setSyncNotice({ type: 'info', text: `Updated assigned classes for ${assigningTeacher.fullName}.` });
+    setAssigningTeacher(null);
+  };
+
+  const handleToggleSuperAdmin = async (user: UserAccount) => {
+    if (session.role !== 'PlatformOwner' || user.id === session.userId) return;
+    const promote = user.role !== 'PlatformOwner';
+    const nextRole: UserRole = promote ? 'PlatformOwner' : 'TenantAdmin';
+
+    if (getOnlineToken()) {
+      const res = await apiFetch(`/api/users/${encodeURIComponent(user.id)}/platform-owner`, {
+        method: 'PATCH',
+        body: { isPlatformOwner: promote },
+      });
+      if (!res.ok && !res.offline) {
+        setSyncNotice({ type: 'error', text: res.error || 'Could not update Super Admin status.' });
+        return;
+      }
+    }
+
+    await db.users.update(user.id, { role: nextRole });
+    await db.auditLogs.add({
+      timestamp: new Date().toISOString(),
+      actorId: session.userId,
+      actorName: session.fullName,
+      schoolId: user.schoolId || activeSchoolId,
+      action: promote ? 'PROMOTED_TO_SUPER_ADMIN' : 'REVOKED_SUPER_ADMIN',
+      details: `${promote ? 'Upgraded' : 'Revoked'} Super Admin access for "${user.username}".`,
+    });
+    setSyncNotice({
+      type: 'info',
+      text: promote
+        ? `${user.fullName} upgraded to Super Admin.`
+        : `Super Admin access revoked for ${user.fullName}.`,
+    });
+  };
+
   return (
     <div className="space-y-6 pb-12">
       {/* Header */}
@@ -555,6 +621,33 @@ export default function UserManagement() {
                     <RefreshCw className="w-4 h-4" />
                     <span>Reset PIN</span>
                   </button>
+                  {user.role === 'Teacher' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAssigningTeacher(user);
+                        setEditTeacherClassIds(user.assignedClassIds || []);
+                      }}
+                      className="min-h-[44px] px-3 py-2 rounded-xl border border-primary/30 bg-primary/5 text-primary dark:text-cyan-400 font-bold text-sm flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <BookOpen className="w-4 h-4" />
+                      <span>Classes ({user.assignedClassIds?.length || 0})</span>
+                    </button>
+                  )}
+                  {session.role === 'PlatformOwner' && !isSelf && (user.role === 'TenantAdmin' || user.role === 'PlatformOwner') && (
+                    <button
+                      type="button"
+                      onClick={() => handleToggleSuperAdmin(user)}
+                      className={`min-h-[44px] px-3 py-2 rounded-xl border font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer ${
+                        user.role === 'PlatformOwner'
+                          ? 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                          : 'border-indigo-300 bg-indigo-50 text-indigo-800 hover:bg-indigo-100'
+                      }`}
+                    >
+                      <ShieldCheck className="w-4 h-4" />
+                      <span>{user.role === 'PlatformOwner' ? 'Revoke Super Admin' : 'Make Super Admin'}</span>
+                    </button>
+                  )}
                   {!isSelf && (
                     <button
                       type="button"
@@ -712,6 +805,30 @@ export default function UserManagement() {
                   />
                 </div>
               </div>
+
+              {role === 'Teacher' && schoolClasses.length > 0 && (
+                <div>
+                  <label className="block text-sm font-extrabold text-[#111111] dark:text-slate-100 mb-2">
+                    Assign Classes (Write Access)
+                  </label>
+                  <div className="max-h-40 overflow-y-auto border border-slate-200 dark:border-slate-700 rounded-xl p-2 space-y-1 bg-slate-50 dark:bg-slate-950/40">
+                    {schoolClasses.map((cls) => (
+                      <label
+                        key={cls.id}
+                        className="flex items-center gap-3 p-2.5 rounded-lg hover:bg-white dark:hover:bg-slate-800 cursor-pointer text-sm"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={cls.id ? assignedClassIds.includes(cls.id) : false}
+                          onChange={() => cls.id && toggleAssignedClass(cls.id)}
+                          className="w-5 h-5 rounded text-primary focus:ring-primary"
+                        />
+                        <span className="font-bold text-[#111111] dark:text-white">{cls.name}</span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {(role === 'Parent' || role === 'Student') && students.length > 0 && (
                 <div>
@@ -877,6 +994,68 @@ export default function UserManagement() {
                 className="min-h-[48px] px-5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-[#111111] dark:text-white font-bold text-base cursor-pointer"
               >
                 Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Assign Teacher Classes Modal */}
+      {assigningTeacher && (
+        <div
+          className="fixed inset-0 bg-black/60 z-[80] flex items-center justify-center p-3 overflow-hidden backdrop-blur-xs"
+          onClick={() => setAssigningTeacher(null)}
+        >
+          <div
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl w-full max-w-md p-6 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-lg font-black text-[#111111] dark:text-white">
+                Assign Classes — {assigningTeacher.fullName}
+              </h3>
+              <button onClick={() => setAssigningTeacher(null)} className="text-slate-400 cursor-pointer">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-500">
+              Teachers have write access (grading, assignments, marks) only to the classes checked below. All other classes are read-only.
+            </p>
+            {schoolClasses.length === 0 ? (
+              <p className="text-sm text-slate-500 italic">No classes created yet.</p>
+            ) : (
+              <div className="max-h-56 overflow-y-auto space-y-1.5 border border-slate-200 dark:border-slate-700 rounded-xl p-2">
+                {schoolClasses.map((cls) => (
+                  <label key={cls.id} className="flex items-center gap-3 p-2 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer text-sm">
+                    <input
+                      type="checkbox"
+                      checked={cls.id ? editTeacherClassIds.includes(cls.id) : false}
+                      onChange={() =>
+                        cls.id &&
+                        setEditTeacherClassIds((prev) =>
+                          prev.includes(cls.id!) ? prev.filter((x) => x !== cls.id) : [...prev, cls.id!]
+                        )
+                      }
+                      className="w-5 h-5 rounded text-primary"
+                    />
+                    <span className="font-bold text-[#111111] dark:text-white">{cls.name}</span>
+                  </label>
+                ))}
+              </div>
+            )}
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setAssigningTeacher(null)}
+                className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-sm font-bold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleSaveTeacherClasses}
+                className="px-4 py-2 rounded-xl bg-primary text-white text-sm font-bold cursor-pointer"
+              >
+                Save Assignments
               </button>
             </div>
           </div>

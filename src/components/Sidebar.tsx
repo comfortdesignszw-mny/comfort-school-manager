@@ -16,6 +16,7 @@ import {
   BookOpen,
   LogOut,
   UserPlus,
+  FileText,
 } from 'lucide-react';
 import { getSettings, getCurrentSession } from '../db';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -25,6 +26,7 @@ export type ViewType =
   | 'dashboard'
   | 'students'
   | 'classes'
+  | 'assignments'
   | 'fees'
   | 'notices'
   | 'settings'
@@ -75,37 +77,72 @@ export default function Sidebar({
     document.documentElement.className = isDark ? `dark ${size}` : size;
   };
 
-  const isPlatformOwner = session?.role === 'PlatformOwner';
-  const isStudent = session?.role === 'Student';
-  const canManageUsers =
-    !!session && ['TenantAdmin', 'HeadTeacher', 'PlatformOwner'].includes(session.role);
+  const role = session?.role;
+  const isPlatformOwner = role === 'PlatformOwner';
+  const isStudent = role === 'Student';
+  const isParent = role === 'Parent';
+  const isTeacher = role === 'Teacher';
+  const isBursar = role === 'Bursar';
+  const canManageUsers = !!role && ['TenantAdmin', 'HeadTeacher', 'PlatformOwner'].includes(role);
 
-  const studentMenuItems = [
-    { id: 'student-portal', label: 'Student Portal', icon: BookOpen },
-    { id: 'school-ai', label: 'Quick Answers', icon: MessageSquareText },
-    { id: 'school-website', label: 'School Website', icon: Globe },
-    { id: 'notices', label: 'Noticeboard', icon: ClipboardList },
-    { id: 'settings', label: 'Settings', icon: SettingsIcon },
-  ] as const;
+  let menuItems: ReadonlyArray<{ id: ViewType; label: string; icon: typeof LayoutDashboard }>;
 
-  const menuItems = isStudent
-    ? studentMenuItems
-    : ([
-        { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-        { id: 'students', label: 'Students', icon: Users },
-        { id: 'classes', label: 'Classes', icon: GraduationCap },
-        { id: 'staff', label: 'Staff Section', icon: Contact },
-        ...(canManageUsers ? [{ id: 'user-management', label: 'User Accounts', icon: UserPlus }] : []),
-        { id: 'fees', label: 'Fees Ledger', icon: Banknote },
-        { id: 'fee-verification', label: 'Fee Verification', icon: DollarSign },
-        { id: 'parent-portal', label: 'Parent Portal', icon: Users },
-        { id: 'student-portal', label: 'Student Portal', icon: BookOpen },
-        ...(isPlatformOwner ? [{ id: 'super-admin', label: 'Platform Super Admin', icon: ShieldCheck }] : []),
-        { id: 'school-ai', label: 'Quick Answers', icon: MessageSquareText },
-        { id: 'school-website', label: 'School Website', icon: Globe },
-        { id: 'notices', label: 'Noticeboard', icon: ClipboardList },
-        { id: 'settings', label: 'Settings', icon: SettingsIcon },
-      ] as const);
+  if (isStudent) {
+    menuItems = [
+      { id: 'student-portal', label: 'Student Portal', icon: BookOpen },
+      { id: 'school-ai', label: 'Quick Answers', icon: MessageSquareText },
+      { id: 'school-website', label: 'School Website', icon: Globe },
+      { id: 'notices', label: 'Noticeboard', icon: ClipboardList },
+      { id: 'settings', label: 'Settings', icon: SettingsIcon },
+    ];
+  } else if (isParent) {
+    menuItems = [
+      { id: 'parent-portal', label: 'Parent Portal', icon: Users },
+      { id: 'school-website', label: 'School Website', icon: Globe },
+      { id: 'notices', label: 'Noticeboard', icon: ClipboardList },
+      { id: 'settings', label: 'Settings', icon: SettingsIcon },
+    ];
+  } else if (isTeacher) {
+    menuItems = [
+      { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+      { id: 'classes', label: 'My Classes', icon: GraduationCap },
+      { id: 'assignments', label: 'Assignments & Grading', icon: FileText },
+      { id: 'students', label: 'Students & Attendance', icon: Users },
+      { id: 'fees', label: 'Fees Status (Read-Only)', icon: Banknote },
+      { id: 'notices', label: 'Noticeboard', icon: ClipboardList },
+      { id: 'school-website', label: 'School Website', icon: Globe },
+      { id: 'school-ai', label: 'Quick Answers', icon: MessageSquareText },
+      { id: 'settings', label: 'Settings', icon: SettingsIcon },
+    ];
+  } else if (isBursar) {
+    menuItems = [
+      { id: 'fees', label: 'Fees Ledger', icon: Banknote },
+      { id: 'fee-verification', label: 'Fee Verification', icon: DollarSign },
+      { id: 'students', label: 'Students', icon: Users },
+      { id: 'notices', label: 'Noticeboard', icon: ClipboardList },
+      { id: 'school-website', label: 'School Website', icon: Globe },
+      { id: 'school-ai', label: 'Quick Answers', icon: MessageSquareText },
+      { id: 'settings', label: 'Settings', icon: SettingsIcon },
+    ];
+  } else {
+    menuItems = [
+      { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+      { id: 'students', label: 'Students', icon: Users },
+      { id: 'classes', label: 'Classes', icon: GraduationCap },
+      { id: 'assignments', label: 'Assignments & Grading', icon: FileText },
+      { id: 'staff', label: 'Staff Section', icon: Contact },
+      ...(canManageUsers ? [{ id: 'user-management' as ViewType, label: 'User Accounts', icon: UserPlus }] : []),
+      { id: 'fees', label: 'Fees Ledger', icon: Banknote },
+      { id: 'fee-verification', label: 'Fee Verification', icon: DollarSign },
+      { id: 'parent-portal', label: 'Parent Portal', icon: Users },
+      { id: 'student-portal', label: 'Student Portal', icon: BookOpen },
+      ...(isPlatformOwner ? [{ id: 'super-admin' as ViewType, label: 'Platform Super Admin', icon: ShieldCheck }] : []),
+      { id: 'school-ai', label: 'Quick Answers', icon: MessageSquareText },
+      { id: 'school-website', label: 'School Website', icon: Globe },
+      { id: 'notices', label: 'Noticeboard', icon: ClipboardList },
+      { id: 'settings', label: 'Settings', icon: SettingsIcon },
+    ];
+  }
 
   return (
     <>
@@ -173,7 +210,7 @@ export default function Sidebar({
                 <li key={item.id}>
                   <button
                     onClick={() => {
-                      onChangeView(item.id as ViewType);
+                      onChangeView(item.id);
                       onClose();
                     }}
                     className={`
@@ -192,7 +229,6 @@ export default function Sidebar({
           </ul>
         </nav>
 
-        {/* Font Size, Theme Controller & Sign Out */}
         <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-2.5 bg-white dark:bg-slate-900">
           <div className="flex justify-between items-center bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 p-1.5 rounded-lg text-xs font-bold">
             <span className="text-slate-600 dark:text-slate-300 px-2">Font Size:</span>

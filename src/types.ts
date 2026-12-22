@@ -15,17 +15,20 @@ export interface School {
   status: SchoolStatus;
   currency: string;
   address: string;
+  schoolStartTime?: string;
+  feePeriod?: 'Term' | 'Month';
+  standardFeeAmount?: number;
   createdAt: string;
 }
 
-export type UserRole = 
-  | 'PlatformOwner' 
-  | 'TenantAdmin' 
-  | 'HeadTeacher' 
-  | 'Teacher' 
-  | 'Bursar' 
-  | 'Admissions' 
-  | 'Student' 
+export type UserRole =
+  | 'PlatformOwner'
+  | 'TenantAdmin'
+  | 'HeadTeacher'
+  | 'Teacher'
+  | 'Bursar'
+  | 'Admissions'
+  | 'Student'
   | 'Parent';
 
 export interface UserAccount {
@@ -38,6 +41,8 @@ export interface UserAccount {
   fullName: string;
   email?: string;
   phone?: string;
+  profilePhoto?: string;
+  setupCompleted?: boolean;
   linkedStudentIds?: number[];
   assignedClassIds?: number[];
 }
@@ -102,6 +107,13 @@ export interface Student {
   updatedAt?: string;
 }
 
+export interface TimetableSlot {
+  day: string;
+  time: string;
+  subject: string;
+  teacherName?: string;
+}
+
 export interface Class {
   id?: number;
   schoolId?: string;
@@ -110,6 +122,51 @@ export interface Class {
   assignedTeacherName?: string;
   subjectTeachers?: { subject: string; teacherName: string }[];
   courses?: { code: string; title: string; lecturer: string; credits: number }[];
+  timetable?: TimetableSlot[];
+  classPerformanceNote?: string;
+  classPerformanceUpdatedAt?: string;
+  classPerformanceUpdatedBy?: string;
+  feeAmount?: number;
+}
+
+export interface AssignmentAttachment {
+  name: string;
+  type: string;
+  size: number;
+  dataUrl: string;
+}
+
+export interface Assignment {
+  id?: number;
+  schoolId?: string;
+  classId: number;
+  subject: string;
+  title: string;
+  instructions: string;
+  dueDate: string;
+  maxScore: number;
+  teacherId: string;
+  teacherName: string;
+  attachments: AssignmentAttachment[];
+  createdAt: string;
+}
+
+export interface AssignmentSubmission {
+  id?: number;
+  schoolId?: string;
+  assignmentId: number;
+  studentId: number;
+  studentName: string;
+  classId: number;
+  answerText: string;
+  attachments: AssignmentAttachment[];
+  submittedAt: string;
+  score?: number;
+  maxScore?: number;
+  grade?: string;
+  feedback?: string;
+  gradedBy?: string;
+  gradedAt?: string;
 }
 
 export interface FeeTransaction {
@@ -119,9 +176,20 @@ export interface FeeTransaction {
   studentName: string;
   termOrMonth: string;
   amount: number;
+  expectedAmount?: number;
+  paymentPeriod?: 'Term' | 'Month';
   receiptNumber: string;
   date: string;
   status: 'Paid' | 'Unpaid' | 'Partial';
+  recordedBy?: string;
+  recordedById?: string;
+  recordedAt?: string;
+  reversalStatus?: 'None' | 'PendingApproval' | 'Reversed';
+  reversalReason?: string;
+  reversalRequestedBy?: string;
+  reversalRequestedAt?: string;
+  reversalApprovedBy?: string;
+  reversalApprovedAt?: string;
 }
 
 export interface PaymentProof {
@@ -133,6 +201,7 @@ export interface PaymentProof {
   method: 'EcoCash' | 'BankTransfer' | 'Cash';
   reference: string;
   slipImage?: string;
+  slipFileName?: string;
   status: 'Pending' | 'Verified' | 'Rejected';
   rejectReason?: string;
   date: string;
@@ -154,7 +223,7 @@ export interface Staff {
   id?: number;
   schoolId?: string;
   fullName: string;
-  title: string; 
+  title: string;
   contact?: string;
   email?: string;
   status: 'Active' | 'Inactive';
@@ -163,9 +232,12 @@ export interface Staff {
 export interface Attendance {
   id?: number;
   schoolId?: string;
-  date: string; 
+  date: string;
   studentId: number;
   status: 'Present' | 'Absent' | 'Late';
+  checkInTime?: string;
+  termLabel?: string;
+  markedBy?: string;
 }
 
 export interface CalendarEvent {
@@ -194,7 +266,11 @@ export interface AppSettings {
   schoolContact: string;
   schoolPhone: string;
   schoolAddress: string;
-  systemMode: 'Primary' | 'Secondary' | 'Tertiary';
+  schoolWebsite?: string;
+  systemMode: 'Primary' | 'Secondary' | 'Tertiary' | 'Combined';
   themeColor: string;
   currency: string;
+  schoolStartTime?: string;
+  feePeriod?: 'Term' | 'Month';
+  standardFeeAmount?: number;
 }

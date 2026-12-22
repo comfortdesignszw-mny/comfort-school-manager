@@ -653,8 +653,50 @@ function StudentModal({ onClose, initialData }: { onClose: () => void, initialDa
   const [guardians, setGuardians] = useState<Guardian[]>(initialData?.guardianData?.length ? initialData.guardianData : [{ name: '', relation: '', contact: '', address: '' }]);
   const [classId, setClassId] = useState<string>(initialData?.schoolData?.classId?.toString() || '');
   const [assignedSubjects, setAssignedSubjects] = useState<string[]>(initialData?.schoolData?.assignedSubjects || []);
-  
+  const [showNewClassForm, setShowNewClassForm] = useState(false);
+  const [newClassName, setNewClassName] = useState('');
+  const [newClassTeacher, setNewClassTeacher] = useState('');
+  const [newClassFee, setNewClassFee] = useState('');
+  const [newClassError, setNewClassError] = useState('');
+
   const classes = useLiveQuery(() => db.classes.toArray(), []) || [];
+  const activeSchoolId = initialData?.schoolId || settings.schoolId || 'comfort-academy';
+
+  const handleCreateClassInline = async () => {
+    setNewClassError('');
+    if (!newClassName.trim()) {
+      setNewClassError('Please enter a class name.');
+      return;
+    }
+    const existing = classes.find(
+      (c) =>
+        c.name.trim().toLowerCase() === newClassName.trim().toLowerCase() &&
+        (!c.schoolId || c.schoolId === activeSchoolId)
+    );
+    if (existing?.id) {
+      setClassId(String(existing.id));
+      setShowNewClassForm(false);
+      setNewClassName('');
+      setNewClassTeacher('');
+      setNewClassFee('');
+      return;
+    }
+    const feeVal = parseFloat(newClassFee);
+    const createdId = await db.classes.add({
+      schoolId: activeSchoolId,
+      name: newClassName.trim(),
+      assignedTeacherName: newClassTeacher.trim() || undefined,
+      feeAmount: !Number.isNaN(feeVal) && feeVal > 0 ? feeVal : undefined,
+      subjectTeachers: [],
+      courses: [],
+      timetable: [],
+    });
+    setClassId(String(createdId));
+    setShowNewClassForm(false);
+    setNewClassName('');
+    setNewClassTeacher('');
+    setNewClassFee('');
+  };
 
   const handlePhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -778,13 +820,80 @@ function StudentModal({ onClose, initialData }: { onClose: () => void, initialDa
             <section className="space-y-4">
               <h4 className="text-sm font-semibold text-gray-950 dark:text-cyan-400 uppercase tracking-wider border-b border-gray-200 dark:border-cyan-900/20 pb-2">School Details</h4>
               <div>
-                <label className="block text-sm font-medium text-gray-700 dark:text-cyan-100/70 mb-1">Assign Class</label>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="block text-sm font-medium text-gray-700 dark:text-cyan-100/70">Assign Class</label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNewClassError('');
+                      setShowNewClassForm((v) => !v);
+                    }}
+                    className="text-xs font-bold text-primary dark:text-cyan-400 hover:underline flex items-center gap-1 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    {showNewClassForm ? 'Close New Class Form' : 'Create New Class'}
+                  </button>
+                </div>
                 <select value={classId} onChange={e=>setClassId(e.target.value)} className="input-field">
                   <option value="">No Class Assigned</option>
                   {classes.map(cls => (
-                    <option key={cls.id} value={cls.id}>{cls.name}</option>
+                    <option key={cls.id} value={cls.id}>
+                      {cls.name}{cls.assignedTeacherName ? ` — ${cls.assignedTeacherName}` : ''}
+                    </option>
                   ))}
                 </select>
+
+                {showNewClassForm && (
+                  <div className="mt-3 p-4 rounded-xl border border-primary/30 bg-primary/5 dark:bg-cyan-950/20 space-y-3">
+                    <div className="text-xs font-extrabold uppercase tracking-wider text-primary dark:text-cyan-300">
+                      Quick Create New Class
+                    </div>
+                    {newClassError && (
+                      <div className="text-xs font-bold text-rose-600">{newClassError}</div>
+                    )}
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      <input
+                        type="text"
+                        value={newClassName}
+                        onChange={(e) => setNewClassName(e.target.value)}
+                        placeholder="Class Name (e.g. Grade 6A)"
+                        className="input-field text-xs py-2 sm:col-span-1"
+                      />
+                      <input
+                        type="text"
+                        value={newClassTeacher}
+                        onChange={(e) => setNewClassTeacher(e.target.value)}
+                        placeholder="Class Teacher (optional)"
+                        className="input-field text-xs py-2 sm:col-span-1"
+                      />
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        value={newClassFee}
+                        onChange={(e) => setNewClassFee(e.target.value)}
+                        placeholder="Class Fee (optional)"
+                        className="input-field text-xs py-2 sm:col-span-1"
+                      />
+                    </div>
+                    <div className="flex justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowNewClassForm(false)}
+                        className="px-3 py-1.5 text-xs font-semibold border border-gray-300 dark:border-slate-700 rounded-lg cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleCreateClassInline}
+                        className="px-3 py-1.5 text-xs font-bold bg-primary text-white rounded-lg hover:opacity-95 cursor-pointer"
+                      >
+                        Create &amp; Select Class
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
  
               {settings.systemMode === 'Secondary' && (

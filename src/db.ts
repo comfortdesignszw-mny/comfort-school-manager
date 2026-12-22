@@ -1,5 +1,20 @@
 import Dexie, { type Table } from 'dexie';
-import type { Student, Class, FeeTransaction, Notice, Staff, Attendance, CalendarEvent, School, UserAccount, PaymentProof, AuditLog, SyncQueueItem } from './types';
+import type {
+  Student,
+  Class,
+  FeeTransaction,
+  Notice,
+  Staff,
+  Attendance,
+  CalendarEvent,
+  School,
+  UserAccount,
+  PaymentProof,
+  AuditLog,
+  SyncQueueItem,
+  Assignment,
+  AssignmentSubmission,
+} from './types';
 
 export class SchoolDatabase extends Dexie {
   schools!: Table<School, string>;
@@ -14,6 +29,8 @@ export class SchoolDatabase extends Dexie {
   calendarEvents!: Table<CalendarEvent, number>;
   auditLogs!: Table<AuditLog, number>;
   syncQueue!: Table<SyncQueueItem, string>;
+  assignments!: Table<Assignment, number>;
+  assignmentSubmissions!: Table<AssignmentSubmission, number>;
 
   constructor() {
     super('SchoolManagerEnterpriseDB');
@@ -44,6 +61,22 @@ export class SchoolDatabase extends Dexie {
       auditLogs: '++id, schoolId, timestamp, action',
       syncQueue: 'id, type, schoolId, createdAt',
     });
+    this.version(3).stores({
+      schools: 'id, name, status, level',
+      users: 'id, schoolId, username, role',
+      students: '++id, schoolId, fullName, nationalId, schoolData.classId',
+      classes: '++id, schoolId, name',
+      fees: '++id, schoolId, studentId, termOrMonth, status, date, reversalStatus',
+      paymentProofs: '++id, schoolId, studentId, status, date',
+      notices: '++id, schoolId, date, audience',
+      staff: '++id, schoolId, fullName, title',
+      attendance: '++id, schoolId, [date+studentId], date, studentId, status',
+      calendarEvents: '++id, schoolId, date, type',
+      auditLogs: '++id, schoolId, timestamp, action',
+      syncQueue: 'id, type, schoolId, createdAt',
+      assignments: '++id, schoolId, classId, subject, teacherId, dueDate',
+      assignmentSubmissions: '++id, schoolId, assignmentId, studentId, classId, [assignmentId+studentId]',
+    });
   }
 }
 
@@ -51,8 +84,11 @@ export const db = new SchoolDatabase();
 
 let seedPromise: Promise<void> | null = null;
 
-// Seed initial multi-school demo data on first launch (idempotent & concurrency-safe)
+// Seed initial multi-school demo data ONLY on a brand-new empty device (skipped after tenant reset)
 export function seedInitialData(): Promise<void> {
+  if (localStorage.getItem('skip_demo_seed') === 'true') {
+    return Promise.resolve();
+  }
   if (seedPromise) return seedPromise;
 
   seedPromise = (async () => {
@@ -87,7 +123,10 @@ export function seedInitialData(): Promise<void> {
             status: 'Approved',
             currency: 'USD',
             address: '14 Enterprise Road, Harare',
-            createdAt: new Date().toISOString()
+            schoolStartTime: '07:30',
+            feePeriod: 'Term',
+            standardFeeAmount: 450,
+            createdAt: new Date().toISOString(),
           };
 
           const pendingSchool: School = {
@@ -103,22 +142,24 @@ export function seedInitialData(): Promise<void> {
             status: 'Pending',
             currency: 'USD',
             address: 'Plot 4, Victoria Falls Road',
-            createdAt: new Date().toISOString()
+            schoolStartTime: '07:30',
+            feePeriod: 'Term',
+            standardFeeAmount: 450,
+            createdAt: new Date().toISOString(),
           };
 
           await db.schools.bulkPut([sampleSchool, pendingSchool]);
 
-          // Seed default user accounts
           const adminUser: UserAccount = {
             id: 'usr-admin-1',
             schoolId: defaultSchoolId,
             username: 'admin',
-            pinHash: '123456', // In production salted hash; demo 6-digit PIN
+            pinHash: '123456',
             mustChangePin: false,
             role: 'TenantAdmin',
             fullName: 'Dr. Evelyn Vance',
             email: 'admin@comfortacademy.ac.zw',
-            phone: '+263 772 123 456'
+            phone: '+263 772 123 456',
           };
 
           const superAdmin: UserAccount = {
@@ -130,7 +171,7 @@ export function seedInitialData(): Promise<void> {
             role: 'PlatformOwner',
             fullName: 'Chris (Platform Owner)',
             email: 'chris@comfort-school-manager.sys',
-            phone: '+263 712 000 000'
+            phone: '+263 712 000 000',
           };
 
           const bursarUser: UserAccount = {
@@ -141,7 +182,7 @@ export function seedInitialData(): Promise<void> {
             mustChangePin: false,
             role: 'Bursar',
             fullName: 'Mr. Tanaka Moyo',
-            email: 'bursar@comfortacademy.ac.zw'
+            email: 'bursar@comfortacademy.ac.zw',
           };
 
           const teacherUser: UserAccount = {
@@ -152,7 +193,7 @@ export function seedInitialData(): Promise<void> {
             mustChangePin: false,
             role: 'Teacher',
             fullName: 'Mrs. Sarah Jenkins',
-            email: 's.jenkins@comfortacademy.ac.zw'
+            email: 's.jenkins@comfortacademy.ac.zw',
           };
 
           const studentUser: UserAccount = {
@@ -163,7 +204,7 @@ export function seedInitialData(): Promise<void> {
             mustChangePin: false,
             role: 'Student',
             fullName: 'Alex Vance',
-            linkedStudentIds: [1]
+            linkedStudentIds: [1],
           };
 
           const parentUser: UserAccount = {
@@ -174,12 +215,11 @@ export function seedInitialData(): Promise<void> {
             mustChangePin: false,
             role: 'Parent',
             fullName: 'Mr. & Mrs. Vance',
-            linkedStudentIds: [1]
+            linkedStudentIds: [1],
           };
 
           await db.users.bulkPut([adminUser, superAdmin, bursarUser, teacherUser, studentUser, parentUser]);
 
-          // Seed classes
           const classId1 = await db.classes.add({
             schoolId: defaultSchoolId,
             name: 'Form 1A',
@@ -187,8 +227,8 @@ export function seedInitialData(): Promise<void> {
             subjectTeachers: [
               { subject: 'Mathematics', teacherName: 'Mr. John Doe' },
               { subject: 'English', teacherName: 'Mrs. Sarah Jenkins' },
-              { subject: 'Science', teacherName: 'Dr. Robert Smith' }
-            ]
+              { subject: 'Science', teacherName: 'Dr. Robert Smith' },
+            ],
           });
 
           const classId2 = await db.classes.add({
@@ -198,11 +238,12 @@ export function seedInitialData(): Promise<void> {
             subjectTeachers: [
               { subject: 'Mathematics', teacherName: 'Mr. John Doe' },
               { subject: 'Chemistry', teacherName: 'Dr. Robert Smith' },
-              { subject: 'Physics', teacherName: 'Prof. Alan Turing' }
-            ]
+              { subject: 'Physics', teacherName: 'Prof. Alan Turing' },
+            ],
           });
 
-          // Seed students
+          await db.users.update(teacherUser.id, { assignedClassIds: [classId1] });
+
           const studentIds = await db.students.bulkAdd(
             [
               {
@@ -216,8 +257,8 @@ export function seedInitialData(): Promise<void> {
                 schoolData: {
                   classId: classId1,
                   assignedSubjects: ['Mathematics', 'English', 'Science'],
-                  marks: { Mathematics: 88, English: 92, Science: 85 }
-                }
+                  marks: { Mathematics: 88, English: 92, Science: 85 },
+                },
               },
               {
                 schoolId: defaultSchoolId,
@@ -230,9 +271,9 @@ export function seedInitialData(): Promise<void> {
                 schoolData: {
                   classId: classId2,
                   assignedSubjects: ['Mathematics', 'Chemistry', 'Physics'],
-                  marks: { Mathematics: 94, Chemistry: 91, Physics: 89 }
-                }
-              }
+                  marks: { Mathematics: 94, Chemistry: 91, Physics: 89 },
+                },
+              },
             ],
             { allKeys: true }
           );
@@ -240,11 +281,9 @@ export function seedInitialData(): Promise<void> {
           const firstStudentId = studentIds[0];
           const secondStudentId = studentIds[1];
 
-          // Link seeded student & parent accounts to actual inserted IDs
           await db.users.update(studentUser.id, { linkedStudentIds: [firstStudentId] });
           await db.users.update(parentUser.id, { linkedStudentIds: [firstStudentId] });
 
-          // Seed fees
           await db.fees.bulkAdd([
             {
               schoolId: defaultSchoolId,
@@ -252,9 +291,13 @@ export function seedInitialData(): Promise<void> {
               studentName: 'Alex Vance',
               termOrMonth: 'Term 1 2026',
               amount: 450,
+              expectedAmount: 450,
+              paymentPeriod: 'Term',
               receiptNumber: 'REC-2026-001',
               date: '2026-01-10',
-              status: 'Paid'
+              status: 'Paid',
+              recordedBy: 'Mr. Tanaka Moyo',
+              recordedAt: '2026-01-10T09:15:00.000Z',
             },
             {
               schoolId: defaultSchoolId,
@@ -262,13 +305,14 @@ export function seedInitialData(): Promise<void> {
               studentName: 'Chipo Moyo',
               termOrMonth: 'Term 1 2026',
               amount: 550,
+              expectedAmount: 550,
+              paymentPeriod: 'Term',
               receiptNumber: '',
               date: '2026-01-15',
-              status: 'Unpaid'
-            }
+              status: 'Unpaid',
+            },
           ]);
 
-          // Seed payment proofs
           await db.paymentProofs.add({
             schoolId: defaultSchoolId,
             studentId: secondStudentId,
@@ -278,24 +322,22 @@ export function seedInitialData(): Promise<void> {
             reference: 'ECO202601159982',
             status: 'Pending',
             date: '2026-01-16',
-            submittedBy: 'Grace Moyo'
+            submittedBy: 'Grace Moyo',
           });
 
-          // Seed notices
           await db.notices.add({
             schoolId: defaultSchoolId,
             date: new Date().toISOString().split('T')[0],
             author: 'Dr. Evelyn Vance',
             title: 'Welcome to Term 1 2026',
             content: 'We welcome all parents, staff and pupils to the new academic term. Please ensure fee payments are up to date.',
-            audience: 'All'
+            audience: 'All',
           });
 
-          // Seed staff
           await db.staff.bulkAdd([
             { schoolId: defaultSchoolId, fullName: 'Dr. Evelyn Vance', title: 'Principal / Tenant Admin', contact: '+263 772 123 456', email: 'admin@comfortacademy.ac.zw', status: 'Active' },
             { schoolId: defaultSchoolId, fullName: 'Mr. Tanaka Moyo', title: 'Bursar', contact: '+263 773 987 654', email: 'bursar@comfortacademy.ac.zw', status: 'Active' },
-            { schoolId: defaultSchoolId, fullName: 'Mrs. Sarah Jenkins', title: 'Teacher', contact: '+263 712 345 678', email: 's.jenkins@comfortacademy.ac.zw', status: 'Active' }
+            { schoolId: defaultSchoolId, fullName: 'Mrs. Sarah Jenkins', title: 'Teacher', contact: '+263 712 345 678', email: 's.jenkins@comfortacademy.ac.zw', status: 'Active' },
           ]);
         }
       );
@@ -306,6 +348,99 @@ export function seedInitialData(): Promise<void> {
   })();
 
   return seedPromise;
+}
+
+/**
+ * Permanently wipe all other/previous schools, users, and operational records from IndexedDB,
+ * keeping ONLY the currently active school and currently logged-in account.
+ */
+export async function wipeOtherSchoolsLocalData(keepSchoolId: string, keepUserId?: string): Promise<void> {
+  localStorage.setItem('skip_demo_seed', 'true');
+
+  // Remove settings localStorage keys for other schools
+  const keysToRemove: string[] = [];
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i);
+    if (k && k.startsWith('school_settings_') && k !== `school_settings_${keepSchoolId}`) {
+      keysToRemove.push(k);
+    }
+  }
+  keysToRemove.forEach((k) => localStorage.removeItem(k));
+
+  await db.transaction(
+    'rw',
+    [
+      db.schools,
+      db.users,
+      db.students,
+      db.classes,
+      db.fees,
+      db.paymentProofs,
+      db.notices,
+      db.staff,
+      db.attendance,
+      db.calendarEvents,
+      db.auditLogs,
+      db.syncQueue,
+      db.assignments,
+      db.assignmentSubmissions,
+    ],
+    async () => {
+      // Remove all other schools
+      const allSchools = await db.schools.toArray();
+      const otherSchoolIds = allSchools.filter((s) => s.id !== keepSchoolId).map((s) => s.id);
+      if (otherSchoolIds.length > 0) await db.schools.bulkDelete(otherSchoolIds);
+
+      // Remove all other users (keep only current logged-in user and any user belonging to keepSchoolId except seeded demo users)
+      const allUsers = await db.users.toArray();
+      const usersToRemove = allUsers
+        .filter((u) => {
+          if (keepUserId && u.id === keepUserId) return false;
+          if (u.schoolId === keepSchoolId && !u.id.startsWith('usr-admin-') && !u.id.startsWith('usr-super-') && !u.id.startsWith('usr-bursar-') && !u.id.startsWith('usr-teacher-') && !u.id.startsWith('usr-student-') && !u.id.startsWith('usr-parent-')) {
+            return false;
+          }
+          return true;
+        })
+        .map((u) => u.id);
+      if (usersToRemove.length > 0) await db.users.bulkDelete(usersToRemove);
+
+      const purgeOtherSchoolRows = async (table: Table<any, any>) => {
+        const rows = await table.toArray();
+        const idsToDelete = rows
+          .filter((r) => (r.schoolId || '') !== keepSchoolId && r.id !== undefined)
+          .map((r) => r.id);
+        if (idsToDelete.length > 0) await table.bulkDelete(idsToDelete);
+      };
+
+      await purgeOtherSchoolRows(db.students);
+      await purgeOtherSchoolRows(db.classes);
+      await purgeOtherSchoolRows(db.fees);
+      await purgeOtherSchoolRows(db.paymentProofs);
+      await purgeOtherSchoolRows(db.notices);
+      await purgeOtherSchoolRows(db.staff);
+      await purgeOtherSchoolRows(db.attendance);
+      await purgeOtherSchoolRows(db.calendarEvents);
+      await purgeOtherSchoolRows(db.auditLogs);
+      await purgeOtherSchoolRows(db.assignments);
+      await purgeOtherSchoolRows(db.assignmentSubmissions);
+
+      // Clear stale sync queue actions referencing removed schools
+      const queue = await db.syncQueue.toArray();
+      const staleQueueIds = queue
+        .filter((q) => (q.schoolId || '') !== keepSchoolId)
+        .map((q) => q.id);
+      if (staleQueueIds.length > 0) await db.syncQueue.bulkDelete(staleQueueIds);
+
+      await db.auditLogs.add({
+        timestamp: new Date().toISOString(),
+        actorId: keepUserId || 'system',
+        actorName: 'Administrator',
+        schoolId: keepSchoolId,
+        action: 'TENANT_CLEAN_RESET',
+        details: `Wiped all previous/demo schools and accounts locally. Retained only active school "${keepSchoolId}".`,
+      });
+    }
+  );
 }
 
 // Active session management helpers
@@ -327,32 +462,46 @@ export function setCurrentSession(session: any) {
   }
 }
 
-export function getSettings(schoolId: string = 'comfort-academy') {
-  const stored = localStorage.getItem(`school_settings_${schoolId}`);
+export function getSettings(schoolId?: string) {
+  const resolvedId = schoolId || getCurrentSession()?.schoolId || 'comfort-academy';
+  const stored = localStorage.getItem(`school_settings_${resolvedId}`);
   if (stored) {
     try {
-      return JSON.parse(stored);
+      const parsed = JSON.parse(stored);
+      return {
+        schoolStartTime: '07:30',
+        feePeriod: 'Term',
+        standardFeeAmount: 450,
+        currency: 'USD',
+        ...parsed,
+        schoolId: resolvedId,
+      };
     } catch {
       // fallback
     }
   }
   return {
-    schoolId,
-    schoolName: schoolId === 'comfort-academy' ? 'Comfort Academy' : 'School Name',
+    schoolId: resolvedId,
+    schoolName: resolvedId === 'comfort-academy' ? 'Comfort Academy' : 'School Name',
     schoolLogo: '/pwa-512x512.png',
     schoolMotto: 'Excellence in Education',
     schoolContact: 'contact@school.edu',
-    schoolPhone: '+1 234 567 890',
-    schoolAddress: '123 Education Lane',
+    schoolPhone: '+263',
+    schoolAddress: '',
+    schoolWebsite: '',
     systemMode: 'Combined',
     themeColor: '#0056b3',
-    currency: 'USD'
+    currency: 'USD',
+    schoolStartTime: '07:30',
+    feePeriod: 'Term',
+    standardFeeAmount: 450,
   };
 }
 
 export function saveSettings(settings: any) {
-  localStorage.setItem(`school_settings_${settings.schoolId || 'comfort-academy'}`, JSON.stringify(settings));
-  applyTheme(settings.themeColor);
+  const targetId = settings.schoolId || getCurrentSession()?.schoolId || 'comfort-academy';
+  localStorage.setItem(`school_settings_${targetId}`, JSON.stringify({ ...settings, schoolId: targetId }));
+  applyTheme(settings.themeColor || '#0056b3');
 }
 
 export function applyTheme(color: string) {

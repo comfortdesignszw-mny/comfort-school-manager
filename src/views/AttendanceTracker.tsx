@@ -1,30 +1,57 @@
-import React, { useState, useEffect } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { db, getSettings } from '../db';
-import type { Student, Class, Attendance } from '../types';
-import { 
-  CheckCircle, 
-  XCircle, 
-  Clock, 
-  Calendar, 
-  Users, 
-  TrendingUp, 
-  CheckSquare, 
-  X, 
-  AlertCircle, 
-  Search, 
-  TrendingDown, 
-  Sliders,
-  ScanLine
+import { db, getCurrentSession, getSettings } from '../db';
+import type { Attendance } from '../types';
+import {
+  CheckCircle,
+  XCircle,
+  Clock,
+  Users,
+  TrendingUp,
+  CheckSquare,
+  X,
+  AlertCircle,
+  TrendingDown,
+  ScanLine,
+  Calendar,
 } from 'lucide-react';
-import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, ResponsiveContainer } from 'recharts';
+import {
+  AreaChart,
+  Area,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip as RechartsTooltip,
+  ResponsiveContainer,
+} from 'recharts';
 import Tooltip from '../components/Tooltip';
 import { Scanner } from '@yudiel/react-qr-scanner';
 
+function getCurrentTimeHHMM(): string {
+  const now = new Date();
+  return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+}
+
+function deriveTermLabel(dateStr: string): string {
+  const month = parseInt((dateStr || '').split('-')[1] || '1', 10);
+  const year = (dateStr || '').split('-')[0] || String(new Date().getFullYear());
+  if (month <= 4) return `Term 1 ${year}`;
+  if (month <= 8) return `Term 2 ${year}`;
+  return `Term 3 ${year}`;
+}
+
 export default function AttendanceTracker() {
-  const settings = getSettings();
-  const classes = useLiveQuery(() => db.classes.toArray(), []) || [];
-  
+  const session = getCurrentSession();
+  const activeSchoolId = session?.schoolId || 'comfort-academy';
+  const schoolRecord = useLiveQuery(() => db.schools.get(activeSchoolId), [activeSchoolId]);
+  const settings = getSettings(activeSchoolId);
+  const schoolStartTime = schoolRecord?.schoolStartTime || settings.schoolStartTime || '07:30';
+
+  const classes = useLiveQuery(async () => {
+    const list = await db.classes.toArray();
+    return list.filter((c) => !c.schoolId || c.schoolId === activeSchoolId);
+  }, [activeSchoolId]) || [];
+
   const [selectedClassId, setSelectedClassId] = useState<number | null>(null);
   const [selectedDate, setSelectedDate] = useState<string>(() => {
     const today = new Date();
@@ -33,27 +60,31 @@ export default function AttendanceTracker() {
     const dd = String(today.getDate()).padStart(2, '0');
     return `${yyyy}-${mm}-${dd}`;
   });
+  const [termLabel, setTermLabel] = useState<string>(() => deriveTermLabel(new Date().toISOString().split('T')[0]));
 
   const [showScanner, setShowScanner] = useState(false);
-  const [scanMessage, setScanMessage] = useState<{ text: string, type: 'success' | 'error' } | null>(null);
+  const [scanMessage, setScanMessage] = useState<{ text: string; type: 'success' | 'late' | 'error' } | null>(null);
 
-  // Set initial selected class
+  useEffect(() => {
+    setTermLabel(deriveTermLabel(selectedDate));
+  }, [selectedDate]);
+
   useEffect(() => {
     if (classes.length > 0 && selectedClassId === null) {
       setSelectedClassId(classes[0].id || null);
     }
-  }, [classes]);
+  }, [classes, selectedClassId]);
 
-  // Query actual students in the selected class
   const students = useLiveQuery(
     () => (selectedClassId ? db.students.where('schoolData.classId').equals(selectedClassId).toArray() : []),
     [selectedClassId]
   ) || [];
 
-  // Query ALL students for QR scanner (so we can check in anyone)
-  const allStudents = useLiveQuery(() => db.students.toArray(), []) || [];
+  const allStudents = useLiveQuery(async () => {
+    const list = await db.students.toArray();
+    return list.filter((s) => !s.schoolId || s.schoolId === activeSchoolId);
+  }, [activeSchoolId]) || [];
 
-  // Query existing attendance for the class + date
   const existingAttendance = useLiveQuery(
     async () => {
       if (!selectedDate) return [];
@@ -62,37 +93,35 @@ export default function AttendanceTracker() {
     [selectedDate]
   ) || [];
 
-  // Query ALL attendance records for historical trends and metrics
   const allAttendance = useLiveQuery(() => db.attendance.toArray(), []) || [];
 
-  // In-memory sheet of marking state: studentId -> 'Present' | 'Absent' | 'Late' | null
   const [sheet, setSheet] = useState<{ [studentId: number]: 'Present' | 'Absent' | 'Late' }>({});
+  const [checkInTimes, setCheckInTimes] = useState<{ [studentId: number]: string }>({});
   const [saveStatus, setSaveStatus] = useState<'idle' | 'success' | 'error'>('idle');
 
-  // Populate sheet when existingAttendance or students list changes
   useEffect(() => {
     const newSheet: { [studentId: number]: 'Present' | 'Absent' | 'Late' } = {};
-    students.forEach(s => {
+    const newTimes: { [studentId: number]: string } = {};
+    students.forEach((s) => {
       if (s.id) {
-        const record = existingAttendance.find(a => a.studentId === s.id);
-        newSheet[s.id] = record ? record.status : 'Present'; // default to Present for convenience
+        const record = existingAttendance.find((a) => a.studentId === s.id);
+        newSheet[s.id] = record ? record.status : 'Present';
+        if (record?.checkInTime) newTimes[s.id] = record.checkInTime;
       }
     });
     setSheet(newSheet);
+    setCheckInTimes(newTimes);
     setSaveStatus('idle');
   }, [students, existingAttendance]);
 
   const handleUpdateStatus = (studentId: number, status: 'Present' | 'Absent' | 'Late') => {
-    setSheet(prev => ({
-      ...prev,
-      [studentId]: status
-    }));
+    setSheet((prev) => ({ ...prev, [studentId]: status }));
     setSaveStatus('idle');
   };
 
   const handleBulkMark = (status: 'Present' | 'Absent' | 'Late') => {
     const newSheet = { ...sheet };
-    students.forEach(s => {
+    students.forEach((s) => {
       if (s.id) newSheet[s.id] = status;
     });
     setSheet(newSheet);
@@ -101,28 +130,37 @@ export default function AttendanceTracker() {
   const handleSaveSheet = async () => {
     if (!selectedClassId) return;
     try {
+      const nowTime = getCurrentTimeHHMM();
       const recordsToSave: Attendance[] = [];
-      students.forEach(s => {
+      students.forEach((s) => {
         if (s.id) {
+          const st = sheet[s.id] || 'Present';
           recordsToSave.push({
+            schoolId: activeSchoolId,
             date: selectedDate,
             studentId: s.id,
-            status: sheet[s.id] || 'Present'
+            status: st,
+            checkInTime: checkInTimes[s.id] || (st !== 'Absent' ? nowTime : undefined),
+            termLabel: termLabel.trim() || deriveTermLabel(selectedDate),
+            markedBy: session?.fullName || 'Teacher',
           });
         }
       });
 
-      // Execute bulk transaction to avoid slow writes. Overwrite existing records
       await db.transaction('rw', db.attendance, async () => {
         for (const record of recordsToSave) {
-          // Check if record exists for primary index [date+studentId] or matching filters
           const existing = await db.attendance
-            .where('date').equals(record.date)
-            .and(item => item.studentId === record.studentId)
+            .where('date')
+            .equals(record.date)
+            .and((item) => item.studentId === record.studentId)
             .first();
-
           if (existing && existing.id) {
-            await db.attendance.update(existing.id, { status: record.status });
+            await db.attendance.update(existing.id, {
+              status: record.status,
+              checkInTime: record.checkInTime,
+              termLabel: record.termLabel,
+              markedBy: record.markedBy,
+            });
           } else {
             await db.attendance.add(record);
           }
@@ -130,7 +168,7 @@ export default function AttendanceTracker() {
       });
 
       setSaveStatus('success');
-      setTimeout(() => setSaveStatus('idle'), 3000);
+      setTimeout(() => setSaveStatus('idle'), 3500);
     } catch (err) {
       console.error(err);
       setSaveStatus('error');
@@ -139,228 +177,324 @@ export default function AttendanceTracker() {
 
   const handleScan = async (result: string) => {
     if (!result) return;
-    
-    // Find student by nationalId or local DB ID (if string matches)
     const scannedStudent = allStudents.find(
-      s => s.nationalId.trim() === result.trim() || String(s.id) === result.trim()
+      (s) => s.nationalId.trim() === result.trim() || String(s.id) === result.trim()
     );
 
     if (scannedStudent && scannedStudent.id) {
-      // Check if student is in the currently viewed class, if not we switch class if they have one
       if (scannedStudent.schoolData?.classId && scannedStudent.schoolData.classId !== selectedClassId) {
         setSelectedClassId(scannedStudent.schoolData.classId);
       }
 
-      // Mark present
-      handleUpdateStatus(scannedStudent.id, 'Present');
-      
-      // Immediately save to DB for real-time check-in
-      try {
-        const record = { date: selectedDate, studentId: scannedStudent.id, status: 'Present' as const };
-        const existing = await db.attendance
-            .where('date').equals(record.date)
-            .and(item => item.studentId === record.studentId)
-            .first();
+      const nowTime = getCurrentTimeHHMM();
+      const isLate = nowTime > schoolStartTime;
+      const status: 'Present' | 'Late' = isLate ? 'Late' : 'Present';
 
+      handleUpdateStatus(scannedStudent.id, status);
+      setCheckInTimes((prev) => ({ ...prev, [scannedStudent.id!]: nowTime }));
+
+      try {
+        const record: Attendance = {
+          schoolId: activeSchoolId,
+          date: selectedDate,
+          studentId: scannedStudent.id,
+          status,
+          checkInTime: nowTime,
+          termLabel: termLabel.trim() || deriveTermLabel(selectedDate),
+          markedBy: session?.fullName || 'QR Scanner',
+        };
+        const existing = await db.attendance
+          .where('date')
+          .equals(record.date)
+          .and((item) => item.studentId === record.studentId)
+          .first();
         if (existing && existing.id) {
-          await db.attendance.update(existing.id, { status: record.status });
+          await db.attendance.update(existing.id, {
+            status: record.status,
+            checkInTime: record.checkInTime,
+            termLabel: record.termLabel,
+            markedBy: record.markedBy,
+          });
         } else {
           await db.attendance.add(record);
         }
-        setScanMessage({ text: `${scannedStudent.fullName} checked in!`, type: 'success' });
-      } catch (err) {
+        setScanMessage({
+          text: isLate
+            ? `${scannedStudent.fullName} checked in LATE at ${nowTime} (Start: ${schoolStartTime})`
+            : `${scannedStudent.fullName} checked in ON TIME at ${nowTime}`,
+          type: isLate ? 'late' : 'success',
+        });
+      } catch {
         setScanMessage({ text: `Failed to save ${scannedStudent.fullName}.`, type: 'error' });
       }
     } else {
-      setScanMessage({ text: 'Unknown student ID.', type: 'error' });
+      setScanMessage({ text: 'Unknown student ID card.', type: 'error' });
     }
-
-    setTimeout(() => setScanMessage(null), 3000);
+    setTimeout(() => setScanMessage(null), 4000);
   };
 
-  // Seeding test historical data for a complete charts visualization
-  const [isGeneratingMock, setIsGeneratingMock] = useState(false);
-  const handleSeedHistoricalData = async () => {
-    if (students.length === 0) {
-      alert('Please make sure you have students in this class before seeding history.');
-      return;
-    }
-    setIsGeneratingMock(true);
-    try {
-      const dates: string[] = [];
-      const today = new Date();
-      // Generates 10 sessions of attendance logs
-      for (let i = 1; i <= 10; i++) {
-        const past = new Date();
-        past.setDate(today.getDate() - i);
-        // Skip weekend
-        if (past.getDay() === 0 || past.getDay() === 6) continue;
-        const yyyy = past.getFullYear();
-        const mm = String(past.getMonth() + 1).padStart(2, '0');
-        const dd = String(past.getDate()).padStart(2, '0');
-        dates.push(`${yyyy}-${mm}-${dd}`);
-      }
-
-      await db.transaction('rw', db.attendance, async () => {
-        for (const date of dates) {
-          for (const student of students) {
-            if (!student.id) continue;
-            // Weighted random status
-            const rand = Math.random();
-            const status = rand > 0.88 ? 'Absent' : rand > 0.78 ? 'Late' : 'Present';
-            
-            const existing = await db.attendance
-              .where('date').equals(date)
-              .and(item => item.studentId === student.id)
-              .first();
-
-            if (existing && existing.id) {
-              await db.attendance.update(existing.id, { status });
-            } else {
-              await db.attendance.add({ date, studentId: student.id, status });
-            }
-          }
-        }
-      });
-
-      alert('Successfully seeded 10 days of historic academic attendance records for this class!');
-    } catch (err) {
-      console.error(err);
-    } finally {
-      setIsGeneratingMock(false);
-    }
-  };
-
-  // Calculate stats for current class/students across all history
-  const classStudentsIds = students.map(s => s.id).filter(id => id !== undefined) as number[];
-  const classAttendanceRecords = allAttendance.filter(a => classStudentsIds.includes(a.studentId));
-
-  const totalSessions = Array.from(new Set(classAttendanceRecords.map(r => r.date))).length;
-  const totalRecordEntries = classAttendanceRecords.length;
-  const presentCount = classAttendanceRecords.filter(r => r.status === 'Present').length;
-  const lateCount = classAttendanceRecords.filter(r => r.status === 'Late').length;
-  const absentCount = classAttendanceRecords.filter(r => r.status === 'Absent').length;
-
-  const averageAttendanceRate = totalRecordEntries > 0 
-    ? Math.round(((presentCount + lateCount * 0.5) / totalRecordEntries) * 100) 
-    : 0;
-
-  // Recharts Chart Data Processing
-  const getTrendData = () => {
-    const dates = Array.from(new Set(classAttendanceRecords.map(r => r.date))).sort();
-    // take the last 15 active attendance sessions to avoid overcrowding
-    const visualDates = dates.slice(-15);
-    
-    return visualDates.map(dKey => {
-      const recordsForDay = classAttendanceRecords.filter(r => r.date === dKey);
-      const dayPresent = recordsForDay.filter(r => r.status === 'Present').length;
-      const dayLate = recordsForDay.filter(r => r.status === 'Late').length;
-      const rate = recordsForDay.length > 0 
-        ? Math.round(((dayPresent + dayLate * 0.5) / recordsForDay.length) * 100) 
-        : 0;
-
-      return {
-        date: dKey.substring(5), // showing MM-DD
-        'Attendance Rate (%)': rate
-      };
+  // Auto-calculated live daily summary (Total, Present, Exact Absent Names, Exact Late Names)
+  const todaySummary = useMemo(() => {
+    const presentNames: string[] = [];
+    const lateList: { name: string; time?: string }[] = [];
+    const absentNames: string[] = [];
+    students.forEach((s) => {
+      if (!s.id) return;
+      const st = sheet[s.id] || 'Present';
+      if (st === 'Present') presentNames.push(s.fullName);
+      else if (st === 'Late') lateList.push({ name: s.fullName, time: checkInTimes[s.id] });
+      else absentNames.push(s.fullName);
     });
-  };
+    return {
+      total: students.length,
+      presentCount: presentNames.length,
+      lateCount: lateList.length,
+      absentCount: absentNames.length,
+      lateList,
+      absentNames,
+    };
+  }, [students, sheet, checkInTimes]);
 
-  const chartData = getTrendData();
+  // Historical stats scoped to current class
+  const classStudentIds = useMemo(
+    () => new Set(students.map((s) => s.id).filter((id): id is number => id !== undefined)),
+    [students]
+  );
+  const classAttendanceRecords = useMemo(
+    () => allAttendance.filter((a) => classStudentIds.has(a.studentId)),
+    [allAttendance, classStudentIds]
+  );
+
+  const totalSessions = Array.from(new Set(classAttendanceRecords.map((r) => r.date))).length;
+  const totalRecordEntries = classAttendanceRecords.length;
+  const presentCount = classAttendanceRecords.filter((r) => r.status === 'Present').length;
+  const lateCount = classAttendanceRecords.filter((r) => r.status === 'Late').length;
+  const absentCount = classAttendanceRecords.filter((r) => r.status === 'Absent').length;
+  const averageAttendanceRate =
+    totalRecordEntries > 0 ? Math.round(((presentCount + lateCount * 0.5) / totalRecordEntries) * 100) : 0;
+
+  // Monthly breakdown
+  const monthlyStats = useMemo(() => {
+    const map = new Map<string, { present: number; late: number; absent: number; total: number }>();
+    classAttendanceRecords.forEach((r) => {
+      const monthKey = (r.date || '').slice(0, 7);
+      if (!monthKey) return;
+      const cur = map.get(monthKey) || { present: 0, late: 0, absent: 0, total: 0 };
+      cur.total += 1;
+      if (r.status === 'Present') cur.present += 1;
+      else if (r.status === 'Late') cur.late += 1;
+      else cur.absent += 1;
+      map.set(monthKey, cur);
+    });
+    return Array.from(map.entries())
+      .sort((a, b) => b[0].localeCompare(a[0]))
+      .slice(0, 6)
+      .map(([month, s]) => ({
+        month,
+        ...s,
+        rate: s.total > 0 ? Math.round(((s.present + s.late * 0.5) / s.total) * 100) : 0,
+      }));
+  }, [classAttendanceRecords]);
+
+  // Per-term breakdown
+  const termStats = useMemo(() => {
+    const map = new Map<string, { present: number; late: number; absent: number; total: number }>();
+    classAttendanceRecords.forEach((r) => {
+      const key = r.termLabel || deriveTermLabel(r.date);
+      const cur = map.get(key) || { present: 0, late: 0, absent: 0, total: 0 };
+      cur.total += 1;
+      if (r.status === 'Present') cur.present += 1;
+      else if (r.status === 'Late') cur.late += 1;
+      else cur.absent += 1;
+      map.set(key, cur);
+    });
+    return Array.from(map.entries())
+      .sort((a, b) => b[0].localeCompare(a[0]))
+      .slice(0, 4)
+      .map(([term, s]) => ({
+        term,
+        ...s,
+        rate: s.total > 0 ? Math.round(((s.present + s.late * 0.5) / s.total) * 100) : 0,
+      }));
+  }, [classAttendanceRecords]);
+
+  const chartData = useMemo(() => {
+    const dates: string[] = Array.from(new Set<string>(classAttendanceRecords.map((r) => r.date))).sort().slice(-15);
+    return dates.map((dKey) => {
+      const recordsForDay = classAttendanceRecords.filter((r) => r.date === dKey);
+      const dayPresent = recordsForDay.filter((r) => r.status === 'Present').length;
+      const dayLate = recordsForDay.filter((r) => r.status === 'Late').length;
+      const rate = recordsForDay.length > 0 ? Math.round(((dayPresent + dayLate * 0.5) / recordsForDay.length) * 100) : 0;
+      return { date: dKey.substring(5), 'Attendance Rate (%)': rate };
+    });
+  }, [classAttendanceRecords]);
 
   return (
     <div className="space-y-6">
-      {/* Settings Row */}
-      <div className="bg-white dark:bg-slate-900 border border-gray-200 dark:border-cyan-950/20 p-4 rounded-xl flex flex-col md:flex-row items-stretch md:items-center justify-between gap-4 shadow-xs">
-        <div className="flex flex-wrap items-center gap-4 flex-1">
-          <div className="w-full sm:w-64">
-            <label className="block text-xs font-bold text-gray-500 dark:text-cyan-200/50 uppercase tracking-widest mb-1.5">Selected Class</label>
+      {/* Controls Row */}
+      <div className="bg-white dark:bg-slate-900 border border-gray-200 dark:border-cyan-950/20 p-4 rounded-xl flex flex-col md:flex-row items-stretch md:items-end justify-between gap-4 shadow-xs">
+        <div className="flex flex-wrap items-center gap-3 flex-1">
+          <div className="w-full sm:w-56">
+            <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-1">Selected Class</label>
             <select
               value={selectedClassId || ''}
-              onChange={e => setSelectedClassId(Number(e.target.value) || null)}
-              className="w-full rounded-lg border border-gray-200 dark:border-cyan-900/30 bg-slate-50 dark:bg-slate-950/50 p-2 text-sm text-gray-950 dark:text-gray-100 font-medium focus:ring-1 focus:ring-primary"
+              onChange={(e) => setSelectedClassId(Number(e.target.value) || null)}
+              className="w-full rounded-lg border border-gray-200 dark:border-cyan-900/30 bg-slate-50 dark:bg-slate-950/50 p-2 text-sm text-gray-950 dark:text-gray-100 font-medium"
             >
-              {classes.map(c => (
-                <option key={c.id} value={c.id}>{c.name}</option>
+              {classes.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
               ))}
             </select>
           </div>
 
-          <div className="w-full sm:w-48">
-            <label className="block text-xs font-bold text-gray-500 dark:text-cyan-200/50 uppercase tracking-widest mb-1.5">Session Date</label>
+          <div className="w-full sm:w-44">
+            <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-1">Session Date</label>
             <input
               type="date"
               value={selectedDate}
-              onChange={e => setSelectedDate(e.target.value)}
-              className="w-full rounded-lg border border-gray-200 dark:border-cyan-900/30 bg-slate-50 dark:bg-slate-950/50 p-2 text-sm text-gray-950 dark:text-gray-100 font-bold focus:ring-1 focus:ring-primary"
+              onChange={(e) => setSelectedDate(e.target.value)}
+              className="w-full rounded-lg border border-gray-200 dark:border-cyan-900/30 bg-slate-50 dark:bg-slate-950/50 p-2 text-sm text-gray-950 dark:text-gray-100 font-bold"
+            />
+          </div>
+
+          <div className="w-full sm:w-40">
+            <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-1">Term Label</label>
+            <input
+              type="text"
+              value={termLabel}
+              onChange={(e) => setTermLabel(e.target.value)}
+              className="w-full rounded-lg border border-gray-200 dark:border-cyan-900/30 bg-slate-50 dark:bg-slate-950/50 p-2 text-sm text-gray-950 dark:text-gray-100 font-medium"
+              placeholder="Term 1 2026"
             />
           </div>
         </div>
 
-        <div className="flex items-end justify-start gap-2 pt-2 md:pt-0">
+        <div className="flex items-center gap-2 flex-wrap">
+          <div className="px-3 py-2 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+            <Clock className="w-3.5 h-3.5 text-primary" />
+            School Start: {schoolStartTime}
+          </div>
           <button
             onClick={() => setShowScanner(true)}
-            className="px-3.5 py-2.5 bg-indigo-50 dark:bg-indigo-500/10 text-indigo-700 dark:text-indigo-400 hover:bg-indigo-100 dark:hover:bg-indigo-500/20 border border-indigo-200 dark:border-indigo-500/30 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer select-none transition-all"
-            title="Scan Student QR Code"
+            className="px-3.5 py-2 bg-indigo-600 text-white hover:bg-indigo-700 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-all shadow-xs"
           >
             <ScanLine className="w-4 h-4" />
-            Scanner Check-in
-          </button>
-          
-          <button
-            disabled={isGeneratingMock}
-            onClick={handleSeedHistoricalData}
-            className="px-3.5 py-2.5 bg-gray-50 dark:bg-slate-950/45 text-slate-800 dark:text-cyan-400 hover:bg-gray-100 dark:hover:bg-slate-900 border border-gray-200 dark:border-cyan-900/40 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer select-none transition-all"
-            title="Seed simulated past registrations to populated analytical widgets"
-          >
-            <Sliders className="w-3.5 h-3.5" />
-            {isGeneratingMock ? 'Generating logs...' : '⚡ Seed Trend Data'}
+            Scan Student Card
           </button>
         </div>
       </div>
 
+      {/* Live Daily Register Summary (Total, Present, Absent Names, Late Names) */}
+      {students.length > 0 && (
+        <div className="bg-white dark:bg-slate-900 border border-gray-200 dark:border-cyan-950/20 rounded-xl p-5 shadow-xs space-y-4">
+          <div className="flex items-center justify-between flex-wrap gap-2">
+            <h3 className="text-sm font-black uppercase tracking-wider text-gray-900 dark:text-white flex items-center gap-2">
+              <Calendar className="w-4 h-4 text-primary" />
+              Session Summary — {selectedDate}
+            </h3>
+            <span className="text-xs font-semibold text-gray-500">
+              Auto-updates as you mark attendance or scan cards
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800 border border-gray-100 dark:border-slate-700">
+              <span className="text-[10px] font-bold uppercase text-gray-500 block">Total in Class</span>
+              <span className="text-2xl font-black text-gray-900 dark:text-white">{todaySummary.total}</span>
+            </div>
+            <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/25 border border-emerald-200 dark:border-emerald-900/40">
+              <span className="text-[10px] font-bold uppercase text-emerald-700 dark:text-emerald-400 block">Present</span>
+              <span className="text-2xl font-black text-emerald-700 dark:text-emerald-300">{todaySummary.presentCount}</span>
+            </div>
+            <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/25 border border-amber-200 dark:border-amber-900/40">
+              <span className="text-[10px] font-bold uppercase text-amber-700 dark:text-amber-400 block">Late</span>
+              <span className="text-2xl font-black text-amber-700 dark:text-amber-300">{todaySummary.lateCount}</span>
+            </div>
+            <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/25 border border-rose-200 dark:border-rose-900/40">
+              <span className="text-[10px] font-bold uppercase text-rose-700 dark:text-rose-400 block">Absent</span>
+              <span className="text-2xl font-black text-rose-700 dark:text-rose-300">{todaySummary.absentCount}</span>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+            <div className="p-3 rounded-xl bg-rose-50/60 dark:bg-rose-950/15 border border-rose-200/70 dark:border-rose-900/30">
+              <div className="font-black text-rose-700 dark:text-rose-300 uppercase mb-1">
+                Absent Students ({todaySummary.absentCount})
+              </div>
+              {todaySummary.absentNames.length === 0 ? (
+                <p className="text-emerald-700 dark:text-emerald-400 font-semibold">No absent students for this session.</p>
+              ) : (
+                <div className="flex flex-wrap gap-1.5">
+                  {todaySummary.absentNames.map((name, i) => (
+                    <span key={i} className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-800 font-bold text-rose-800 dark:text-rose-200">
+                      {name}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div className="p-3 rounded-xl bg-amber-50/60 dark:bg-amber-950/15 border border-amber-200/70 dark:border-amber-900/30">
+              <div className="font-black text-amber-700 dark:text-amber-300 uppercase mb-1">
+                Late Students ({todaySummary.lateCount}) — After {schoolStartTime}
+              </div>
+              {todaySummary.lateList.length === 0 ? (
+                <p className="text-emerald-700 dark:text-emerald-400 font-semibold">No late arrivals recorded.</p>
+              ) : (
+                <div className="flex flex-wrap gap-1.5">
+                  {todaySummary.lateList.map((entry, i) => (
+                    <span key={i} className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-800 font-bold text-amber-800 dark:text-amber-200">
+                      {entry.name}
+                      {entry.time ? ` (${entry.time})` : ''}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* QR Scanner Modal */}
       {showScanner && (
         <div className="fixed inset-0 z-[100] bg-black/80 flex items-center justify-center p-4 backdrop-blur-sm">
-          <div className="bg-white dark:bg-slate-900 w-full max-w-sm rounded-2xl shadow-2xl overflow-hidden animate-in fade-in zoom-in duration-200">
+          <div className="bg-white dark:bg-slate-900 w-full max-w-sm rounded-2xl shadow-2xl overflow-hidden">
             <div className="flex items-center justify-between p-4 border-b border-gray-100 dark:border-cyan-900/30">
               <h3 className="font-bold text-gray-900 dark:text-white flex items-center gap-2">
                 <ScanLine className="w-5 h-5 text-indigo-500" />
-                Scan Student ID
+                Scan Student ID Card
               </h3>
-              <button 
-                onClick={() => setShowScanner(false)}
-                className="text-gray-400 hover:text-gray-600 bg-gray-100 hover:bg-gray-200 dark:bg-slate-800 dark:hover:bg-slate-700 rounded-full p-1.5 transition-colors"
-              >
+              <button onClick={() => setShowScanner(false)} className="text-gray-400 hover:text-gray-600 p-1.5 cursor-pointer">
                 <X className="w-4 h-4" />
               </button>
             </div>
-            
-            <div className="relative aspect-square w-fullbg-black">
-              <Scanner 
+            <div className="relative aspect-square w-full bg-black">
+              <Scanner
                 onScan={(result) => {
-                  if (result && result.length > 0) {
-                    handleScan(result[0].rawValue);
-                  }
+                  if (result && result.length > 0) handleScan(result[0].rawValue);
                 }}
                 onError={(error) => console.error(error)}
-                components={{
-                  audio: false, 
-                  tracker: true,
-                }}
+                components={{ audio: false, tracker: true }}
               />
-              
-              {/* Scan Overlay Message */}
               {scanMessage && (
-                <div className="absolute inset-0 flex items-center justify-center z-10 pointer-events-none">
-                  <div className={`px-4 py-2 rounded-lg shadow-lg font-bold text-white text-sm animate-in zoom-in duration-150 ${scanMessage.type === 'success' ? 'bg-emerald-500' : 'bg-rose-500'}`}>
+                <div className="absolute inset-x-3 bottom-3 z-10 pointer-events-none text-center">
+                  <div
+                    className={`px-3 py-2 rounded-lg shadow-lg font-bold text-white text-xs ${
+                      scanMessage.type === 'success'
+                        ? 'bg-emerald-600'
+                        : scanMessage.type === 'late'
+                          ? 'bg-amber-600'
+                          : 'bg-rose-600'
+                    }`}
+                  >
                     {scanMessage.text}
                   </div>
                 </div>
               )}
             </div>
-
-            <div className="p-4 bg-gray-50 dark:bg-slate-950/50 text-center text-xs font-medium text-gray-500 dark:text-cyan-100/50">
-              Aim camera at student QR code to instantly mark attendance for {selectedDate}.
+            <div className="p-4 bg-gray-50 dark:bg-slate-950 text-center text-xs text-gray-500">
+              Scans after <strong>{schoolStartTime}</strong> are automatically marked <strong>Late</strong> with check-in timestamp.
             </div>
           </div>
         </div>
@@ -368,117 +502,94 @@ export default function AttendanceTracker() {
 
       {students.length === 0 ? (
         <div className="bg-white dark:bg-slate-900 border dark:border-cyan-950/20 rounded-xl p-12 text-center text-gray-500">
-          <Users className="w-12 h-12 mx-auto text-gray-400 dark:text-cyan-400/40 mb-3" />
+          <Users className="w-12 h-12 mx-auto text-gray-400 mb-3" />
           <p className="text-base font-bold text-gray-900 dark:text-white">No Students found in selected class.</p>
-          <p className="text-sm text-gray-400 mt-1 max-w-sm mx-auto">
-            Please register students and assign them to this class code using the Student Directory database first.
+          <p className="text-sm text-gray-400 mt-1">
+            Enrol students and assign them to this class inside the Student Directory first.
           </p>
         </div>
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          
-          {/* DAILY ROLL CALL WORKSPACE */}
+          {/* Daily Roll Call Sheet */}
           <div className="lg:col-span-7 bg-white dark:bg-slate-900 border border-gray-200 dark:border-cyan-950/20 rounded-xl shadow-xs overflow-hidden flex flex-col justify-between">
             <div>
-              <div className="p-4 bg-gray-50/50 dark:bg-slate-950/15 border-b border-gray-150 dark:border-cyan-900/10 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
+              <div className="p-4 bg-gray-50/50 dark:bg-slate-950/15 border-b border-gray-200 dark:border-cyan-900/10 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
                 <div>
-                  <h3 className="font-extrabold text-gray-950 dark:text-white text-base">Daily Attendance Sheet</h3>
-                  <p className="text-xs text-gray-400 mt-0.5 font-medium uppercase tracking-wider">
-                    Click status tabs to customize today's roll call list
+                  <h3 className="font-extrabold text-gray-950 dark:text-white text-base">Daily Attendance Register</h3>
+                  <p className="text-xs text-gray-400 mt-0.5 uppercase tracking-wider font-medium">
+                    Mark every student and save to update stats
                   </p>
                 </div>
-
                 <div className="flex gap-1.5">
                   <button
                     onClick={() => handleBulkMark('Present')}
-                    className="p-1 px-2.5 bg-emerald-500/10 dark:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-600 hover:text-white rounded text-[11px] font-bold cursor-pointer transition-colors"
+                    className="p-1 px-2.5 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-600 hover:text-white rounded text-[11px] font-bold cursor-pointer"
                   >
-                    Check All Present
+                    All Present
                   </button>
                   <button
                     onClick={() => handleBulkMark('Absent')}
-                    className="p-1 px-2.5 bg-rose-500/10 dark:bg-rose-500/20 text-rose-600 dark:text-rose-400 hover:bg-rose-600 hover:text-white rounded text-[11px] font-bold cursor-pointer transition-colors"
+                    className="p-1 px-2.5 bg-rose-500/10 text-rose-700 hover:bg-rose-600 hover:text-white rounded text-[11px] font-bold cursor-pointer"
                   >
-                    Mark All Absent
+                    All Absent
                   </button>
                 </div>
               </div>
 
-              {/* Attendance Sheet List */}
               <div className="divide-y divide-gray-100 dark:divide-cyan-900/10 max-h-[480px] overflow-y-auto">
                 {students.map((student, idx) => {
                   const studentId = student.id;
                   if (!studentId) return null;
                   const currentStatus = sheet[studentId] || 'Present';
+                  const time = checkInTimes[studentId];
 
                   return (
-                    <div 
-                      key={studentId} 
-                      className="p-3 px-4 flex items-center justify-between gap-4 hover:bg-slate-50/50 dark:hover:bg-slate-950/10 transition-colors"
-                    >
+                    <div key={studentId} className="p-3 px-4 flex items-center justify-between gap-4 hover:bg-slate-50/50 dark:hover:bg-slate-950/10">
                       <div className="flex items-center gap-3 min-w-0">
-                        <span className="text-[11px] font-mono text-gray-400 font-bold min-w-[18px]">
-                          {idx + 1}.
-                        </span>
+                        <span className="text-[11px] font-mono text-gray-400 font-bold min-w-[18px]">{idx + 1}.</span>
                         {student.profilePhoto ? (
-                          <img 
-                            src={student.profilePhoto} 
-                            alt={student.fullName} 
-                            className="w-8 h-8 rounded-full object-cover border border-gray-200 shrink-0" 
-                            referrerPolicy="no-referrer"
-                          />
+                          <img src={student.profilePhoto} alt={student.fullName} className="w-8 h-8 rounded-full object-cover border shrink-0" />
                         ) : (
-                          <div className="w-8 h-8 rounded-full bg-primary/10 dark:bg-cyan-500/10 text-primary dark:text-cyan-300 font-extrabold flex items-center justify-center text-xs shrink-0">
+                          <div className="w-8 h-8 rounded-full bg-primary/10 text-primary font-extrabold flex items-center justify-center text-xs shrink-0">
                             {student.fullName ? student.fullName.charAt(0) : '?'}
                           </div>
                         )}
                         <div className="min-w-0">
-                          <span className="font-bold text-gray-950 dark:text-gray-100 text-xs block truncate">
-                            {student.fullName}
-                          </span>
-                          <span className="text-[10px] text-gray-400 font-medium font-mono">
-                            Student ID: {student.nationalId || 'N/A'}
+                          <span className="font-bold text-gray-950 dark:text-gray-100 text-xs block truncate">{student.fullName}</span>
+                          <span className="text-[10px] text-gray-400 font-mono">
+                            {student.nationalId || 'N/A'}
+                            {time ? ` • Checked in: ${time}` : ''}
                           </span>
                         </div>
                       </div>
 
-                      {/* Status Toggle Switch Group */}
-                      <div className="flex rounded-lg bg-gray-100 dark:bg-slate-950/80 p-0.5 border dark:border-cyan-950/20">
+                      <div className="flex rounded-lg bg-gray-100 dark:bg-slate-950/80 p-0.5 shrink-0">
                         <button
                           type="button"
                           onClick={() => handleUpdateStatus(studentId, 'Present')}
-                          className={`flex items-center gap-1 p-1.5 px-3 rounded-md text-[10px] font-bold transition-all cursor-pointer ${
-                            currentStatus === 'Present'
-                              ? 'bg-emerald-500 text-white shadow-xs'
-                              : 'text-gray-500 dark:text-gray-400 hover:text-gray-750 dark:hover:text-cyan-200'
+                          className={`flex items-center gap-1 p-1.5 px-2.5 rounded-md text-[10px] font-bold cursor-pointer ${
+                            currentStatus === 'Present' ? 'bg-emerald-500 text-white shadow-xs' : 'text-gray-500'
                           }`}
                         >
-                          <CheckCircle className="w-3 h-3" />
-                          Present
+                          <CheckCircle className="w-3 h-3" /> Present
                         </button>
                         <button
                           type="button"
                           onClick={() => handleUpdateStatus(studentId, 'Late')}
-                          className={`flex items-center gap-1 p-1.5 px-3 rounded-md text-[10px] font-bold transition-all cursor-pointer ${
-                            currentStatus === 'Late'
-                              ? 'bg-amber-500 text-white shadow-xs'
-                              : 'text-gray-500 dark:text-gray-400 hover:text-gray-750 dark:hover:text-cyan-200'
+                          className={`flex items-center gap-1 p-1.5 px-2.5 rounded-md text-[10px] font-bold cursor-pointer ${
+                            currentStatus === 'Late' ? 'bg-amber-500 text-white shadow-xs' : 'text-gray-500'
                           }`}
                         >
-                          <Clock className="w-3 h-3" />
-                          Late
+                          <Clock className="w-3 h-3" /> Late
                         </button>
                         <button
                           type="button"
                           onClick={() => handleUpdateStatus(studentId, 'Absent')}
-                          className={`flex items-center gap-1 p-1.5 px-3 rounded-md text-[10px] font-bold transition-all cursor-pointer ${
-                            currentStatus === 'Absent'
-                              ? 'bg-rose-500 text-white shadow-xs'
-                              : 'text-gray-500 dark:text-gray-400 hover:text-gray-750 dark:hover:text-cyan-200'
+                          className={`flex items-center gap-1 p-1.5 px-2.5 rounded-md text-[10px] font-bold cursor-pointer ${
+                            currentStatus === 'Absent' ? 'bg-rose-500 text-white shadow-xs' : 'text-gray-500'
                           }`}
                         >
-                          <XCircle className="w-3 h-3" />
-                          Absent
+                          <XCircle className="w-3 h-3" /> Absent
                         </button>
                       </div>
                     </div>
@@ -487,47 +598,40 @@ export default function AttendanceTracker() {
               </div>
             </div>
 
-            {/* Save Button Drawer */}
-            <div className="p-4 bg-gray-50/50 dark:bg-slate-950/15 border-t border-gray-150 dark:border-cyan-900/10 flex items-center justify-between gap-4">
+            <div className="p-4 bg-gray-50/50 dark:bg-slate-950/15 border-t border-gray-200 dark:border-cyan-900/10 flex items-center justify-between gap-4">
               <div className="text-xs">
                 {saveStatus === 'success' && (
-                  <span className="text-emerald-500 font-bold flex items-center gap-1">
-                    <CheckCircle className="w-4 h-4" /> Attendance saved successfully!
+                  <span className="text-emerald-600 font-bold flex items-center gap-1">
+                    <CheckCircle className="w-4 h-4" /> Register saved &amp; stats updated!
                   </span>
                 )}
                 {saveStatus === 'error' && (
                   <span className="text-rose-500 font-bold flex items-center gap-1">
-                    <AlertCircle className="w-4 h-4" /> Encountered database write error.
+                    <AlertCircle className="w-4 h-4" /> Failed to save attendance.
                   </span>
                 )}
                 {saveStatus === 'idle' && (
-                  <span className="text-gray-400 font-medium">
-                    {Object.keys(sheet).length} records ready for updates
-                  </span>
+                  <span className="text-gray-500">{Object.keys(sheet).length} students ready to save</span>
                 )}
               </div>
-
               <button
                 type="button"
                 onClick={handleSaveSheet}
-                className="px-5 py-2 bg-primary text-white font-bold text-xs rounded-lg hover:bg-primary/95 transition-all shadow-md cursor-pointer flex items-center gap-1.5"
+                className="px-5 py-2 bg-primary text-white font-bold text-xs rounded-lg hover:bg-primary/95 shadow-md cursor-pointer flex items-center gap-1.5"
               >
                 <CheckSquare className="w-4 h-4" />
-                Submit Session Roll Call
+                Save Session Register
               </button>
             </div>
           </div>
 
-          {/* ATTENDANCE PERSISTENCE STATS & CHARTS */}
+          {/* Right Side: Historical, Monthly & Term Stats */}
           <div className="lg:col-span-5 space-y-6">
-            
-            {/* OVERALL METRICS CARD */}
-            <div className="bg-white dark:bg-slate-900 border border-gray-200 dark:border-cyan-950/20 rounded-xl p-5 shadow-xs">
-              <h4 className="text-sm font-extrabold text-gray-950 dark:text-white mb-4">Class Performance History</h4>
-              
-              <div className="grid grid-cols-2 gap-4">
-                <div className="bg-slate-50 dark:bg-slate-950/20 p-3 rounded-xl border border-gray-100 dark:border-cyan-900/10">
-                  <span className="block text-[10px] text-gray-400 font-bold uppercase tracking-wider mb-1">Attendance Rate</span>
+            <div className="bg-white dark:bg-slate-900 border border-gray-200 dark:border-cyan-950/20 rounded-xl p-5 shadow-xs space-y-4">
+              <h4 className="text-sm font-extrabold text-gray-950 dark:text-white">Overall Class Attendance</h4>
+              <div className="grid grid-cols-2 gap-3">
+                <div className="bg-slate-50 dark:bg-slate-800 p-3 rounded-xl">
+                  <span className="block text-[10px] text-gray-400 font-bold uppercase mb-1">Attendance Rate</span>
                   <div className="flex items-baseline gap-1.5">
                     <span className="text-2xl font-black text-gray-950 dark:text-white">{averageAttendanceRate}%</span>
                     {averageAttendanceRate >= 85 ? (
@@ -537,92 +641,101 @@ export default function AttendanceTracker() {
                     )}
                   </div>
                 </div>
-
-                <div className="bg-slate-50 dark:bg-slate-950/20 p-3 rounded-xl border border-gray-100 dark:border-cyan-900/10">
-                  <span className="block text-[10px] text-gray-400 font-bold uppercase tracking-wider mb-1">Total Logs</span>
-                  <div className="flex items-baseline gap-1.5">
-                    <span className="text-2xl font-black text-gray-950 dark:text-white">{totalSessions}</span>
-                    <span className="text-[10px] text-gray-450 font-bold font-mono">sessions</span>
-                  </div>
+                <div className="bg-slate-50 dark:bg-slate-800 p-3 rounded-xl">
+                  <span className="block text-[10px] text-gray-400 font-bold uppercase mb-1">Sessions Logged</span>
+                  <span className="text-2xl font-black text-gray-950 dark:text-white">{totalSessions}</span>
                 </div>
               </div>
 
-              {/* Split Ratios */}
-              <div className="mt-4 space-y-2 text-xs">
-                <div className="flex justify-between items-center text-[11px] font-bold text-gray-400 tracking-wider uppercase">
-                  <span>Aggregate roll calls split</span>
-                  <span>{totalRecordEntries} entries</span>
-                </div>
-                
-                <div className="h-2 rounded-full w-full bg-gray-150 dark:bg-slate-800 flex overflow-hidden">
-                  <Tooltip content={`Present: ${presentCount}`}>
-                    <div className="bg-emerald-500 h-full" style={{ width: `${totalRecordEntries > 0 ? (presentCount/totalRecordEntries)*100 : 0}%` }}></div>
-                  </Tooltip>
-                  <Tooltip content={`Late: ${lateCount}`}>
-                    <div className="bg-amber-500 h-full" style={{ width: `${totalRecordEntries > 0 ? (lateCount/totalRecordEntries)*100 : 0}%` }}></div>
-                  </Tooltip>
-                  <Tooltip content={`Absent: ${absentCount}`}>
-                    <div className="bg-rose-500 h-full" style={{ width: `${totalRecordEntries > 0 ? (absentCount/totalRecordEntries)*100 : 0}%` }}></div>
-                  </Tooltip>
-                </div>
-
-                <div className="flex items-center gap-4 text-[10px] font-bold text-gray-450 dark:text-cyan-200/50 mt-1">
-                  <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-emerald-500"></span> Present ({presentCount})</span>
-                  <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-amber-500"></span> Late ({lateCount})</span>
-                  <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-rose-500"></span> Absent ({absentCount})</span>
-                </div>
+              <div className="h-2 rounded-full w-full bg-gray-100 dark:bg-slate-800 flex overflow-hidden">
+                <Tooltip content={`Present: ${presentCount}`}>
+                  <div className="bg-emerald-500 h-full" style={{ width: `${totalRecordEntries > 0 ? (presentCount / totalRecordEntries) * 100 : 0}%` }} />
+                </Tooltip>
+                <Tooltip content={`Late: ${lateCount}`}>
+                  <div className="bg-amber-500 h-full" style={{ width: `${totalRecordEntries > 0 ? (lateCount / totalRecordEntries) * 100 : 0}%` }} />
+                </Tooltip>
+                <Tooltip content={`Absent: ${absentCount}`}>
+                  <div className="bg-rose-500 h-full" style={{ width: `${totalRecordEntries > 0 ? (absentCount / totalRecordEntries) * 100 : 0}%` }} />
+                </Tooltip>
+              </div>
+              <div className="flex items-center gap-4 text-[11px] font-bold text-gray-500">
+                <span>Present: {presentCount}</span>
+                <span>Late: {lateCount}</span>
+                <span>Absent: {absentCount}</span>
               </div>
             </div>
 
-            {/* RECHARTS TREND VISUALIZER */}
-            <div className="bg-white dark:bg-slate-900 border border-gray-200 dark:border-cyan-950/20 rounded-xl p-5 shadow-xs">
-              <h4 className="text-sm font-extrabold text-gray-950 dark:text-white mb-3">Academic Attendance Trend</h4>
-              
-              {chartData.length === 0 ? (
-                <div className="py-12 text-center text-gray-400 italic text-xs">
-                  Provide or seed historical logs to draw visual graphics.
-                </div>
-              ) : (
-                <main className="space-y-4">
-                  <div className="w-full h-44">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <AreaChart data={chartData} margin={{ top: 10, right: 10, left: -22, bottom: 0 }}>
-                        <defs>
-                          <linearGradient id="colorRate" x1="0" y1="0" x2="0" y2="1">
-                            <stop offset="5%" stopColor={settings.themeColor || "#0056b3"} stopOpacity={0.3}/>
-                            <stop offset="95%" stopColor={settings.themeColor || "#0056b3"} stopOpacity={0}/>
-                          </linearGradient>
-                        </defs>
-                        <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#E2E8F0" />
-                        <XAxis dataKey="date" stroke="#94A3B8" fontSize={9} tickLine={false} axisLine={false} />
-                        <YAxis stroke="#94A3B8" fontSize={9} domain={[0, 100]} tickLine={false} axisLine={false} />
-                        <RechartsTooltip 
-                          contentStyle={{ 
-                            backgroundColor: '#0F172A', 
-                            border: 'none', 
-                            borderRadius: '8px', 
-                            color: '#FFF',
-                            fontSize: '11px'
-                          }} 
-                        />
-                        <Area 
-                          type="monotone" 
-                          dataKey="Attendance Rate (%)" 
-                          stroke={settings.themeColor || "#0056b3"} 
-                          fillOpacity={1} 
-                          fill="url(#colorRate)" 
-                          strokeWidth={2}
-                        />
-                      </AreaChart>
-                    </ResponsiveContainer>
+            {/* Monthly & Per-Term Breakdown */}
+            <div className="bg-white dark:bg-slate-900 border border-gray-200 dark:border-cyan-950/20 rounded-xl p-5 shadow-xs space-y-4">
+              <div>
+                <h4 className="text-sm font-extrabold text-gray-950 dark:text-white mb-2">Monthly Attendance Stats</h4>
+                {monthlyStats.length === 0 ? (
+                  <p className="text-xs text-gray-400 italic">No monthly records yet.</p>
+                ) : (
+                  <div className="space-y-1.5 text-xs">
+                    {monthlyStats.map((m) => (
+                      <div key={m.month} className="flex items-center justify-between p-2 rounded-lg bg-gray-50 dark:bg-slate-800">
+                        <span className="font-mono font-bold text-gray-800 dark:text-white">{m.month}</span>
+                        <span className="text-gray-500">P:{m.present} L:{m.late} A:{m.absent}</span>
+                        <span className="font-black text-primary dark:text-cyan-400">{m.rate}%</span>
+                      </div>
+                    ))}
                   </div>
-                  <p className="text-[10px] text-gray-400 dark:text-cyan-200/30 text-center font-medium italic">
-                    Trend visualizer plotting active roll-call percent accuracy across previous active dates
-                  </p>
-                </main>
+                )}
+              </div>
+
+              <div className="pt-3 border-t border-gray-100 dark:border-slate-800">
+                <h4 className="text-sm font-extrabold text-gray-950 dark:text-white mb-2">Per-Term Attendance Stats</h4>
+                {termStats.length === 0 ? (
+                  <p className="text-xs text-gray-400 italic">No term records yet.</p>
+                ) : (
+                  <div className="space-y-1.5 text-xs">
+                    {termStats.map((t) => (
+                      <div key={t.term} className="flex items-center justify-between p-2 rounded-lg bg-gray-50 dark:bg-slate-800">
+                        <span className="font-bold text-gray-800 dark:text-white">{t.term}</span>
+                        <span className="text-gray-500">P:{t.present} L:{t.late} A:{t.absent}</span>
+                        <span className="font-black text-emerald-600">{t.rate}%</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Trend Chart */}
+            <div className="bg-white dark:bg-slate-900 border border-gray-200 dark:border-cyan-950/20 rounded-xl p-5 shadow-xs">
+              <h4 className="text-sm font-extrabold text-gray-950 dark:text-white mb-3">Attendance Trend</h4>
+              {chartData.length === 0 ? (
+                <div className="py-10 text-center text-gray-400 italic text-xs">Save daily registers to populate the trend chart.</div>
+              ) : (
+                <div className="w-full h-44">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <AreaChart data={chartData} margin={{ top: 10, right: 10, left: -22, bottom: 0 }}>
+                      <defs>
+                        <linearGradient id="colorRate" x1="0" y1="0" x2="0" y2="1">
+                          <stop offset="5%" stopColor={settings.themeColor || '#0056b3'} stopOpacity={0.3} />
+                          <stop offset="95%" stopColor={settings.themeColor || '#0056b3'} stopOpacity={0} />
+                        </linearGradient>
+                      </defs>
+                      <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#E2E8F0" />
+                      <XAxis dataKey="date" stroke="#94A3B8" fontSize={9} tickLine={false} axisLine={false} />
+                      <YAxis stroke="#94A3B8" fontSize={9} domain={[0, 100]} tickLine={false} axisLine={false} />
+                      <RechartsTooltip
+                        contentStyle={{ backgroundColor: '#0F172A', border: 'none', borderRadius: '8px', color: '#FFF', fontSize: '11px' }}
+                      />
+                      <Area
+                        type="monotone"
+                        dataKey="Attendance Rate (%)"
+                        stroke={settings.themeColor || '#0056b3'}
+                        fillOpacity={1}
+                        fill="url(#colorRate)"
+                        strokeWidth={2}
+                      />
+                    </AreaChart>
+                  </ResponsiveContainer>
+                </div>
               )}
             </div>
-
           </div>
         </div>
       )}

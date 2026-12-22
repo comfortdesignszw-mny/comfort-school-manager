@@ -1,10 +1,12 @@
 import React, { useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { db, getSettings } from '../db';
-import { Plus, X, Trash2, Edit2, BookOpen, User, CreditCard, BarChart2, Award, UserPlus } from 'lucide-react';
-import type { Class, Student } from '../types';
-import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, ResponsiveContainer, Legend } from 'recharts';
+import { db, getCurrentSession, getSettings } from '../db';
+import { Plus, X, Trash2, Edit2, BookOpen, User, BarChart2, Award, UserPlus, Clock, Lock, Calendar } from 'lucide-react';
+import type { Class, Student, TimetableSlot } from '../types';
+import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, ResponsiveContainer } from 'recharts';
 import Tooltip from '../components/Tooltip';
+
+const WEEKDAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
 export default function Classes() {
   const [isAdding, setIsAdding] = useState(false);
@@ -13,8 +15,29 @@ export default function Classes() {
   const [editingStudentMarks, setEditingStudentMarks] = useState<Student | null>(null);
   const [isSeeding, setIsSeeding] = useState(false);
 
-  const classes = useLiveQuery(() => db.classes.toArray(), []) || [];
-  const settings = getSettings();
+  const session = getCurrentSession();
+  const isTeacher = session?.role === 'Teacher';
+  const activeSchoolId = session?.schoolId || 'comfort-academy';
+  const currentUserRecord = useLiveQuery(
+    () => (session?.userId ? db.users.get(session.userId) : undefined),
+    [session?.userId]
+  );
+
+  const classes = useLiveQuery(async () => {
+    const list = await db.classes.toArray();
+    return list.filter((c) => !c.schoolId || c.schoolId === activeSchoolId);
+  }, [activeSchoolId]) || [];
+  const settings = getSettings(activeSchoolId);
+
+  const canWriteClass = (cls?: Class | null): boolean => {
+    if (!cls) return !isTeacher;
+    if (!isTeacher) return true;
+    if (cls.id !== undefined && currentUserRecord?.assignedClassIds?.includes(cls.id)) return true;
+    const lowerName = (session?.fullName || '').trim().toLowerCase();
+    if (!lowerName) return false;
+    if ((cls.assignedTeacherName || '').trim().toLowerCase() === lowerName) return true;
+    return !!cls.subjectTeachers?.some((st) => (st.teacherName || '').trim().toLowerCase() === lowerName);
+  };
 
   const getSubjectsForClass = (cls: Class, mode: string) => {
     if (mode === 'Primary') {
@@ -110,13 +133,15 @@ export default function Classes() {
             Setting up for <span className="font-semibold text-primary">{settings.systemMode} Mode</span>
           </p>
         </div>
-        <button 
-          onClick={() => setIsAdding(true)}
-          className="bg-primary text-white px-4 py-2 rounded-lg font-medium flex items-center gap-2 hover:bg-primary/95 transition-colors shadow-lg shadow-cyan-500/10"
-        >
-          <Plus className="w-4 h-4" />
-          {settings.systemMode === 'Tertiary' ? 'Create Program' : 'Create Class'}
-        </button>
+        {!isTeacher && (
+          <button 
+            onClick={() => setIsAdding(true)}
+            className="bg-primary text-white px-4 py-2 rounded-lg font-medium flex items-center gap-2 hover:bg-primary/95 transition-colors shadow-lg shadow-cyan-500/10 cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            {settings.systemMode === 'Tertiary' ? 'Create Program' : 'Create Class'}
+          </button>
+        )}
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
@@ -234,25 +259,35 @@ export default function Classes() {
                   </div>
                 </div>
                 
-                <div className="mt-6 pt-4 border-t border-gray-150 dark:border-cyan-900/15 flex justify-end gap-3" onClick={e => e.stopPropagation()}>
-                  <Tooltip content="Edit Class Info">
-                    <button 
-                      onClick={() => setEditingClass(cls)}
-                      className="p-1 px-3 rounded text-gray-505 dark:text-cyan-200 hover:text-cyan-500 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors flex items-center gap-1 text-xs font-semibold cursor-pointer"
-                    >
-                      <Edit2 className="w-3.5 h-3.5" />
-                      Edit Details
-                    </button>
-                  </Tooltip>
-                  <Tooltip content="Delete Class Record">
-                    <button 
-                      onClick={() => cls.id && handleDeleteClass(cls.id)}
-                      className="p-1 px-3 rounded text-gray-400 hover:text-red-500 hover:bg-red-500/5 transition-colors flex items-center gap-1 text-xs font-semibold cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      Delete
-                    </button>
-                  </Tooltip>
+                <div className="mt-6 pt-4 border-t border-gray-150 dark:border-cyan-900/15 flex justify-end gap-3 items-center" onClick={e => e.stopPropagation()}>
+                  {canWriteClass(cls) ? (
+                    <>
+                      <Tooltip content="Edit Class, Teacher & Timetable">
+                        <button 
+                          onClick={() => setEditingClass(cls)}
+                          className="p-1 px-3 rounded text-gray-505 dark:text-cyan-200 hover:text-cyan-500 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors flex items-center gap-1 text-xs font-semibold cursor-pointer"
+                        >
+                          <Edit2 className="w-3.5 h-3.5" />
+                          Edit Details
+                        </button>
+                      </Tooltip>
+                      {!isTeacher && (
+                        <Tooltip content="Delete Class Record">
+                          <button 
+                            onClick={() => cls.id && handleDeleteClass(cls.id)}
+                            className="p-1 px-3 rounded text-gray-400 hover:text-red-500 hover:bg-red-500/5 transition-colors flex items-center gap-1 text-xs font-semibold cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            Delete
+                          </button>
+                        </Tooltip>
+                      )}
+                    </>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-bold text-gray-400 px-2 py-0.5 rounded bg-gray-100 dark:bg-slate-800">
+                      <Lock className="w-3 h-3" /> Read-Only
+                    </span>
+                  )}
                 </div>
               </div>
             );
@@ -395,14 +430,20 @@ export default function Classes() {
                             </span>
                           </div>
                           
-                          <Tooltip content="Edit student grades">
-                            <button
-                              onClick={() => setEditingStudentMarks(student)}
-                              className="p-1.5 hover:bg-primary/10 hover:text-primary dark:hover:bg-cyan-500/10 dark:hover:text-cyan-400 text-gray-500 rounded transition-all cursor-pointer"
-                            >
-                              <Edit2 className="w-3.5 h-3.5" />
-                            </button>
-                          </Tooltip>
+                          {canWriteClass(selectedClassObj) ? (
+                            <Tooltip content="Edit student grades">
+                              <button
+                                onClick={() => setEditingStudentMarks(student)}
+                                className="p-1.5 hover:bg-primary/10 hover:text-primary dark:hover:bg-cyan-500/10 dark:hover:text-cyan-400 text-gray-500 rounded transition-all cursor-pointer"
+                              >
+                                <Edit2 className="w-3.5 h-3.5" />
+                              </button>
+                            </Tooltip>
+                          ) : (
+                            <span className="p-1.5 text-gray-400" title="Read-only class">
+                              <Lock className="w-3.5 h-3.5" />
+                            </span>
+                          )}
                         </div>
                       </div>
                     );
@@ -411,6 +452,43 @@ export default function Classes() {
               </div>
             </div>
           )}
+
+          {/* Class Timetable / Roster Display */}
+          <div className="pt-4 border-t border-gray-200 dark:border-slate-800 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h4 className="text-sm font-bold text-gray-900 dark:text-white flex items-center gap-2">
+                <Calendar className="w-4 h-4 text-primary" />
+                Class Timetable &amp; Subject Roster
+              </h4>
+              {canWriteClass(selectedClassObj) && (
+                <button
+                  type="button"
+                  onClick={() => setEditingClass(selectedClassObj)}
+                  className="text-xs font-bold text-primary hover:underline cursor-pointer"
+                >
+                  + Edit Timetable / Roster
+                </button>
+              )}
+            </div>
+            {selectedClassObj.timetable && selectedClassObj.timetable.length > 0 ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                {selectedClassObj.timetable.map((slot, i) => (
+                  <div key={i} className="p-3 rounded-xl bg-gray-50 dark:bg-slate-800/50 border border-gray-200 dark:border-slate-700 text-xs">
+                    <div className="flex items-center justify-between font-bold text-primary dark:text-cyan-400">
+                      <span>{slot.day}</span>
+                      <span className="inline-flex items-center gap-1 font-mono text-[11px] text-gray-600 dark:text-slate-300">
+                        <Clock className="w-3 h-3" /> {slot.time}
+                      </span>
+                    </div>
+                    <div className="font-bold text-gray-900 dark:text-white mt-1">{slot.subject}</div>
+                    {slot.teacherName && <div className="text-[11px] text-gray-500 mt-0.5">{slot.teacherName}</div>}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xs text-gray-400 italic">No timetable slots added for this class yet.</p>
+            )}
+          </div>
         </div>
       )}
 
@@ -487,9 +565,28 @@ function ClassModal({ classToEdit, onClose, systemMode }: ClassModalProps) {
   const [newCourseLecturer, setNewCourseLecturer] = useState('');
   const [newCourseCredits, setNewCourseCredits] = useState(3);
 
+  // Class Fee Amount & Timetable Slots State
+  const [feeAmount, setFeeAmount] = useState(classToEdit?.feeAmount ? String(classToEdit.feeAmount) : '');
+  const [timetable, setTimetable] = useState<TimetableSlot[]>(classToEdit?.timetable || []);
+  const [ttDay, setTtDay] = useState('Monday');
+  const [ttTime, setTtTime] = useState('08:00 - 09:00');
+  const [ttSubject, setTtSubject] = useState('');
+  const [ttTeacher, setTtTeacher] = useState('');
+
   // Fetch staff list to easily import assigned teachers
   const staff = useLiveQuery(() => db.staff.toArray(), []) || [];
   const teachersList = staff.filter(s => s.status === 'Active');
+
+  const addTimetableSlot = () => {
+    if (!ttSubject.trim() || !ttTime.trim()) return;
+    setTimetable([...timetable, { day: ttDay, time: ttTime.trim(), subject: ttSubject.trim(), teacherName: ttTeacher.trim() || teacher || undefined }]);
+    setTtSubject('');
+    setTtTeacher('');
+  };
+
+  const removeTimetableSlot = (idx: number) => {
+    setTimetable(timetable.filter((_, i) => i !== idx));
+  };
 
   const addSubjectTeacher = () => {
     if (!newSubjTeacher.trim()) {
@@ -534,11 +631,16 @@ function ClassModal({ classToEdit, onClose, systemMode }: ClassModalProps) {
     e.preventDefault();
     if (!name.trim()) return;
 
+    const parsedFee = parseFloat(feeAmount);
     const data: Class = {
+      ...(classToEdit || {}),
       name: name.trim(),
-      assignedTeacherName: systemMode === 'Primary' ? teacher : undefined,
-      subjectTeachers: systemMode === 'Secondary' ? subjectTeachers : [],
-      courses: systemMode === 'Tertiary' ? courses : []
+      schoolId: classToEdit?.schoolId || getCurrentSession()?.schoolId || 'comfort-academy',
+      assignedTeacherName: teacher.trim() || undefined,
+      subjectTeachers: systemMode === 'Secondary' ? subjectTeachers : (classToEdit?.subjectTeachers || []),
+      courses: systemMode === 'Tertiary' ? courses : (classToEdit?.courses || []),
+      feeAmount: !Number.isNaN(parsedFee) && parsedFee > 0 ? parsedFee : undefined,
+      timetable,
     };
 
     if (classToEdit && classToEdit.id) {
@@ -562,12 +664,25 @@ function ClassModal({ classToEdit, onClose, systemMode }: ClassModalProps) {
         </div>
         
         <form onSubmit={handleSave} className="p-6 space-y-5 overflow-y-auto flex-1">
-          <div>
-            <label className="block text-sm font-medium text-gray-700 mb-1">
-              {systemMode === 'Tertiary' ? 'Program Title (e.g. BSc Computer Science)' : 'Class / Grade Name (e.g. Form 1A)'}
-            </label>
-            <input required type="text" value={name} onChange={e=>setName(e.target.value)} className="input-field" placeholder={systemMode === 'Tertiary' ? 'e.g. Diploma in Arts' : 'e.g. Form 3 West'} />
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-sm font-medium text-gray-700 dark:text-slate-200 mb-1">
+                {systemMode === 'Tertiary' ? 'Program Title' : 'Class / Grade Name'}
+              </label>
+              <input required type="text" value={name} onChange={e=>setName(e.target.value)} className="input-field" placeholder={systemMode === 'Tertiary' ? 'e.g. Diploma in Arts' : 'e.g. Form 3 West'} />
+            </div>
+            <div>
+              <label className="block text-sm font-medium text-gray-700 dark:text-slate-200 mb-1">Class Fee Override (optional)</label>
+              <input type="number" step="0.01" min={0} value={feeAmount} onChange={e=>setFeeAmount(e.target.value)} className="input-field" placeholder="Uses school default if blank" />
+            </div>
           </div>
+
+          {systemMode !== 'Primary' && (
+            <div>
+              <label className="block text-sm font-medium text-gray-700 dark:text-slate-200 mb-1">Class Teacher / Patron (optional)</label>
+              <input type="text" value={teacher} onChange={e=>setTeacher(e.target.value)} className="input-field" placeholder="e.g. Mrs. T. Moyo" />
+            </div>
+          )}
 
           {systemMode === 'Primary' && (
             <div>
@@ -716,9 +831,48 @@ function ClassModal({ classToEdit, onClose, systemMode }: ClassModalProps) {
             </div>
           )}
 
+          {/* Timetable & Roster Builder */}
+          <div className="space-y-3 border-t pt-4 border-gray-200 dark:border-slate-800">
+            <span className="block text-sm font-semibold text-gray-800 dark:text-white">Timetable / Subject Roster</span>
+            {timetable.length > 0 && (
+              <div className="space-y-1.5 max-h-36 overflow-y-auto">
+                {timetable.map((slot, idx) => (
+                  <div key={idx} className="flex justify-between items-center bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 px-3 py-1.5 rounded-lg text-xs">
+                    <div>
+                      <span className="font-bold text-primary dark:text-cyan-400">{slot.day}</span>
+                      <span className="mx-1.5 text-gray-400">&bull;</span>
+                      <span className="font-mono">{slot.time}</span>
+                      <span className="mx-1.5 text-gray-400">&bull;</span>
+                      <span className="font-bold text-gray-900 dark:text-white">{slot.subject}</span>
+                      {slot.teacherName && <span className="text-gray-500"> ({slot.teacherName})</span>}
+                    </div>
+                    <button type="button" onClick={() => removeTimetableSlot(idx)} className="text-rose-500 p-1 cursor-pointer">
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 bg-gray-50 dark:bg-slate-950/30 p-3 rounded-lg border border-gray-200 dark:border-slate-800">
+              <select value={ttDay} onChange={(e) => setTtDay(e.target.value)} className="input-field py-1 text-xs">
+                {WEEKDAYS.map((d) => <option key={d} value={d}>{d}</option>)}
+              </select>
+              <input type="text" value={ttTime} onChange={(e) => setTtTime(e.target.value)} placeholder="08:00 - 09:00" className="input-field py-1 text-xs" />
+              <input type="text" value={ttSubject} onChange={(e) => setTtSubject(e.target.value)} placeholder="Subject" className="input-field py-1 text-xs" />
+              <input type="text" value={ttTeacher} onChange={(e) => setTtTeacher(e.target.value)} placeholder="Teacher" className="input-field py-1 text-xs" />
+              <button
+                type="button"
+                onClick={addTimetableSlot}
+                className="col-span-2 sm:col-span-4 py-1.5 bg-primary/10 text-primary dark:text-cyan-400 hover:bg-primary hover:text-white font-bold rounded text-xs transition-colors cursor-pointer"
+              >
+                + Add Timetable Slot
+              </button>
+            </div>
+          </div>
+
           <div className="pt-4 border-t border-gray-200 flex justify-end gap-3 shrink-0">
-            <button onClick={onClose} type="button" className="px-4 py-2 border border-gray-300 dark:border-cyan-900/50 rounded-lg text-gray-700 hover:bg-gray-50 dark:hover:bg-slate-800 transition-colors">Cancel</button>
-            <button type="submit" className="px-4 py-2 bg-primary text-white rounded-lg hover:bg-primary/95 transition-colors">Save Details</button>
+            <button onClick={onClose} type="button" className="px-4 py-2 border border-gray-300 dark:border-cyan-900/50 rounded-lg text-gray-700 hover:bg-gray-50 dark:hover:bg-slate-800 transition-colors cursor-pointer">Cancel</button>
+            <button type="submit" className="px-4 py-2 bg-primary text-white rounded-lg hover:bg-primary/95 transition-colors cursor-pointer">Save Details</button>
           </div>
         </form>
       </div>

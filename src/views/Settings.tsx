@@ -1,12 +1,13 @@
 import React, { useState, useEffect } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { getSettings, saveSettings, getCurrentSession, setCurrentSession } from '../db';
+import { getSettings, saveSettings, getCurrentSession, setCurrentSession, wipeOtherSchoolsLocalData } from '../db';
 import { backupData, restoreData } from '../utils/backup';
-import { Download, Upload, Lock, Unlock, ShieldCheck, FilePlus, AlertTriangle, RotateCcw, Trash2, X, UserCircle, Save, CheckCircle2 } from 'lucide-react';
+import { Download, Upload, Lock, Unlock, ShieldCheck, FilePlus, AlertTriangle, RotateCcw, Trash2, X, UserCircle, Save, CheckCircle2, Clock, Banknote, Camera } from 'lucide-react';
 import type { AppSettings } from '../types';
 import Papa from 'papaparse';
 import { db } from '../db';
 import Tooltip from '../components/Tooltip';
+import { apiFetch, getOnlineToken } from '../services/apiClient';
 
 interface SettingsProps {
   onSignOut?: () => void;
@@ -15,36 +16,74 @@ interface SettingsProps {
 export default function Settings({ onSignOut }: SettingsProps) {
   const session = getCurrentSession();
   const isStudent = session?.role === 'Student';
+  const isParent = session?.role === 'Parent';
+  const isLimitedUser = isStudent || isParent;
+  const isAdmin = !!session && ['TenantAdmin', 'HeadTeacher', 'PlatformOwner'].includes(session.role);
   const activeSchoolId = session?.schoolId || 'comfort-academy';
   const [settings, setSettings] = useState<AppSettings>(() => getSettings(activeSchoolId));
   const [isRestoring, setIsRestoring] = useState(false);
   const [isImportingCSV, setIsImportingCSV] = useState(false);
+  const [needsOnboarding, setNeedsOnboarding] = useState(() =>
+    Boolean(isAdmin && localStorage.getItem(`school_setup_done_${activeSchoolId}`) !== 'true')
+  );
 
-  // Personal student account profile state
+  // Personal account profile state (all roles including Admin, Student, Parent)
   const [profileFullName, setProfileFullName] = useState(session?.fullName || '');
   const [profilePhone, setProfilePhone] = useState('');
   const [profileEmail, setProfileEmail] = useState('');
+  const [profilePhoto, setProfilePhoto] = useState('');
   const [profileSaved, setProfileSaved] = useState(false);
   const [profileError, setProfileError] = useState('');
   const [studentBackupDone, setStudentBackupDone] = useState(false);
+  const [schoolSaveStatus, setSchoolSaveStatus] = useState('');
+  const [schoolSaving, setSchoolSaving] = useState(false);
 
+  // Hydrate personal profile for current user
   useEffect(() => {
-    if (!isStudent || !session?.userId) return;
+    if (!session?.userId) return;
     let cancelled = false;
     void db.users.get(session.userId).then((user) => {
       if (cancelled || !user) return;
       setProfileFullName(user.fullName || session.fullName || '');
       setProfilePhone(user.phone || '');
       setProfileEmail(user.email || '');
+      setProfilePhoto(user.profilePhoto || '');
     });
     return () => {
       cancelled = true;
     };
-  }, [isStudent, session?.userId, session?.fullName]);
+  }, [session?.userId, session?.fullName]);
 
-  // Real-time Database Stats count (admin/staff only — never queried or shown for Students)
+  // Hydrate School Profile directly from registered db.schools record
+  useEffect(() => {
+    if (isLimitedUser) return;
+    let cancelled = false;
+    void db.schools.get(activeSchoolId).then((school) => {
+      if (cancelled || !school) return;
+      setSettings((prev) => ({
+        ...prev,
+        schoolId: school.id,
+        schoolName: school.name || prev.schoolName,
+        schoolMotto: school.motto || prev.schoolMotto,
+        schoolLogo: school.logo || prev.schoolLogo,
+        schoolPhone: school.phone || prev.schoolPhone,
+        schoolContact: school.email || prev.schoolContact,
+        schoolAddress: school.address || prev.schoolAddress,
+        schoolWebsite: school.website || prev.schoolWebsite || '',
+        currency: school.currency || prev.currency || 'USD',
+        schoolStartTime: school.schoolStartTime || prev.schoolStartTime || '07:30',
+        feePeriod: school.feePeriod || prev.feePeriod || 'Term',
+        standardFeeAmount: school.standardFeeAmount ?? prev.standardFeeAmount ?? 450,
+      }));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSchoolId, isLimitedUser]);
+
+  // Real-time Database Stats count (admin/staff only — never queried or shown for Students/Parents)
   const dbStats = useLiveQuery(async () => {
-    if (isStudent) {
+    if (isLimitedUser) {
       return { students: 0, classes: 0, fees: 0, notices: 0, staff: 0, attendance: 0, calendarEvents: 0 };
     }
     return {
@@ -56,7 +95,7 @@ export default function Settings({ onSignOut }: SettingsProps) {
       attendance: await db.attendance.count(),
       calendarEvents: await db.calendarEvents.count(),
     };
-  }, [isStudent]) || { students: 0, classes: 0, fees: 0, notices: 0, staff: 0, attendance: 0, calendarEvents: 0 };
+  }, [isLimitedUser]) || { students: 0, classes: 0, fees: 0, notices: 0, staff: 0, attendance: 0, calendarEvents: 0 };
 
   // App Lock system states
   const [appLockEnabled, setAppLockEnabled] = useState(() => {
@@ -74,17 +113,17 @@ export default function Settings({ onSignOut }: SettingsProps) {
   const [deactivatePin, setDeactivatePin] = useState('');
   const [deactivateErr, setDeactivateErr] = useState('');
 
-  // Danger Zone (Reset / Delete Account)
-  const [dangerAction, setDangerAction] = useState<'reset' | 'delete' | null>(null);
+  // Danger Zone (Reset / Delete Account / Keep Only Current School)
+  const [dangerAction, setDangerAction] = useState<'reset' | 'delete' | 'clean' | null>(null);
   const [dangerConfirmText, setDangerConfirmText] = useState('');
   const [dangerBusy, setDangerBusy] = useState(false);
   const [dangerFeedback, setDangerFeedback] = useState('');
   const [dangerError, setDangerError] = useState('');
 
   useEffect(() => {
-    if (isStudent) return;
+    if (isLimitedUser) return;
     saveSettings(settings);
-  }, [settings, isStudent]);
+  }, [settings, isLimitedUser]);
 
   const handleSaveStudentProfile = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -101,12 +140,69 @@ export default function Settings({ onSignOut }: SettingsProps) {
         fullName: cleanName,
         phone: profilePhone.trim() || undefined,
         email: profileEmail.trim() || undefined,
+        profilePhoto: profilePhoto || undefined,
+        setupCompleted: true,
       });
       setCurrentSession({ ...session, fullName: cleanName });
       setProfileSaved(true);
       setTimeout(() => setProfileSaved(false), 3000);
     } catch {
       setProfileError('Could not save your profile right now. Please try again.');
+    }
+  };
+
+  const handleSaveSchoolAndProfile = async () => {
+    setSchoolSaving(true);
+    setSchoolSaveStatus('');
+    try {
+      saveSettings({ ...settings, schoolId: activeSchoolId });
+      const existingSchool = await db.schools.get(activeSchoolId);
+      if (existingSchool) {
+        await db.schools.update(activeSchoolId, {
+          name: settings.schoolName,
+          motto: settings.schoolMotto,
+          logo: settings.schoolLogo,
+          phone: settings.schoolPhone,
+          email: settings.schoolContact,
+          address: settings.schoolAddress,
+          website: settings.schoolWebsite || undefined,
+          currency: settings.currency || 'USD',
+          schoolStartTime: settings.schoolStartTime || '07:30',
+          feePeriod: settings.feePeriod || 'Term',
+          standardFeeAmount: Number(settings.standardFeeAmount) || 0,
+        });
+      }
+      if (session?.userId) {
+        await db.users.update(session.userId, {
+          fullName: profileFullName.trim() || session.fullName,
+          phone: profilePhone.trim() || undefined,
+          email: profileEmail.trim() || undefined,
+          profilePhoto: profilePhoto || undefined,
+          setupCompleted: true,
+        });
+        setCurrentSession({ ...session, fullName: profileFullName.trim() || session.fullName });
+      }
+      if (getOnlineToken()) {
+        await apiFetch(`/api/schools/${encodeURIComponent(activeSchoolId)}`, {
+          method: 'PATCH',
+          body: {
+            name: settings.schoolName,
+            motto: settings.schoolMotto,
+            phone: settings.schoolPhone,
+            email: settings.schoolContact,
+            address: settings.schoolAddress,
+            website: settings.schoolWebsite || undefined,
+            currency: settings.currency || 'USD',
+            logo: settings.schoolLogo,
+          },
+        });
+      }
+      localStorage.setItem(`school_setup_done_${activeSchoolId}`, 'true');
+      setNeedsOnboarding(false);
+      setSchoolSaveStatus('School details & your personal profile have been saved successfully.');
+      setTimeout(() => setSchoolSaveStatus(''), 4000);
+    } finally {
+      setSchoolSaving(false);
     }
   };
 
@@ -183,11 +279,30 @@ export default function Settings({ onSignOut }: SettingsProps) {
     }
   };
 
-  const openDangerModal = (action: 'reset' | 'delete') => {
+  const openDangerModal = (action: 'reset' | 'delete' | 'clean') => {
     setDangerAction(action);
     setDangerConfirmText('');
     setDangerError('');
     setDangerFeedback('');
+  };
+
+  const handleConfirmCleanOldSchools = async () => {
+    if (dangerConfirmText.trim().toUpperCase() !== 'CLEAN') {
+      setDangerError('Please type CLEAN in capital letters to confirm removing previous/demo schools.');
+      return;
+    }
+    setDangerBusy(true);
+    setDangerError('');
+    try {
+      await wipeOtherSchoolsLocalData(activeSchoolId, session?.userId);
+      setDangerAction(null);
+      setDangerConfirmText('');
+      setDangerFeedback(`All previous/demo schools and accounts have been wiped from this device. Only "${activeSchoolId}" remains.`);
+    } catch {
+      setDangerError('Could not clean old schools right now. Please try again.');
+    } finally {
+      setDangerBusy(false);
+    }
   };
 
   const handleConfirmResetAccount = async () => {
@@ -291,7 +406,7 @@ export default function Settings({ onSignOut }: SettingsProps) {
     }
   };
 
-  const handleChange = (key: keyof AppSettings, value: string) => {
+  const handleChange = (key: keyof AppSettings, value: string | number) => {
     setSettings(prev => ({ ...prev, [key]: value }));
   };
 
@@ -431,7 +546,7 @@ export default function Settings({ onSignOut }: SettingsProps) {
     e.target.value = '';
   };
 
-  if (isStudent) {
+  if (isLimitedUser) {
     return (
       <div className="max-w-3xl space-y-6 pb-12">
         <div>
@@ -657,12 +772,77 @@ export default function Settings({ onSignOut }: SettingsProps) {
     <div className="max-w-4xl space-y-8 pb-12">
       <div>
         <h2 className="text-2xl sm:text-3xl font-black text-[#111111] dark:text-white tracking-tight">System Settings</h2>
-        <p className="text-base text-slate-600 dark:text-slate-300 mt-1">Configure your school profile, security, backups, and account controls.</p>
+        <p className="text-base text-slate-600 dark:text-slate-300 mt-1">Configure your registered school profile, personal account, fee structure, start time, security, and backups.</p>
       </div>
 
+      {needsOnboarding && (
+        <div className="p-4 sm:p-5 rounded-2xl bg-blue-50 dark:bg-cyan-500/10 border-2 border-primary/40 text-sm sm:text-base text-[#111111] dark:text-cyan-100 font-semibold">
+          Welcome! Please review and finish setting up your <strong>school branding &amp; contacts</strong>, <strong>standard fee settings</strong>, <strong>school start time</strong>, and your <strong>personal profile &amp; photo</strong> below, then click <strong>Save School &amp; Profile</strong>.
+        </div>
+      )}
+
+      {schoolSaveStatus && (
+        <div className="p-4 rounded-2xl bg-emerald-50 dark:bg-emerald-500/15 border border-emerald-300 dark:border-emerald-500/30 text-sm font-bold text-emerald-800 dark:text-emerald-200 flex items-center gap-2">
+          <CheckCircle2 className="w-5 h-5" />
+          <span>{schoolSaveStatus}</span>
+        </div>
+      )}
+
+      {/* Personal Profile & Photo (Admin / Staff) */}
+      <section className="glass-card space-y-5">
+        <div className="flex items-center gap-3 border-b border-gray-100 dark:border-cyan-900/30 pb-2">
+          <UserCircle className="w-6 h-6 text-primary" />
+          <h3 className="text-lg font-bold text-gray-900 dark:text-white">Your Personal Profile &amp; Photo</h3>
+        </div>
+        <div className="flex flex-col sm:flex-row gap-5 items-start sm:items-center">
+          <div className="relative w-20 h-20 rounded-2xl bg-primary/10 border-2 border-primary/20 overflow-hidden flex items-center justify-center shrink-0">
+            {profilePhoto ? (
+              <img src={profilePhoto} alt="Profile" className="w-full h-full object-cover" />
+            ) : (
+              <span className="text-2xl font-black text-primary">{(profileFullName || session?.username || 'A').charAt(0).toUpperCase()}</span>
+            )}
+            <label className="absolute inset-0 bg-black/40 opacity-0 hover:opacity-100 flex items-center justify-center cursor-pointer transition-opacity">
+              <Camera className="w-6 h-6 text-white" />
+              <input
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) {
+                    const reader = new FileReader();
+                    reader.onloadend = () => setProfilePhoto(String(reader.result || ''));
+                    reader.readAsDataURL(file);
+                  }
+                }}
+              />
+            </label>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 flex-1 w-full">
+            <div>
+              <label className="block text-sm font-medium text-gray-700 dark:text-slate-300 mb-1">Full Name</label>
+              <input type="text" value={profileFullName} onChange={(e) => setProfileFullName(e.target.value)} className="input-field" />
+            </div>
+            <div>
+              <label className="block text-sm font-medium text-gray-700 dark:text-slate-300 mb-1">Personal Phone</label>
+              <input type="tel" value={profilePhone} onChange={(e) => setProfilePhone(e.target.value)} className="input-field" placeholder="+263..." />
+            </div>
+            <div>
+              <label className="block text-sm font-medium text-gray-700 dark:text-slate-300 mb-1">Personal Email</label>
+              <input type="email" value={profileEmail} onChange={(e) => setProfileEmail(e.target.value)} className="input-field" placeholder="you@school.edu" />
+            </div>
+          </div>
+        </div>
+      </section>
+
       <section className="glass-card space-y-6">
-        <h3 className="text-lg font-bold text-gray-900 border-b border-gray-100 dark:border-cyan-900/30 pb-2">School Profile</h3>
-        
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gray-100 dark:border-cyan-900/30 pb-2">
+          <h3 className="text-lg font-bold text-gray-900 dark:text-white">School Profile &amp; Branding</h3>
+          <span className="text-xs font-mono font-bold px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+            School Code: {activeSchoolId}
+          </span>
+        </div>
+
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
           <div>
             <label className="block text-sm font-medium text-gray-700 mb-1">School Name</label>
@@ -751,6 +931,81 @@ export default function Settings({ onSignOut }: SettingsProps) {
               </div>
             </div>
           </div>
+          <div>
+            <label className="block text-sm font-medium text-gray-700 dark:text-slate-300 mb-1">School Website</label>
+            <input
+              type="text"
+              value={settings.schoolWebsite || ''}
+              onChange={(e) => handleChange('schoolWebsite', e.target.value)}
+              className="input-field"
+              placeholder="https://yourschool.ac.zw"
+            />
+          </div>
+          <div>
+            <label className="block text-sm font-medium text-gray-700 dark:text-slate-300 mb-1">Currency</label>
+            <input
+              type="text"
+              value={settings.currency || 'USD'}
+              onChange={(e) => handleChange('currency', e.target.value.toUpperCase())}
+              className="input-field font-mono uppercase"
+              placeholder="USD"
+            />
+          </div>
+        </div>
+
+        {/* Fees & Attendance Timing Configuration */}
+        <div className="pt-4 border-t border-gray-100 dark:border-cyan-900/30 grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div>
+            <label className="flex items-center gap-1.5 text-sm font-bold text-gray-700 dark:text-slate-200 mb-1">
+              <Clock className="w-4 h-4 text-primary" /> School Start Time
+            </label>
+            <input
+              type="time"
+              value={settings.schoolStartTime || '07:30'}
+              onChange={(e) => handleChange('schoolStartTime', e.target.value)}
+              className="input-field font-mono"
+            />
+            <p className="text-[11px] text-slate-500 mt-1">Card scans after this time are automatically marked Late.</p>
+          </div>
+          <div>
+            <label className="flex items-center gap-1.5 text-sm font-bold text-gray-700 dark:text-slate-200 mb-1">
+              <Banknote className="w-4 h-4 text-emerald-600" /> Fee Billing Period
+            </label>
+            <select
+              value={settings.feePeriod || 'Term'}
+              onChange={(e) => handleChange('feePeriod', e.target.value)}
+              className="input-field font-bold"
+            >
+              <option value="Term">Per Term</option>
+              <option value="Month">Per Month</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-sm font-bold text-gray-700 dark:text-slate-200 mb-1">
+              Standard Fee Amount ({settings.currency || 'USD'})
+            </label>
+            <input
+              type="number"
+              min={0}
+              step="0.01"
+              value={settings.standardFeeAmount ?? 450}
+              onChange={(e) => handleChange('standardFeeAmount', parseFloat(e.target.value) || 0)}
+              className="input-field font-bold"
+            />
+            <p className="text-[11px] text-slate-500 mt-1">Payments below this are auto-flagged as Part Paid.</p>
+          </div>
+        </div>
+
+        <div className="flex justify-end pt-2">
+          <button
+            type="button"
+            disabled={schoolSaving}
+            onClick={() => void handleSaveSchoolAndProfile()}
+            className="min-h-[48px] px-6 rounded-xl bg-primary text-white font-extrabold text-base hover:opacity-95 disabled:opacity-60 flex items-center gap-2 cursor-pointer shadow-sm"
+          >
+            <Save className="w-5 h-5" />
+            <span>{schoolSaving ? 'Saving...' : 'Save School & Profile'}</span>
+          </button>
         </div>
       </section>
 
@@ -1105,6 +1360,25 @@ export default function Settings({ onSignOut }: SettingsProps) {
               <span>Delete Account</span>
             </button>
           </div>
+
+          {isAdmin && (
+            <div className="sm:col-span-2 p-5 rounded-2xl bg-white dark:bg-slate-900 border-2 border-red-400 dark:border-red-700 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div>
+                <h4 className="text-lg font-black text-red-700 dark:text-red-400">Keep Only Current School (Fresh Local DB)</h4>
+                <p className="text-sm text-slate-600 dark:text-slate-300 mt-1">
+                  Removes all previous/demo schools and accounts from this device&apos;s IndexedDB and keeps only <strong className="font-mono">{activeSchoolId}</strong> and your logged-in account.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => openDangerModal('clean')}
+                className="min-h-[48px] px-5 py-3 rounded-xl bg-red-700 hover:bg-red-800 text-white font-extrabold text-sm flex items-center justify-center gap-2 shrink-0 cursor-pointer"
+              >
+                <Trash2 className="w-4 h-4" />
+                <span>Wipe Old Schools</span>
+              </button>
+            </div>
+          )}
         </div>
       </section>
 
@@ -1125,12 +1399,18 @@ export default function Settings({ onSignOut }: SettingsProps) {
                 </div>
                 <div>
                   <h3 className="text-xl sm:text-2xl font-black text-red-700 dark:text-red-400">
-                    {dangerAction === 'reset' ? 'Confirm Account Data Reset' : 'Confirm Account Deletion'}
+                    {dangerAction === 'reset'
+                      ? 'Confirm Account Data Reset'
+                      : dangerAction === 'clean'
+                        ? 'Keep Only Current School?'
+                        : 'Confirm Account Deletion'}
                   </h3>
                   <p className="text-sm sm:text-base text-slate-700 dark:text-slate-200 mt-1 font-medium">
                     {dangerAction === 'reset'
                       ? `This will permanently wipe all students, classes, fees, payment proofs, staff, notices, attendance, and calendar records for "${activeSchoolId}".`
-                      : `This will permanently delete your account (@${session?.username || 'user'}) and sign you out. You will not be able to sign back in with this account.`}
+                      : dangerAction === 'clean'
+                        ? `This permanently deletes all previous/demo schools and accounts from IndexedDB on this device, keeping only "${activeSchoolId}" and your account.`
+                        : `This will permanently delete your account (@${session?.username || 'user'}) and sign you out. You will not be able to sign back in with this account.`}
                   </p>
                 </div>
               </div>
@@ -1147,7 +1427,7 @@ export default function Settings({ onSignOut }: SettingsProps) {
 
             <div className="p-4 rounded-xl bg-red-50 dark:bg-red-950/60 border border-red-300 dark:border-red-800 space-y-2">
               <label className="block text-sm font-black text-red-800 dark:text-red-200">
-                Type <span className="font-mono underline">{dangerAction === 'reset' ? 'RESET' : 'DELETE'}</span> below to confirm:
+                Type <span className="font-mono underline">{dangerAction === 'reset' ? 'RESET' : dangerAction === 'clean' ? 'CLEAN' : 'DELETE'}</span> below to confirm:
               </label>
               <input
                 type="text"
@@ -1157,7 +1437,7 @@ export default function Settings({ onSignOut }: SettingsProps) {
                   setDangerConfirmText(e.target.value);
                   setDangerError('');
                 }}
-                placeholder={dangerAction === 'reset' ? 'RESET' : 'DELETE'}
+                placeholder={dangerAction === 'reset' ? 'RESET' : dangerAction === 'clean' ? 'CLEAN' : 'DELETE'}
                 className="w-full min-h-[48px] px-4 rounded-xl border-2 border-red-400 dark:border-red-700 bg-white dark:bg-slate-950 text-base font-mono font-black tracking-widest text-[#111111] dark:text-white focus:outline-none focus:ring-2 focus:ring-red-500"
               />
             </div>
@@ -1170,14 +1450,22 @@ export default function Settings({ onSignOut }: SettingsProps) {
               <button
                 type="button"
                 disabled={dangerBusy}
-                onClick={dangerAction === 'reset' ? handleConfirmResetAccount : handleConfirmDeleteAccount}
+                onClick={
+                  dangerAction === 'reset'
+                    ? handleConfirmResetAccount
+                    : dangerAction === 'clean'
+                      ? handleConfirmCleanOldSchools
+                      : handleConfirmDeleteAccount
+                }
                 className="flex-1 min-h-[48px] px-5 py-3 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white font-extrabold text-base cursor-pointer transition-colors"
               >
                 {dangerBusy
                   ? 'Processing...'
                   : dangerAction === 'reset'
                     ? 'Yes, Wipe School Data'
-                    : 'Yes, Permanently Delete'}
+                    : dangerAction === 'clean'
+                      ? 'Yes, Remove Old Schools'
+                      : 'Yes, Permanently Delete'}
               </button>
               <button
                 type="button"
