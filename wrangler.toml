@@ -1,5 +1,5 @@
 name = "comfort-school-manager"
-main = "worker/index.ts"
+main = "workers/index.ts"
 compatibility_date = "2026-12-17"
 upload_source_maps = true
 
