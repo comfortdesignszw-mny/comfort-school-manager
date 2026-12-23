@@ -168,7 +168,54 @@ export async function apiFetch<T = Record<string, unknown>>(
   }
 }
 
+export interface ApiHealthStatus {
+  reachable: boolean;
+  ok: boolean;
+  offline: boolean;
+  status: 'ok' | 'degraded' | 'offline';
+  detail?: string;
+}
+
+export async function getApiHealthStatus(): Promise<ApiHealthStatus> {
+  const res = await apiFetch<{
+    status?: string;
+    error?: string;
+    missingTables?: string[];
+    missingColumns?: string[];
+  }>('/api/health', { skipAuth: true, timeoutMs: 4500 });
+
+  if (res.offline) {
+    return { reachable: false, ok: false, offline: true, status: 'offline' };
+  }
+  if (!res.ok) {
+    return {
+      reachable: true,
+      ok: false,
+      offline: false,
+      status: 'degraded',
+      detail: res.error || 'Cloud database unavailable.',
+    };
+  }
+  if (res.data?.status !== 'ok') {
+    const missing = [
+      ...(res.data?.missingTables || []),
+      ...(res.data?.missingColumns || []),
+    ];
+    return {
+      reachable: true,
+      ok: false,
+      offline: false,
+      status: 'degraded',
+      detail:
+        missing.length > 0
+          ? `Cloud database schema needs update (${missing.slice(0, 3).join(', ')}).`
+          : 'Cloud database reported degraded status.',
+    };
+  }
+  return { reachable: true, ok: true, offline: false, status: 'ok' };
+}
+
 export async function checkApiHealth(): Promise<boolean> {
-  const res = await apiFetch<{ status: string }>('/api/health', { skipAuth: true });
-  return res.ok && res.data?.status === 'ok';
+  const health = await getApiHealthStatus();
+  return health.ok;
 }

@@ -394,13 +394,12 @@ async function getMissingColumns(db: D1Database): Promise<string[]> {
 async function upgradeLegacyAssignmentsTablesIfNeeded(db: D1Database): Promise<void> {
   const asgInfo = await db.prepare(`PRAGMA table_info(assignments)`).all<{ name: string; notnull: number }>();
   const asgCols = new Set((asgInfo.results || []).map((c) => c.name.toLowerCase()));
+  const missingAsgReq = REQUIRED_COLUMNS.assignments.some((c) => !asgCols.has(c.name.toLowerCase()));
   const needsAsgUpgrade =
     asgCols.size > 0 &&
-    (!asgCols.has("subject") ||
-      !asgCols.has("teacher_id") ||
-      !asgCols.has("teacher_name") ||
-      !asgCols.has("attachments_json") ||
-      asgCols.has("subject_id"));
+    (missingAsgReq ||
+      asgCols.has("subject_id") ||
+      asgCols.has("created_by"));
 
   if (needsAsgUpgrade) {
     try {
@@ -451,7 +450,7 @@ async function upgradeLegacyAssignmentsTablesIfNeeded(db: D1Database): Promise<v
              max_score, teacher_id, teacher_name, attachments_json, created_at, updated_at, deleted_at
            )
            SELECT
-             id,
+             COALESCE(id, lower(hex(randomblob(16)))),
              COALESCE(school_id, 'comfort-academy'),
              COALESCE(CAST(class_id AS INTEGER), 0),
              ${subjectExpr},
@@ -480,15 +479,12 @@ async function upgradeLegacyAssignmentsTablesIfNeeded(db: D1Database): Promise<v
 
   const subInfo = await db.prepare(`PRAGMA table_info(assignment_submissions)`).all<{ name: string; notnull: number }>();
   const subCols = new Set((subInfo.results || []).map((c) => c.name.toLowerCase()));
+  const missingSubReq = REQUIRED_COLUMNS.assignment_submissions.some((c) => !subCols.has(c.name.toLowerCase()));
   const needsSubUpgrade =
     subCols.size > 0 &&
-    (!subCols.has("assignment_sync_id") ||
-      !subCols.has("class_id") ||
-      !subCols.has("student_user_id") ||
-      !subCols.has("student_name") ||
-      !subCols.has("answer_text") ||
-      !subCols.has("attachments_json") ||
-      subCols.has("assignment_id"));
+    (missingSubReq ||
+      subCols.has("assignment_id") ||
+      subCols.has("submission_text"));
 
   if (needsSubUpgrade) {
     try {
@@ -545,7 +541,7 @@ async function upgradeLegacyAssignmentsTablesIfNeeded(db: D1Database): Promise<v
              grade, feedback, graded_by, graded_at, updated_at, deleted_at
            )
            SELECT
-             id,
+             COALESCE(id, lower(hex(randomblob(16)))),
              COALESCE(school_id, 'comfort-academy'),
              ${asgSyncExpr},
              ${classExpr},
@@ -796,7 +792,8 @@ async function ensureCoreSchema(db: D1Database): Promise<void> {
     console.error("Assignment index check skipped:", idxErr);
   }
 
-  schemaReady = true;
+  const remainingMissing = await getMissingColumns(db);
+  schemaReady = remainingMissing.length === 0;
 }
 
 function classifyServerError(err: unknown): { status: number; error: string; code: string } {
@@ -979,6 +976,16 @@ async function createSession(
 
 function effectiveRole(row: { is_platform_owner: number; role: string }): string {
   return row.is_platform_owner === 1 ? "PlatformOwner" : row.role;
+}
+
+function resolveSchoolIdForSession(
+  session: SessionRow,
+  requestedSchoolId?: string | null
+): string | null {
+  const isOwner = session.is_platform_owner === 1 || session.role === "PlatformOwner";
+  const requested = requestedSchoolId?.trim();
+  if (isOwner && requested) return requested;
+  return session.active_school_id || (isOwner ? "comfort-academy" : null);
 }
 
 function noStoreJson(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
@@ -1233,7 +1240,7 @@ export default {
         const missingTables = CORE_AUTH_TABLES.filter((t) => !existing.has(t));
         const missingColumns = await getMissingColumns(env.DB);
         const ready = missingTables.length === 0 && missingColumns.length === 0;
-        return Response.json({
+        return noStoreJson({
           status: ready ? "ok" : "degraded",
           db: row,
           schemaReady: ready,
@@ -1607,7 +1614,7 @@ export default {
         return noStoreJson({
           user: {
             id: session.user_id,
-            schoolId: session.active_school_id,
+            schoolId: session.active_school_id || "",
             username: session.username,
             fullName: session.full_name,
             role: session.role,
@@ -2181,14 +2188,17 @@ export default {
         }
       };
 
-      // GET /api/assignments?classId=...&since=...
+      // GET /api/assignments?classId=...&since=...&schoolId=...
       if (url.pathname === "/api/assignments" && request.method === "GET") {
         const session = await getAuthenticatedSession(request, env);
-        if (!session || !session.active_school_id) {
-          return Response.json({ error: "Unauthorized" }, { status: 401 });
+        if (!session) {
+          return noStoreJson({ error: "Unauthorized" }, 401);
+        }
+        const schoolId = resolveSchoolIdForSession(session, url.searchParams.get("schoolId"));
+        if (!schoolId) {
+          return noStoreJson({ error: "No active school bound to this session." }, 400);
         }
 
-        const schoolId = session.active_school_id;
         const classIdParam = url.searchParams.get("classId");
         const since = url.searchParams.get("since") || "";
         const serverTime = nowIso();
@@ -2243,15 +2253,16 @@ export default {
       // POST /api/assignments (Teacher/Admin upsert batch assignment for a class)
       if (url.pathname === "/api/assignments" && request.method === "POST") {
         const session = await getAuthenticatedSession(request, env);
-        if (!session || !session.active_school_id) {
-          return Response.json({ error: "Unauthorized" }, { status: 401 });
+        if (!session) {
+          return noStoreJson({ error: "Unauthorized" }, 401);
         }
         if (!ASSIGNMENT_WRITE_ROLES.has(session.role)) {
-          return Response.json({ error: "Only teachers and administrators can publish assignments." }, { status: 403 });
+          return noStoreJson({ error: "Only teachers and administrators can publish assignments." }, 403);
         }
 
         const body = await readJson<{
           syncId?: string;
+          schoolId?: string;
           classId?: number;
           subject?: string;
           title?: string;
@@ -2263,12 +2274,16 @@ export default {
           createdAt?: string;
         }>(request);
 
+        const schoolId = resolveSchoolIdForSession(session, body?.schoolId || url.searchParams.get("schoolId"));
+        if (!schoolId) {
+          return noStoreJson({ error: "No active school bound to this session." }, 400);
+        }
+
         if (!body?.classId || !body.title?.trim() || !body.subject?.trim()) {
           return Response.json({ error: "Class, subject, and assignment title are required." }, { status: 400 });
         }
 
         const syncId = body.syncId?.trim() || `asg-${crypto.randomUUID()}`;
-        const schoolId = session.active_school_id;
         const ts = nowIso();
         const createdAt = body.createdAt || ts;
         const maxScore = Math.max(1, Number(body.maxScore) || 100);
@@ -2331,33 +2346,40 @@ export default {
       const deleteAsgMatch = url.pathname.match(/^\/api\/assignments\/([^/]+)$/);
       if (deleteAsgMatch && request.method === "DELETE") {
         const session = await getAuthenticatedSession(request, env);
-        if (!session || !session.active_school_id) {
-          return Response.json({ error: "Unauthorized" }, { status: 401 });
+        if (!session) {
+          return noStoreJson({ error: "Unauthorized" }, 401);
         }
         if (!ASSIGNMENT_WRITE_ROLES.has(session.role)) {
-          return Response.json({ error: "Forbidden" }, { status: 403 });
+          return noStoreJson({ error: "Forbidden" }, 403);
+        }
+        const schoolId = resolveSchoolIdForSession(session, url.searchParams.get("schoolId"));
+        if (!schoolId) {
+          return noStoreJson({ error: "No active school bound to this session." }, 400);
         }
         const syncId = decodeURIComponent(deleteAsgMatch[1]);
         const ts = nowIso();
         await env.DB.batch([
           env.DB.prepare(
-            `UPDATE assignments SET deleted_at = ?, updated_at = ? WHERE id = ? AND school_id = ?`
-          ).bind(ts, ts, syncId, session.active_school_id),
+            `UPDATE assignments SET deleted_at = ?, updated_at = ? WHERE id = ? AND LOWER(school_id) = LOWER(?)`
+          ).bind(ts, ts, syncId, schoolId),
           env.DB.prepare(
-            `UPDATE assignment_submissions SET deleted_at = ?, updated_at = ? WHERE assignment_sync_id = ? AND school_id = ?`
-          ).bind(ts, ts, syncId, session.active_school_id),
+            `UPDATE assignment_submissions SET deleted_at = ?, updated_at = ? WHERE assignment_sync_id = ? AND LOWER(school_id) = LOWER(?)`
+          ).bind(ts, ts, syncId, schoolId),
         ]);
-        return Response.json({ ok: true, syncId, updatedAt: ts });
+        return noStoreJson({ ok: true, syncId, updatedAt: ts });
       }
 
-      // GET /api/assignment-submissions?classId=...&assignmentSyncId=...&studentId=...&since=...
+      // GET /api/assignment-submissions?classId=...&assignmentSyncId=...&studentId=...&since=...&schoolId=...
       if (url.pathname === "/api/assignment-submissions" && request.method === "GET") {
         const session = await getAuthenticatedSession(request, env);
-        if (!session || !session.active_school_id) {
-          return Response.json({ error: "Unauthorized" }, { status: 401 });
+        if (!session) {
+          return noStoreJson({ error: "Unauthorized" }, 401);
         }
 
-        const schoolId = session.active_school_id;
+        const schoolId = resolveSchoolIdForSession(session, url.searchParams.get("schoolId"));
+        if (!schoolId) {
+          return noStoreJson({ error: "No active school bound to this session." }, 400);
+        }
         const classIdParam = url.searchParams.get("classId");
         const assignmentSyncId = url.searchParams.get("assignmentSyncId");
         const studentIdParam = url.searchParams.get("studentId");
@@ -2457,15 +2479,16 @@ export default {
       // POST /api/assignment-submissions (Private student submission upsert)
       if (url.pathname === "/api/assignment-submissions" && request.method === "POST") {
         const session = await getAuthenticatedSession(request, env);
-        if (!session || !session.active_school_id) {
-          return Response.json({ error: "Unauthorized" }, { status: 401 });
+        if (!session) {
+          return noStoreJson({ error: "Unauthorized" }, 401);
         }
         if (session.role !== "Student" && !ASSIGNMENT_WRITE_ROLES.has(session.role)) {
-          return Response.json({ error: "Forbidden" }, { status: 403 });
+          return noStoreJson({ error: "Forbidden" }, 403);
         }
 
         const body = await readJson<{
           syncId?: string;
+          schoolId?: string;
           assignmentSyncId?: string;
           classId?: number;
           studentId?: number;
@@ -2476,11 +2499,15 @@ export default {
           submittedAt?: string;
         }>(request);
 
+        const schoolId = resolveSchoolIdForSession(session, body?.schoolId || url.searchParams.get("schoolId"));
+        if (!schoolId) {
+          return noStoreJson({ error: "No active school bound to this session." }, 400);
+        }
+
         if (!body?.assignmentSyncId || !body.studentId || !body.classId) {
           return Response.json({ error: "Assignment, student, and class details are required." }, { status: 400 });
         }
 
-        const schoolId = session.active_school_id;
         const ts = nowIso();
         const submittedAt = body.submittedAt || ts;
         const syncId = body.syncId?.trim() || `sub-${crypto.randomUUID()}`;
@@ -2560,21 +2587,27 @@ export default {
       const gradeSubMatch = url.pathname.match(/^\/api\/assignment-submissions\/([^/]+)\/grade$/);
       if (gradeSubMatch && request.method === "PATCH") {
         const session = await getAuthenticatedSession(request, env);
-        if (!session || !session.active_school_id) {
-          return Response.json({ error: "Unauthorized" }, { status: 401 });
+        if (!session) {
+          return noStoreJson({ error: "Unauthorized" }, 401);
         }
         if (!ASSIGNMENT_WRITE_ROLES.has(session.role)) {
-          return Response.json({ error: "Only teachers and administrators can grade submissions." }, { status: 403 });
+          return noStoreJson({ error: "Only teachers and administrators can grade submissions." }, 403);
         }
 
         const syncId = decodeURIComponent(gradeSubMatch[1]);
         const body = await readJson<{
+          schoolId?: string;
           score?: number;
           maxScore?: number;
           feedback?: string;
           gradedBy?: string;
           gradedAt?: string;
         }>(request);
+
+        const schoolId = resolveSchoolIdForSession(session, body?.schoolId || url.searchParams.get("schoolId"));
+        if (!schoolId) {
+          return noStoreJson({ error: "No active school bound to this session." }, 400);
+        }
 
         const maxScore = Math.max(1, Number(body?.maxScore) || 100);
         const numericScore = Math.max(0, Math.min(maxScore, Number(body?.score) || 0));
@@ -2586,7 +2619,7 @@ export default {
         await env.DB.prepare(
           `UPDATE assignment_submissions
            SET score = ?, max_score = ?, grade = ?, feedback = ?, graded_by = ?, graded_at = ?, updated_at = ?
-           WHERE id = ? AND school_id = ? AND deleted_at IS NULL`
+           WHERE id = ? AND LOWER(school_id) = LOWER(?) AND deleted_at IS NULL`
         )
           .bind(
             numericScore,
@@ -2597,12 +2630,12 @@ export default {
             gradedAt,
             ts,
             syncId,
-            session.active_school_id
+            schoolId
           )
           .run();
 
         await writeAudit(env, {
-          schoolId: session.active_school_id,
+          schoolId,
           actorId: session.user_id,
           actorName: session.full_name,
           action: "ASSIGNMENT_GRADED",

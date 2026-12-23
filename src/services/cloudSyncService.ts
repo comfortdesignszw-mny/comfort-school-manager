@@ -1,6 +1,6 @@
 import { db, autoLinkStudentAccounts, getCurrentSession, applyTheme } from '../db';
 import type { School, UserAccount } from '../types';
-import { apiFetch, canCallCloudApi, checkApiHealth } from './apiClient';
+import { apiFetch, canCallCloudApi, getApiHealthStatus } from './apiClient';
 import { enqueueSyncAction, refreshPendingCount } from './syncService';
 import { syncAssignmentsDelta } from './assignmentSyncService';
 
@@ -494,6 +494,7 @@ async function reconcileRestrictedLocalCache(
 
 export interface PullCloudTruthResult {
   online: boolean;
+  offline?: boolean;
   updatedCount: number;
   syncedAt: string;
   fullRefresh: boolean;
@@ -538,14 +539,33 @@ export async function pullCloudTruth(options?: {
   }
 
   if (!canCallCloudApi()) {
-    const healthy = await checkApiHealth();
+    const health = await getApiHealthStatus();
+    if (health.offline) {
+      return {
+        online: false,
+        offline: true,
+        updatedCount: 0,
+        syncedAt,
+        fullRefresh: false,
+      };
+    }
+    if (!health.ok) {
+      return {
+        online: false,
+        offline: false,
+        updatedCount: 0,
+        syncedAt,
+        fullRefresh: false,
+        error: health.detail || 'Cloud database needs attention.',
+      };
+    }
     return {
       online: false,
+      offline: false,
       updatedCount: 0,
       syncedAt,
       fullRefresh: false,
-      authRequired: healthy && !!session && session.authMode === 'online',
-      error: !healthy ? 'Cloud API unreachable — using local cache.' : undefined,
+      authRequired: !!session && session.authMode === 'online',
     };
   }
 
@@ -578,22 +598,23 @@ export async function pullCloudTruth(options?: {
     ]);
 
     if (pullRes.status === 401 || assignmentsRes.authRequired) {
-      return { online: false, updatedCount: 0, syncedAt, fullRefresh: forceFull, authRequired: true };
+      return { online: false, offline: false, updatedCount: 0, syncedAt, fullRefresh: forceFull, authRequired: true };
     }
 
     if (pullRes.offline) {
       return {
         online: false,
+        offline: true,
         updatedCount: 0,
         syncedAt,
         fullRefresh: forceFull,
-        error: pullRes.error || 'Offline — showing local cache.',
       };
     }
 
     if (!pullRes.ok || !pullRes.data) {
       return {
         online: false,
+        offline: false,
         updatedCount: 0,
         syncedAt,
         fullRefresh: forceFull,
@@ -725,8 +746,17 @@ export async function checkCloudVersionAndPull(schoolId: string): Promise<PullCl
     };
   }
   if (!res.ok || !res.data) {
-    if (res.offline) return { online: false, updatedCount: 0, syncedAt: new Date().toISOString(), fullRefresh: false, error: res.error };
-    return { online: false, updatedCount: 0, syncedAt: new Date().toISOString(), fullRefresh: false, error: res.error };
+    if (res.offline) {
+      return { online: false, offline: true, updatedCount: 0, syncedAt: new Date().toISOString(), fullRefresh: false };
+    }
+    return {
+      online: false,
+      offline: false,
+      updatedCount: 0,
+      syncedAt: new Date().toISOString(),
+      fullRefresh: false,
+      error: res.error || `Cloud version check failed (${res.status}).`,
+    };
   }
   const prevVersion = lastCloudVersionBySchool.get(schoolId);
   if (!prevVersion || prevVersion !== res.data.version) {

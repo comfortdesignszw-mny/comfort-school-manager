@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { Menu, ArrowLeft, Cloud, CloudOff, RefreshCw, Settings as SettingsIcon, X } from 'lucide-react';
+import { Menu, ArrowLeft, Cloud, CloudOff, RefreshCw, Settings as SettingsIcon, X, AlertCircle } from 'lucide-react';
 import Sidebar, { type ViewType } from './components/Sidebar';
 import Dashboard from './views/Dashboard';
 import Students from './views/Students';
@@ -27,7 +27,7 @@ import {
 } from './db';
 import type { UserSession } from './types';
 import LegalModal from './components/LegalModal';
-import { apiFetch, canCallCloudApi, restoreOnlineSession, setOnlineToken } from './services/apiClient';
+import { apiFetch, canCallCloudApi, getApiHealthStatus, restoreOnlineSession, setOnlineToken } from './services/apiClient';
 import {
   cacheUserFromServer,
   getSyncStatus,
@@ -126,6 +126,130 @@ export default function App() {
   const [setupPromptDismissed, setSetupPromptDismissed] = useState(false);
   const [setupDoneVersion, setSetupDoneVersion] = useState(0);
 
+  const [syncErrorDismissed, setSyncErrorDismissed] = useState(false);
+
+  const applyPullResultToStatus = (result: {
+    online: boolean;
+    offline?: boolean;
+    syncedAt: string;
+    authRequired?: boolean;
+    error?: string;
+  }) => {
+    if (result.authRequired) {
+      setCloudSessionReady(false);
+      setSyncErrorDismissed(false);
+      setSyncStatusPatch({
+        state: 'offline',
+        source: 'local',
+        authRequired: true,
+        lastError: 'Session expired — sign in again to resume real-time sync.',
+      });
+    } else if (result.online) {
+      if (result.error) setSyncErrorDismissed(false);
+      setSyncStatusPatch({
+        state: 'online',
+        source: 'cloud',
+        authRequired: false,
+        lastError: result.error || null,
+        lastSyncedAt: result.syncedAt,
+      });
+    } else {
+      if (result.error) setSyncErrorDismissed(false);
+      setSyncStatusPatch({
+        state: 'offline',
+        source: 'local',
+        authRequired: false,
+        lastError: result.offline ? null : (result.error || null),
+      });
+    }
+  };
+
+  const handleManualSyncRefresh = () => {
+    setSyncErrorDismissed(false);
+    setSyncStatusPatch({ state: 'syncing', lastError: null });
+    void (async () => {
+      try {
+        const current = getCurrentSession();
+        const health = await getApiHealthStatus();
+        if (health.offline) {
+          setSyncStatusPatch({
+            state: 'offline',
+            source: 'local',
+            lastError: null,
+          });
+          return;
+        }
+        if (!health.ok) {
+          setSyncStatusPatch({
+            state: 'offline',
+            source: 'local',
+            lastError: health.detail || 'Cloud database needs attention.',
+          });
+          return;
+        }
+
+        if (!canCallCloudApi() && current) {
+          const restored = await restoreOnlineSession();
+          if (restored.status === 'offline') {
+            setSyncStatusPatch({ state: 'offline', source: 'local', lastError: null });
+            return;
+          }
+          if (restored.status === 'unauthenticated' && current.authMode === 'online') {
+            setCloudSessionReady(false);
+            setSyncStatusPatch({
+              state: 'offline',
+              source: 'local',
+              authRequired: true,
+              lastError: 'Session expired — please sign in again.',
+            });
+            return;
+          }
+          if (restored.status === 'authenticated') {
+            setCloudSessionReady(true);
+            if (restored.user) {
+              await cacheUserFromServer({
+                ...restored.user,
+                role: restored.user.role as UserSession['role'],
+              });
+            }
+          }
+        }
+
+        const queueRes = await syncPendingQueue();
+        if (queueRes.offline) {
+          setSyncStatusPatch({
+            state: 'offline',
+            source: 'local',
+            lastError: queueRes.lastError || null,
+          });
+          return;
+        }
+
+        if (current && canCallCloudApi()) {
+          const pulled = await pullCloudTruth({ schoolId: current.schoolId, forceFull: true });
+          applyPullResultToStatus({
+            ...pulled,
+            error: pulled.error || queueRes.lastError || undefined,
+          });
+        } else {
+          setSyncStatusPatch({
+            state: 'online',
+            source: 'cloud',
+            authRequired: false,
+            lastError: queueRes.lastError || null,
+            lastSyncedAt: new Date().toISOString(),
+          });
+        }
+      } catch (err) {
+        setSyncStatusPatch({
+          state: 'offline',
+          source: 'local',
+          lastError: err instanceof Error ? err.message : 'Unable to complete cloud sync.',
+        });
+      }
+    })();
+  };
+
   useEffect(() => {
     let cancelled = false;
     installCloudSyncHooks();
@@ -136,28 +260,7 @@ export default function App() {
         ? await pullCloudTruth({ schoolId: current.schoolId, forceFull: true })
         : await checkCloudVersionAndPull(current.schoolId);
       if (cancelled || !result) return;
-      if (result.authRequired) {
-        setSyncStatusPatch({
-          state: 'offline',
-          source: 'local',
-          authRequired: true,
-          lastError: 'Session expired — sign in again to resume real-time sync.',
-        });
-      } else if (result.online) {
-        setSyncStatusPatch({
-          state: 'online',
-          source: 'cloud',
-          authRequired: false,
-          lastError: result.error || null,
-          lastSyncedAt: result.syncedAt,
-        });
-      } else {
-        setSyncStatusPatch({
-          state: 'offline',
-          source: 'local',
-          lastError: result.error || null,
-        });
-      }
+      applyPullResultToStatus(result);
     });
 
     // Only seed offline demo data when not already authenticated online
@@ -189,29 +292,7 @@ export default function App() {
             forceFull: true,
           });
           if (cancelled) return;
-          if (pulled.authRequired) {
-            setCloudSessionReady(false);
-            setSyncStatusPatch({
-              state: 'offline',
-              source: 'local',
-              authRequired: true,
-              lastError: 'Session expired — sign in again to resume real-time sync.',
-            });
-          } else if (pulled.online) {
-            setSyncStatusPatch({
-              state: 'online',
-              source: 'cloud',
-              authRequired: false,
-              lastError: pulled.error || null,
-              lastSyncedAt: pulled.syncedAt,
-            });
-          } else {
-            setSyncStatusPatch({
-              state: 'offline',
-              source: 'local',
-              lastError: pulled.error || null,
-            });
-          }
+          applyPullResultToStatus(pulled);
         } else if (restored.status === 'unauthenticated' && existingSession.authMode === 'online') {
           setCloudSessionReady(false);
           setSyncStatusPatch({
@@ -221,7 +302,7 @@ export default function App() {
             lastError: 'Session expired — sign in again to resume real-time sync.',
           });
         } else if (restored.status === 'offline') {
-          setSyncStatusPatch({ state: 'offline', source: 'local' });
+          setSyncStatusPatch({ state: 'offline', source: 'local', lastError: null });
         }
       })();
     }
@@ -240,29 +321,7 @@ export default function App() {
   useEffect(() => {
     if (!session?.schoolId || session.authMode !== 'online' || !cloudSessionReady || !canCallCloudApi()) return;
     return startCloudRealtimeStream(session.schoolId, (res) => {
-      if (res.authRequired) {
-        setCloudSessionReady(false);
-        setSyncStatusPatch({
-          state: 'offline',
-          source: 'local',
-          authRequired: true,
-          lastError: 'Session expired — sign in again to resume real-time sync.',
-        });
-      } else if (res.online) {
-        setSyncStatusPatch({
-          state: 'online',
-          source: 'cloud',
-          authRequired: false,
-          lastError: res.error || null,
-          lastSyncedAt: res.syncedAt,
-        });
-      } else if (res.error) {
-        setSyncStatusPatch({
-          state: 'offline',
-          source: 'local',
-          lastError: res.error,
-        });
-      }
+      applyPullResultToStatus(res);
     });
   }, [session?.schoolId, session?.userId, session?.authMode, cloudSessionReady]);
 
@@ -311,13 +370,7 @@ export default function App() {
           schoolId: newSession.schoolId,
           forceFull: true,
         });
-        setSyncStatusPatch(
-          pulled.authRequired
-            ? { state: 'offline', source: 'local', authRequired: true, lastError: 'Session expired — please sign in again.' }
-            : pulled.online
-              ? { state: 'online', source: 'cloud', authRequired: false, lastError: pulled.error || null, lastSyncedAt: pulled.syncedAt }
-              : { state: 'offline', source: 'local', lastError: pulled.error || null }
-        );
+        applyPullResultToStatus(pulled);
       })();
     } else {
       setCloudSessionReady(false);
@@ -470,30 +523,7 @@ export default function App() {
           <div className="flex items-center gap-2 sm:gap-3">
             <button
               type="button"
-              onClick={() => {
-                setSyncStatusPatch({ state: 'syncing' });
-                void (async () => {
-                  const current = getCurrentSession();
-                  if (!canCallCloudApi() && current) {
-                    const restored = await restoreOnlineSession();
-                    if (restored.status === 'unauthenticated' && current.authMode === 'online') {
-                      setSyncStatusPatch({ state: 'offline', source: 'local', authRequired: true });
-                      return;
-                    }
-                  }
-                  const res = await syncPendingQueue();
-                  if (!res.offline && current) {
-                    const pulled = await pullCloudTruth({ schoolId: current.schoolId, forceFull: true });
-                    setSyncStatusPatch(
-                      pulled.authRequired
-                        ? { state: 'offline', source: 'local', authRequired: true, lastError: 'Session expired — please sign in again.' }
-                        : pulled.online
-                          ? { state: 'online', source: 'cloud', authRequired: false, lastError: pulled.error || null, lastSyncedAt: pulled.syncedAt }
-                          : { state: 'offline', source: 'local', lastError: pulled.error || null }
-                    );
-                  }
-                })();
-              }}
+              onClick={handleManualSyncRefresh}
               disabled={syncStatus.state === 'syncing'}
               title={
                 syncStatus.state === 'syncing'
@@ -505,11 +535,11 @@ export default function App() {
                       : syncStatus.pendingCount > 0
                         ? `${syncStatus.pendingCount} pending change(s) queued — tap to sync now`
                         : syncStatus.state === 'offline'
-                          ? 'Offline (showing local cache) — retrying automatically'
+                          ? 'Offline (showing local cache) — tap to retry connection'
                           : `Cloud database live (real-time sync active)${syncStatus.lastSyncedAt ? ` — last synced ${new Date(syncStatus.lastSyncedAt).toLocaleTimeString()}` : ''} — tap to refresh now`
               }
               className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs font-bold border transition-colors cursor-pointer shrink-0 ${
-                syncStatus.authRequired || (syncStatus.state === 'offline' && !!syncStatus.lastError)
+                syncStatus.authRequired || !!syncStatus.lastError
                   ? 'bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-500/30 hover:bg-rose-100'
                   : syncStatus.state === 'offline'
                     ? 'bg-amber-50 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-500/30 hover:bg-amber-100'
@@ -528,10 +558,15 @@ export default function App() {
                   <CloudOff className="w-3.5 h-3.5" />
                   <span>Re-login</span>
                 </>
+              ) : syncStatus.lastError ? (
+                <>
+                  <AlertCircle className="w-3.5 h-3.5" />
+                  <span>Sync Error</span>
+                </>
               ) : syncStatus.state === 'offline' ? (
                 <>
                   <CloudOff className="w-3.5 h-3.5" />
-                  <span>{syncStatus.pendingCount > 0 ? `Offline (${syncStatus.pendingCount})` : syncStatus.lastError ? 'Sync Error' : 'Local Cache'}</span>
+                  <span>{syncStatus.pendingCount > 0 ? `Offline (${syncStatus.pendingCount})` : 'Local Cache'}</span>
                 </>
               ) : syncStatus.pendingCount > 0 ? (
                 <>
@@ -557,6 +592,36 @@ export default function App() {
         <div className="flex-1 overflow-auto p-4 md:p-6 lg:p-8 flex flex-col bg-white dark:bg-slate-950">
           <div className="max-w-7xl mx-auto w-full flex-1 flex flex-col justify-between">
             <div className="w-full flex-1 relative">
+              {!syncErrorDismissed && (syncStatus.authRequired || !!syncStatus.lastError) && (
+                <div className="mb-4 px-3.5 py-2.5 rounded-xl border border-rose-200 dark:border-rose-500/30 bg-rose-50/90 dark:bg-rose-950/30 flex items-center justify-between gap-3 text-xs print:hidden">
+                  <div className="flex items-center gap-2 text-rose-800 dark:text-rose-200 min-w-0">
+                    <AlertCircle className="w-4 h-4 shrink-0 text-rose-600 dark:text-rose-400" />
+                    <span className="font-semibold truncate">
+                      {syncStatus.authRequired
+                        ? 'Cloud session expired — sign out and sign back in once to resume real-time sync.'
+                        : syncStatus.lastError}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleManualSyncRefresh}
+                      className="px-2.5 py-1 rounded-lg bg-rose-600 text-white font-bold hover:bg-rose-700 cursor-pointer"
+                    >
+                      Retry
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSyncErrorDismissed(true)}
+                      className="p-1 rounded-lg text-rose-600 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-900/40 cursor-pointer"
+                      aria-label="Dismiss sync notice"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {showAdminSetupPrompt && (
                 <div className="mb-5 p-3.5 sm:p-4 rounded-2xl border border-primary/30 bg-blue-50/90 dark:bg-cyan-950/30 dark:border-cyan-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3 print:hidden">
                   <div className="flex items-start gap-3">

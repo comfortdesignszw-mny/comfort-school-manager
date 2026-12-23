@@ -1,7 +1,7 @@
 import { db } from '../db';
 import type { School, SyncActionType, SyncQueueItem, UserAccount } from '../types';
 import { hashSecret } from '../utils/authCrypto';
-import { apiFetch, canCallCloudApi, checkApiHealth } from './apiClient';
+import { apiFetch, canCallCloudApi, getApiHealthStatus } from './apiClient';
 
 export interface SyncStatusState {
   state: 'online' | 'offline' | 'syncing';
@@ -120,29 +120,46 @@ export async function cacheUserFromServer(
   });
 }
 
-export async function syncPendingQueue(): Promise<{ synced: number; failed: number; offline: boolean }> {
+export async function syncPendingQueue(): Promise<{
+  synced: number;
+  failed: number;
+  offline: boolean;
+  lastError: string | null;
+}> {
   if (isSyncRunning) {
-    return { synced: 0, failed: 0, offline: currentState.state === 'offline' };
+    return {
+      synced: 0,
+      failed: 0,
+      offline: currentState.state === 'offline',
+      lastError: currentState.lastError,
+    };
   }
 
   isSyncRunning = true;
   let synced = 0;
   let failed = 0;
+  let firstError: string | null = null;
 
   try {
-    const apiUp = await checkApiHealth();
-    if (!apiUp) {
+    const health = await getApiHealthStatus();
+    if (health.offline) {
       await refreshPendingCount();
-      emit({ state: 'offline' });
-      return { synced: 0, failed: 0, offline: true };
+      emit({ state: 'offline', source: 'local', lastError: null });
+      return { synced: 0, failed: 0, offline: true, lastError: null };
+    }
+    if (!health.ok) {
+      await refreshPendingCount();
+      const errMsg = health.detail || 'Cloud database needs attention.';
+      emit({ state: 'offline', source: 'local', lastError: errMsg });
+      return { synced: 0, failed: 0, offline: true, lastError: errMsg };
     }
 
     const items = await db.syncQueue.orderBy('createdAt').toArray();
     if (items.length === 0) {
       if (!currentState.authRequired) {
-        emit({ pendingCount: 0 });
+        emit({ pendingCount: 0, lastError: null });
       }
-      return { synced: 0, failed: 0, offline: false };
+      return { synced: 0, failed: 0, offline: false, lastError: null };
     }
 
     emit({ state: 'syncing', pendingCount: items.length, lastError: null });
@@ -182,9 +199,10 @@ export async function syncPendingQueue(): Promise<{ synced: number; failed: numb
           await db.syncQueue.delete(item.id);
           synced++;
         } else if (res.offline) {
-          emit({ state: 'offline' });
-          return { synced, failed, offline: true };
+          emit({ state: 'offline', source: 'local', lastError: null });
+          return { synced, failed, offline: true, lastError: null };
         } else {
+          if (!firstError && res.error) firstError = res.error;
           await db.syncQueue.update(item.id, {
             attempts: item.attempts + 1,
             lastError: res.error || 'Sync failed',
@@ -226,9 +244,10 @@ export async function syncPendingQueue(): Promise<{ synced: number; failed: numb
           await db.syncQueue.delete(item.id);
           synced++;
         } else if (res.offline) {
-          emit({ state: 'offline' });
-          return { synced, failed, offline: true };
+          emit({ state: 'offline', source: 'local', lastError: null });
+          return { synced, failed, offline: true, lastError: null };
         } else {
+          if (!firstError && res.error) firstError = res.error;
           await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
           failed++;
         }
@@ -242,9 +261,10 @@ export async function syncPendingQueue(): Promise<{ synced: number; failed: numb
           await db.syncQueue.delete(item.id);
           synced++;
         } else if (res.offline) {
-          emit({ state: 'offline' });
-          return { synced, failed, offline: true };
+          emit({ state: 'offline', source: 'local', lastError: null });
+          return { synced, failed, offline: true, lastError: null };
         } else {
+          if (!firstError && res.error) firstError = res.error;
           await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
           failed++;
         }
@@ -257,9 +277,10 @@ export async function syncPendingQueue(): Promise<{ synced: number; failed: numb
           await db.syncQueue.delete(item.id);
           synced++;
         } else if (res.offline) {
-          emit({ state: 'offline' });
-          return { synced, failed, offline: true };
+          emit({ state: 'offline', source: 'local', lastError: null });
+          return { synced, failed, offline: true, lastError: null };
         } else {
+          if (!firstError && res.error) firstError = res.error;
           await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
           failed++;
         }
@@ -272,9 +293,10 @@ export async function syncPendingQueue(): Promise<{ synced: number; failed: numb
           await db.syncQueue.delete(item.id);
           synced++;
         } else if (res.offline) {
-          emit({ state: 'offline' });
-          return { synced, failed, offline: true };
+          emit({ state: 'offline', source: 'local', lastError: null });
+          return { synced, failed, offline: true, lastError: null };
         } else {
+          if (!firstError && res.error) firstError = res.error;
           await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
           failed++;
         }
@@ -289,9 +311,10 @@ export async function syncPendingQueue(): Promise<{ synced: number; failed: numb
           await db.syncQueue.delete(item.id);
           synced++;
         } else if (res.offline) {
-          emit({ state: 'offline' });
-          return { synced, failed, offline: true };
+          emit({ state: 'offline', source: 'local', lastError: null });
+          return { synced, failed, offline: true, lastError: null };
         } else {
+          if (!firstError && res.error) firstError = res.error;
           await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
           failed++;
         }
@@ -305,9 +328,10 @@ export async function syncPendingQueue(): Promise<{ synced: number; failed: numb
           await db.syncQueue.delete(item.id);
           synced++;
         } else if (res.offline) {
-          emit({ state: 'offline' });
-          return { synced, failed, offline: true };
+          emit({ state: 'offline', source: 'local', lastError: null });
+          return { synced, failed, offline: true, lastError: null };
         } else {
+          if (!firstError && res.error) firstError = res.error;
           await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
           failed++;
         }
@@ -320,9 +344,10 @@ export async function syncPendingQueue(): Promise<{ synced: number; failed: numb
           await db.syncQueue.delete(item.id);
           synced++;
         } else if (res.offline) {
-          emit({ state: 'offline' });
-          return { synced, failed, offline: true };
+          emit({ state: 'offline', source: 'local', lastError: null });
+          return { synced, failed, offline: true, lastError: null };
         } else {
+          if (!firstError && res.error) firstError = res.error;
           await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
           failed++;
         }
@@ -336,9 +361,10 @@ export async function syncPendingQueue(): Promise<{ synced: number; failed: numb
           await db.syncQueue.delete(item.id);
           synced++;
         } else if (res.offline) {
-          emit({ state: 'offline' });
-          return { synced, failed, offline: true };
+          emit({ state: 'offline', source: 'local', lastError: null });
+          return { synced, failed, offline: true, lastError: null };
         } else {
+          if (!firstError && res.error) firstError = res.error;
           await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
           failed++;
         }
@@ -352,9 +378,10 @@ export async function syncPendingQueue(): Promise<{ synced: number; failed: numb
           await db.syncQueue.delete(item.id);
           synced++;
         } else if (res.offline) {
-          emit({ state: 'offline', source: 'local' });
-          return { synced, failed, offline: true };
+          emit({ state: 'offline', source: 'local', lastError: null });
+          return { synced, failed, offline: true, lastError: null };
         } else {
+          if (!firstError && res.error) firstError = res.error;
           await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
           failed++;
         }
@@ -369,11 +396,12 @@ export async function syncPendingQueue(): Promise<{ synced: number; failed: numb
           synced++;
         } else if (res.status === 401) {
           emit({ state: 'offline', source: 'local', authRequired: true });
-          return { synced, failed, offline: true };
+          return { synced, failed, offline: true, lastError: null };
         } else if (res.offline) {
-          emit({ state: 'offline', source: 'local' });
-          return { synced, failed, offline: true };
+          emit({ state: 'offline', source: 'local', lastError: null });
+          return { synced, failed, offline: true, lastError: null };
         } else {
+          if (!firstError && res.error) firstError = res.error;
           await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
           failed++;
         }
@@ -381,15 +409,16 @@ export async function syncPendingQueue(): Promise<{ synced: number; failed: numb
     }
 
     const remaining = await refreshPendingCount();
+    const queueErr = failed > 0 ? firstError || `${failed} item(s) failed to sync.` : null;
     emit({
       state: 'online',
       source: 'cloud',
       authRequired: false,
       pendingCount: remaining,
       lastSyncedAt: new Date().toISOString(),
-      lastError: failed > 0 ? `${failed} item(s) need attention.` : null,
+      lastError: queueErr,
     });
-    return { synced, failed, offline: false };
+    return { synced, failed, offline: false, lastError: queueErr };
   } finally {
     isSyncRunning = false;
   }

@@ -583,10 +583,10 @@ export async function syncAssignmentsDelta(options: {
   classId?: number | null;
   studentId?: number | null;
   forceFull?: boolean;
-}): Promise<{ online: boolean; updatedCount: number; syncedAt: string; authRequired?: boolean; error?: string }> {
+}): Promise<{ online: boolean; offline?: boolean; updatedCount: number; syncedAt: string; authRequired?: boolean; error?: string }> {
   const syncedAt = new Date().toISOString();
   if (!canCallCloudApi()) {
-    return { online: false, updatedCount: 0, syncedAt };
+    return { online: false, offline: true, updatedCount: 0, syncedAt };
   }
 
   const session = getCurrentSession();
@@ -601,9 +601,11 @@ export async function syncAssignmentsDelta(options: {
   const subSince = options.forceFull ? '' : readCursor('sub', scope);
 
   const asgParams = new URLSearchParams();
+  if (options.schoolId) asgParams.set('schoolId', options.schoolId);
   if (asgSince) asgParams.set('since', asgSince);
 
   const subParams = new URLSearchParams();
+  if (options.schoolId) subParams.set('schoolId', options.schoolId);
   if (isParent && options.studentId) subParams.set('studentId', String(options.studentId));
   if (subSince) subParams.set('since', subSince);
 
@@ -619,16 +621,17 @@ export async function syncAssignmentsDelta(options: {
   ]);
 
   if (asgRes.status === 401 || subRes.status === 401) {
-    return { online: false, updatedCount: 0, syncedAt, authRequired: true };
+    return { online: false, offline: false, updatedCount: 0, syncedAt, authRequired: true };
   }
 
   if (asgRes.offline || subRes.offline) {
-    return { online: false, updatedCount: 0, syncedAt, error: asgRes.error || subRes.error };
+    return { online: false, offline: true, updatedCount: 0, syncedAt };
   }
 
   if (!asgRes.ok || !subRes.ok) {
     return {
       online: false,
+      offline: false,
       updatedCount: 0,
       syncedAt,
       error: asgRes.error || subRes.error || 'Failed to sync assignments from cloud.',
