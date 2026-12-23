@@ -700,36 +700,55 @@ export function startAutoSync(): () => void {
     }
   };
 
+  let recoveryTimer: ReturnType<typeof setInterval> | null = null;
+
+  const confirmAndHandleConnectivity = async (forceFull = false) => {
+    const health = await getApiHealthStatus();
+    if (health.offline) {
+      emit({
+        state: health.noBackend ? 'online' : 'offline',
+        source: 'local',
+        noBackend: !!health.noBackend,
+      });
+      return;
+    }
+    // Server IS reachable — stay online and sync immediately if we had drifted offline
+    if (currentState.state === 'offline' || forceFull) {
+      await runSyncCycle(true);
+    } else if (!currentState.authRequired) {
+      emit({
+        state: 'online',
+        source: 'cloud',
+        noBackend: false,
+        lastError: health.ok ? currentState.accessRevokedWarning || null : health.detail || null,
+      });
+    }
+  };
+
   const handleOnline = () => {
     void runSyncCycle(true);
   };
   const handleOffline = () => {
-    emit({ state: 'offline', source: 'local', noBackend: false, lastError: null });
+    // Do NOT trust navigator.onLine / browser 'offline' events alone (frequent false positives
+    // during Wi-Fi <-> mobile data handoffs). Confirm against GET /api/health first.
+    void confirmAndHandleConnectivity(false);
   };
   const handleVisibility = () => {
     // Stop polling when hidden; sync at once on return
     if (document.visibilityState === 'visible') {
-      void runSyncCycle(false);
+      void runSyncCycle(currentState.state === 'offline');
     }
   };
   const handleFocus = () => {
-    void runSyncCycle(false);
+    void runSyncCycle(currentState.state === 'offline');
   };
   const handlePageShow = () => {
     void runSyncCycle(true);
   };
 
-  // Recheck health/connectivity on any failed network request
+  // Recheck health/connectivity on any failed network request (never flip offline from one error)
   const unsubNetFail = onApiNetworkFailure(() => {
-    void getApiHealthStatus().then((h) => {
-      if (h.offline) {
-        emit({
-          state: h.noBackend ? 'online' : 'offline',
-          source: 'local',
-          noBackend: !!h.noBackend,
-        });
-      }
-    });
+    void confirmAndHandleConnectivity(false);
   });
 
   window.addEventListener('online', handleOnline);
@@ -750,6 +769,14 @@ export function startAutoSync(): () => void {
     }
   }, 20000);
 
+  // Fast reconnect watchdog: ONLY active while state is 'offline' so any restored
+  // Wi-Fi or mobile data connection snaps immediately back to live D1 mode.
+  recoveryTimer = setInterval(() => {
+    if (currentState.state !== 'offline') return;
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+    void confirmAndHandleConnectivity(true);
+  }, 4000);
+
   return () => {
     window.removeEventListener('online', handleOnline);
     window.removeEventListener('offline', handleOffline);
@@ -758,7 +785,9 @@ export function startAutoSync(): () => void {
     document.removeEventListener('visibilitychange', handleVisibility);
     unsubNetFail();
     if (syncTimer) clearInterval(syncTimer);
+    if (recoveryTimer) clearInterval(recoveryTimer);
     syncTimer = null;
+    recoveryTimer = null;
     started = false;
   };
 }

@@ -130,7 +130,7 @@ export function restoreOnlineSession(): Promise<RestoreSessionResult> {
     try {
       const res = await apiFetch<{ user: RestoredCloudUser }>(
         `/api/auth/me?_t=${Date.now()}`,
-        { timeoutMs: 4000 }
+        { timeoutMs: 8000 }
       );
 
       if (res.ok && res.data?.user) {
@@ -217,7 +217,8 @@ export async function apiFetch<T = Record<string, unknown>>(
 
     const contentType = (response.headers.get('content-type') || '').toLowerCase();
 
-    // Non-JSON responses: 500 must NEVER be treated as offline
+    // Non-JSON responses: any real HTTP response proves the network is connected.
+    // A 500 must NEVER be treated as offline.
     if (!contentType.includes('application/json')) {
       if (response.status >= 500 && response.status !== 502 && response.status !== 503 && response.status !== 504) {
         return {
@@ -228,19 +229,19 @@ export async function apiFetch<T = Record<string, unknown>>(
           error: `Server returned error (${response.status}).`,
         };
       }
-      const browserOnline = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
-      const isStaticHostFallback = browserOnline && response.status > 0 && response.status < 500;
+      const isStaticHostFallback = response.status > 0 && response.status < 500;
       if (!isStaticHostFallback && !path.startsWith('/api/health')) {
         notifyNetworkFailure(response.status);
       }
       return {
         ok: false,
-        offline: true,
+        offline: !isStaticHostFallback && response.status === 0,
+        serverError: !isStaticHostFallback && response.status >= 500,
         noBackend: isStaticHostFallback,
         status: response.status,
         error: isStaticHostFallback
           ? 'This URL is serving only the web interface without the Cloudflare Worker API.'
-          : 'Cloud API endpoint unavailable.',
+          : 'Cloud API temporarily returned an invalid response.',
       };
     }
 
@@ -269,16 +270,18 @@ export async function apiFetch<T = Record<string, unknown>>(
       ]);
       const isConfigError = !!payload.code && configErrorCodes.has(payload.code);
 
-      // Gateway unreachable (502/503/504 non-config) -> network/offline probe
+      // Gateway 502/503/504 (non-config): the server edge IS reachable, so treat as a
+      // transient server error and trigger a re-probe rather than trapping the app offline.
       if (!isConfigError && (response.status === 502 || response.status === 503 || response.status === 504)) {
         if (!path.startsWith('/api/health')) {
           notifyNetworkFailure(response.status);
         }
         return {
           ok: false,
-          offline: true,
+          offline: false,
+          serverError: true,
           status: response.status,
-          error: payload.error || 'Cloud service temporarily unreachable.',
+          error: payload.error || 'Cloud service temporarily busy. Retrying...',
         };
       }
 
@@ -323,16 +326,15 @@ export interface ApiHealthStatus {
   detail?: string;
 }
 
-/**
- * Startup & connectivity probe: GET /api/health with cache: 'no-store' and strict 4s timeout.
- */
-export async function getApiHealthStatus(): Promise<ApiHealthStatus> {
+let inFlightHealthPromise: Promise<ApiHealthStatus> | null = null;
+
+async function runSingleHealthProbe(timeoutMs: number): Promise<ApiHealthStatus> {
   const res = await apiFetch<{
     status?: string;
     error?: string;
     missingTables?: string[];
     missingColumns?: string[];
-  }>(`/api/health?_t=${Date.now()}`, { skipAuth: true, timeoutMs: 4000 });
+  }>(`/api/health?_t=${Date.now()}`, { skipAuth: true, timeoutMs });
 
   if (res.noBackend) {
     return {
@@ -373,6 +375,33 @@ export async function getApiHealthStatus(): Promise<ApiHealthStatus> {
     };
   }
   return { reachable: true, ok: true, offline: false, status: 'ok' };
+}
+
+/**
+ * Startup & connectivity probe: GET /api/health with cache: 'no-store'.
+ * Deduplicates concurrent probes and retries once with backoff before declaring offline,
+ * preventing false offline flashes on active Wi-Fi or mobile data.
+ */
+export function getApiHealthStatus(): Promise<ApiHealthStatus> {
+  if (inFlightHealthPromise) {
+    return inFlightHealthPromise;
+  }
+
+  inFlightHealthPromise = (async (): Promise<ApiHealthStatus> => {
+    try {
+      const first = await runSingleHealthProbe(5000);
+      if (!first.offline || first.noBackend) {
+        return first;
+      }
+      // Transient timeout / Wi-Fi-to-mobile handoff check: retry once before declaring offline
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      return await runSingleHealthProbe(8000);
+    } finally {
+      inFlightHealthPromise = null;
+    }
+  })();
+
+  return inFlightHealthPromise;
 }
 
 export async function checkApiHealth(): Promise<boolean> {

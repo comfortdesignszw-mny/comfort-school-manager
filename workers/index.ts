@@ -401,10 +401,14 @@ const REQUIRED_COLUMNS: Record<string, Array<{ name: string; ddl: string }>> = {
 };
 
 async function getMissingColumns(db: D1Database): Promise<string[]> {
+  const entries = Object.entries(REQUIRED_COLUMNS);
+  const infos = await Promise.all(
+    entries.map(([table]) => db.prepare(`PRAGMA table_info(${table})`).all<{ name: string }>())
+  );
   const missing: string[] = [];
-  for (const [table, cols] of Object.entries(REQUIRED_COLUMNS)) {
-    const info = await db.prepare(`PRAGMA table_info(${table})`).all<{ name: string }>();
-    const existing = new Set((info.results || []).map((c) => c.name.toLowerCase()));
+  for (let i = 0; i < entries.length; i++) {
+    const [table, cols] = entries[i];
+    const existing = new Set((infos[i]?.results || []).map((c) => c.name.toLowerCase()));
     if (existing.size === 0) continue;
     for (const col of cols) {
       if (!existing.has(col.name.toLowerCase())) {
@@ -598,6 +602,13 @@ async function upgradeLegacyAssignmentsTablesIfNeeded(db: D1Database): Promise<v
 }
 
 let schemaReady = false;
+let cachedHealthMeta: {
+  ready: boolean;
+  missingTables: string[];
+  missingColumns: string[];
+  checkedAt: number;
+} | null = null;
+const HEALTH_SCHEMA_CACHE_MS = 60_000;
 
 async function ensureCoreSchema(db: D1Database): Promise<void> {
   if (schemaReady) return;
@@ -959,6 +970,12 @@ async function ensureCoreSchema(db: D1Database): Promise<void> {
 
   const remainingMissing = await getMissingColumns(db);
   schemaReady = remainingMissing.length === 0;
+  cachedHealthMeta = {
+    ready: schemaReady,
+    missingTables: [],
+    missingColumns: remainingMissing,
+    checkedAt: Date.now(),
+  };
 }
 
 function classifyServerError(err: unknown): { status: number; error: string; code: string } {
@@ -966,6 +983,7 @@ function classifyServerError(err: unknown): { status: number; error: string; cod
 
   if (/no such table:\s*([a-zA-Z0-9_]+)/i.test(msg)) {
     schemaReady = false;
+    cachedHealthMeta = null;
     const match = msg.match(/no such table:\s*([a-zA-Z0-9_]+)/i);
     return {
       status: 503,
@@ -976,6 +994,7 @@ function classifyServerError(err: unknown): { status: number; error: string; cod
 
   if (/no such column:\s*([a-zA-Z0-9_.]+)/i.test(msg)) {
     schemaReady = false;
+    cachedHealthMeta = null;
     const match = msg.match(/no such column:\s*([a-zA-Z0-9_.]+)/i);
     return {
       status: 503,
@@ -986,6 +1005,7 @@ function classifyServerError(err: unknown): { status: number; error: string; cod
 
   if (/NOT NULL constraint failed:\s*([a-zA-Z0-9_.]+)/i.test(msg)) {
     schemaReady = false;
+    cachedHealthMeta = null;
     const match = msg.match(/NOT NULL constraint failed:\s*([a-zA-Z0-9_.]+)/i);
     return {
       status: 503,
@@ -1709,19 +1729,28 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
       // -------------------------------------------------------------
       if (url.pathname === "/api/health" && request.method === "GET") {
         const row = await env.DB.prepare("SELECT 1 AS ok").first();
-        const { results } = await env.DB.prepare(
-          `SELECT name FROM sqlite_master WHERE type = 'table'`
-        ).all<{ name: string }>();
-        const existing = new Set((results || []).map((t) => t.name));
-        const missingTables = CORE_AUTH_TABLES.filter((t) => !existing.has(t));
-        const missingColumns = await getMissingColumns(env.DB);
-        const ready = missingTables.length === 0 && missingColumns.length === 0;
+        const nowMs = Date.now();
+        if (!cachedHealthMeta || !schemaReady || nowMs - cachedHealthMeta.checkedAt > HEALTH_SCHEMA_CACHE_MS) {
+          const [{ results }, missingColumns] = await Promise.all([
+            env.DB.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all<{ name: string }>(),
+            getMissingColumns(env.DB),
+          ]);
+          const existing = new Set((results || []).map((t) => t.name));
+          const missingTables = CORE_AUTH_TABLES.filter((t) => !existing.has(t));
+          const ready = missingTables.length === 0 && missingColumns.length === 0;
+          cachedHealthMeta = {
+            ready,
+            missingTables,
+            missingColumns,
+            checkedAt: nowMs,
+          };
+        }
         return noStoreJson({
-          status: ready ? "ok" : "degraded",
+          status: cachedHealthMeta.ready ? "ok" : "degraded",
           db: row,
-          schemaReady: ready,
-          missingTables,
-          missingColumns,
+          schemaReady: cachedHealthMeta.ready,
+          missingTables: cachedHealthMeta.missingTables,
+          missingColumns: cachedHealthMeta.missingColumns,
         });
       }
 

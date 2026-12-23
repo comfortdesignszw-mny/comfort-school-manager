@@ -31,7 +31,7 @@ import {
 } from '../utils/grading';
 import { pullCloudTruth } from '../services/cloudSyncService';
 import { startLiveAssignmentSync } from '../services/assignmentSyncService';
-import { enqueueSyncAction, subscribeSyncStatus, syncPendingQueue } from '../services/syncService';
+import { enqueueSyncAction, getSyncStatus, subscribeSyncStatus, syncPendingQueue } from '../services/syncService';
 import { getR2FileUrl, queueOrUploadFile } from '../services/r2FileService';
 import {
   buildFeeReceiptHtml,
@@ -92,6 +92,8 @@ export default function ParentPortal() {
         setSyncStatus((prev) => ({ ...prev, online: false, noBackend: true, syncing: false, authRequired: false }));
       } else if (globalSync.state === 'offline') {
         setSyncStatus((prev) => ({ ...prev, online: false, offline: true, syncing: false }));
+      } else if (globalSync.state === 'syncing') {
+        setSyncStatus((prev) => ({ ...prev, syncing: true }));
       } else if (globalSync.state === 'online') {
         setSyncStatus((prev) => ({
           ...prev,
@@ -132,15 +134,21 @@ export default function ParentPortal() {
       studentId: currentChild?.id,
       intervalMs: 20000,
       onSync: (res) => {
-        setSyncStatus((prev) => ({
-          online: res.online,
-          offline: res.offline,
-          noBackend: res.noBackend,
-          syncing: false,
-          lastSyncedAt: res.online ? res.syncedAt : prev.lastSyncedAt,
-          authRequired: res.authRequired,
-          error: res.error,
-        }));
+        setSyncStatus((prev) => {
+          const globalOffline = getSyncStatus().state === 'offline';
+          if (res.offline && !globalOffline) {
+            return { ...prev, syncing: false };
+          }
+          return {
+            online: res.online,
+            offline: res.offline,
+            noBackend: res.noBackend,
+            syncing: false,
+            lastSyncedAt: res.online ? res.syncedAt : prev.lastSyncedAt,
+            authRequired: res.authRequired,
+            error: res.error,
+          };
+        });
       },
     });
   }, [activeSchoolId, currentChild?.schoolData?.classId, currentChild?.id]);

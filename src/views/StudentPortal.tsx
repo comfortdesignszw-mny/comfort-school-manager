@@ -34,7 +34,7 @@ import {
 } from '../services/assignmentSyncService';
 import { pullCloudTruth } from '../services/cloudSyncService';
 import { useCloudSettings } from '../hooks/useCloudSettings';
-import { subscribeSyncStatus } from '../services/syncService';
+import { getSyncStatus, subscribeSyncStatus } from '../services/syncService';
 import { getR2FileUrl, queueOrUploadFile } from '../services/r2FileService';
 
 export default function StudentPortal() {
@@ -217,6 +217,11 @@ export default function StudentPortal() {
           syncing: false,
           error: undefined,
         }));
+      } else if (globalSync.state === 'syncing') {
+        setSyncStatus((prev) => ({
+          ...prev,
+          syncing: true,
+        }));
       } else if (globalSync.state === 'online') {
         setSyncStatus((prev) => ({
           ...prev,
@@ -240,15 +245,22 @@ export default function StudentPortal() {
       studentId: student?.id,
       intervalMs: 20000,
       onSync: (res) => {
-        setSyncStatus((prev) => ({
-          online: res.online,
-          offline: res.offline,
-          noBackend: res.noBackend,
-          syncing: prev.syncing && !student ? prev.syncing : false,
-          lastSyncedAt: res.online ? res.syncedAt : prev.lastSyncedAt,
-          error: res.error,
-          authRequired: res.authRequired,
-        }));
+        setSyncStatus((prev) => {
+          const globalOffline = getSyncStatus().state === 'offline';
+          // Do not flash Offline Cache on a single transient pull timeout while global D1 is online
+          if (res.offline && !globalOffline) {
+            return { ...prev, syncing: false };
+          }
+          return {
+            online: res.online,
+            offline: res.offline,
+            noBackend: res.noBackend,
+            syncing: prev.syncing && !student ? prev.syncing : false,
+            lastSyncedAt: res.online ? res.syncedAt : prev.lastSyncedAt,
+            error: res.error,
+            authRequired: res.authRequired,
+          };
+        });
       },
     });
     return stop;

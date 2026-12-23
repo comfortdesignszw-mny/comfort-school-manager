@@ -220,12 +220,25 @@ export default function App() {
         lastSyncedAt: result.syncedAt,
       });
     } else if (result.offline) {
-      setSyncStatusPatch({
-        state: 'offline',
-        source: 'local',
-        noBackend: false,
-        authRequired: false,
-        lastError: null,
+      // Never flip to Offline Cache from a single failed pull request — confirm via /api/health first
+      void getApiHealthStatus().then((health) => {
+        if (health.offline) {
+          setSyncStatusPatch({
+            state: health.noBackend ? 'online' : 'offline',
+            source: 'local',
+            noBackend: !!health.noBackend,
+            authRequired: false,
+            lastError: null,
+          });
+        } else {
+          setSyncStatusPatch({
+            state: 'online',
+            source: 'cloud',
+            noBackend: false,
+            authRequired: false,
+            lastError: health.ok ? null : health.detail || 'Cloud database needs attention.',
+          });
+        }
       });
     } else {
       if (result.error) setSyncErrorDismissed(false);
@@ -397,6 +410,13 @@ export default function App() {
             noBackend: false,
             authRequired: true,
             lastError: 'Cloud session needed — verify login once to sync live D1 data.',
+          });
+        } else if (restored.status === 'server-error') {
+          setSyncStatusPatch({
+            state: 'online',
+            source: 'cloud',
+            noBackend: false,
+            lastError: restored.error || 'Cloud database reported server error.',
           });
         } else {
           setSyncStatusPatch({

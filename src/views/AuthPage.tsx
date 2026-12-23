@@ -136,7 +136,7 @@ export default function AuthPage({
     const timer = setInterval(probe, 5000);
     const onFocus = () => probe();
     const onOnline = () => probe();
-    const onOffline = () => setConnectionState('offline');
+    const onOffline = () => probe();
     const onVis = () => {
       if (document.visibilityState === 'visible') probe();
     };

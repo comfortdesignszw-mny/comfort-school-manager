@@ -43,6 +43,7 @@ import {
   syncAssignmentsDelta,
 } from '../services/assignmentSyncService';
 import { getR2FileUrl, queueOrUploadFile } from '../services/r2FileService';
+import { getSyncStatus } from '../services/syncService';
 
 export default function Assignments() {
   const session = getCurrentSession();
@@ -167,14 +168,20 @@ export default function Assignments() {
       classId: activeClassId,
       intervalMs: 20000,
       onSync: (res) => {
-        setSyncStatus({
-          online: res.online,
-          offline: res.offline,
-          noBackend: res.noBackend,
-          authRequired: res.authRequired,
-          error: res.error,
-          syncing: false,
-          lastSyncedAt: res.syncedAt,
+        setSyncStatus((prev) => {
+          const globalOffline = getSyncStatus().state === 'offline';
+          if (res.offline && !globalOffline) {
+            return { ...prev, syncing: false };
+          }
+          return {
+            online: res.online,
+            offline: res.offline,
+            noBackend: res.noBackend,
+            authRequired: res.authRequired,
+            error: res.error,
+            syncing: false,
+            lastSyncedAt: res.syncedAt,
+          };
         });
       },
     });
