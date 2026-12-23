@@ -3,6 +3,7 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { db, getCurrentSession, getSettings } from '../db';
 import { Plus, X, Trash2, Edit2, BookOpen, User, BarChart2, Award, UserPlus, Clock, Lock, Calendar, Users, CheckCircle2 } from 'lucide-react';
 import type { Class, Student, TimetableSlot, UserAccount } from '../types';
+import { flushPendingCloudMutations } from '../services/cloudSyncService';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, ResponsiveContainer } from 'recharts';
 import Tooltip from '../components/Tooltip';
 
@@ -362,6 +363,7 @@ export default function Classes() {
     const id = pendingDeleteClassId;
     setPendingDeleteClassId(null);
     await db.classes.delete(id);
+    void flushPendingCloudMutations();
     if (selectedClassId === id) setSelectedClassId(null);
   };
 
@@ -1136,6 +1138,8 @@ function ClassModal({ classToEdit, onClose, systemMode, availableTeachers }: Cla
       actorId: session?.userId || 'system',
       actorName: session?.fullName || 'Admin',
     });
+
+    void flushPendingCloudMutations();
 
     onClose();
   };
