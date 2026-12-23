@@ -18,7 +18,7 @@ import SchoolWebsite from './views/SchoolWebsite';
 import AuthPage from './views/AuthPage';
 import LockScreen from './components/LockScreen';
 import GlobalSearch from './components/GlobalSearch';
-import { seedInitialData, getCurrentSession, setCurrentSession } from './db';
+import { seedInitialData, autoLinkStudentAccounts, getCurrentSession, setCurrentSession } from './db';
 import type { UserSession } from './types';
 import LegalModal from './components/LegalModal';
 import { apiFetch, getOnlineToken, setOnlineToken } from './services/apiClient';
@@ -116,7 +116,9 @@ export default function App() {
   const [syncStatus, setSyncStatus] = useState<SyncStatusState>(() => getSyncStatus());
 
   useEffect(() => {
-    seedInitialData().catch(console.error);
+    seedInitialData()
+      .then(() => autoLinkStudentAccounts(getCurrentSession()?.schoolId))
+      .catch(console.error);
     const stopSync = startAutoSync();
     const unsubscribe = subscribeSyncStatus(setSyncStatus);
     return () => {

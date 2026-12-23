@@ -1,16 +1,296 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { db } from '../db';
-import { Search, Plus, X, Upload, Trash2, Edit2, Share2, Download, Users, CheckSquare, CreditCard, UserX, Image as ImageIcon } from 'lucide-react';
-import type { Student, Guardian } from '../types';
-import { getSettings } from '../db';
+import { db, autoLinkStudentAccounts, getCurrentSession, getSettings } from '../db';
+import {
+  Search,
+  Plus,
+  X,
+  Upload,
+  Trash2,
+  Edit2,
+  Share2,
+  Download,
+  Users,
+  CheckSquare,
+  CreditCard,
+  UserX,
+  Image as ImageIcon,
+  KeyRound,
+  UserCheck,
+  RefreshCw,
+  Copy,
+  CheckCircle2,
+  Link2,
+  Unlink,
+} from 'lucide-react';
+import type { Student, Guardian, UserAccount, UserRole } from '../types';
 import { downloadPDF, downloadElementAsPDF, downloadElementAsImage } from '../utils/pdf';
-import Tooltip from '../components/Tooltip';
 import AttendanceTracker from './AttendanceTracker';
 import StudentIDCard from '../components/StudentIDCard';
+import { apiFetch, getOnlineToken } from '../services/apiClient';
+import { enqueueSyncAction } from '../services/syncService';
+import { hashSecret } from '../utils/authCrypto';
+
+const ALLOWED_ADMIN_ROLES = new Set<UserRole>(['TenantAdmin', 'HeadTeacher', 'PlatformOwner']);
+
+const WEAK_PINS = new Set([
+  '000000', '111111', '222222', '333333', '444444', '555555',
+  '666666', '777777', '888888', '999999', '123456', '654321',
+]);
+
+function generateSixDigitPin(): string {
+  const buf = new Uint32Array(1);
+  crypto.getRandomValues(buf);
+  const candidate = String(100000 + (buf[0] % 900000));
+  if (WEAK_PINS.has(candidate)) return generateSixDigitPin();
+  return candidate;
+}
+
+function suggestStudentUsername(fullName: string, existingUsers: UserAccount[]): string {
+  const cleaned = (fullName || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+
+  let base = 'student';
+  if (cleaned.length === 1) {
+    base = cleaned[0];
+  } else if (cleaned.length >= 2) {
+    base = `${cleaned[0][0]}${cleaned[cleaned.length - 1]}`;
+  }
+  if (base.length < 3) base = `${base}stu`;
+
+  const taken = new Set(existingUsers.map((u) => u.username.toLowerCase()));
+  if (!taken.has(base)) return base;
+  let counter = 2;
+  while (taken.has(`${base}${counter}`)) counter += 1;
+  return `${base}${counter}`;
+}
+
+interface IssuedStudentCreds {
+  fullName: string;
+  username: string;
+  schoolCode: string;
+  pin: string;
+  isReset?: boolean;
+  offlineSaved?: boolean;
+}
+
+async function createLoginForStudent(params: {
+  studentId: number;
+  fullName: string;
+  username: string;
+  tempPin: string;
+  schoolId: string;
+  actorId: string;
+  actorName: string;
+}): Promise<{ ok: boolean; creds?: IssuedStudentCreds; error?: string }> {
+  const normalizedUsername = params.username.trim().toLowerCase().replace(/\s+/g, '');
+  if (!params.fullName.trim()) {
+    return { ok: false, error: 'Student full name is required.' };
+  }
+  if (normalizedUsername.length < 3) {
+    return { ok: false, error: 'Username must be at least 3 characters with no spaces.' };
+  }
+  if (!/^\d{6}$/.test(params.tempPin)) {
+    return { ok: false, error: 'Temporary PIN must be exactly 6 digits (0–9).' };
+  }
+  if (WEAK_PINS.has(params.tempPin)) {
+    return { ok: false, error: 'That 6-digit PIN is too easy to guess. Click Generate for a safer PIN.' };
+  }
+
+  const allUsers = await db.users.toArray();
+  const duplicate = allUsers.find(
+    (u) =>
+      u.username.toLowerCase() === normalizedUsername &&
+      (u.schoolId || 'comfort-academy').toLowerCase() === params.schoolId.toLowerCase()
+  );
+  if (duplicate) {
+    return {
+      ok: false,
+      error: `Username "${normalizedUsername}" is already taken in this school. Choose another username or switch to "Link Existing User".`,
+    };
+  }
+
+  const newId = `usr-${crypto.randomUUID ? crypto.randomUUID() : Date.now()}`;
+  const apiPayload = {
+    id: newId,
+    schoolId: params.schoolId,
+    fullName: params.fullName.trim(),
+    username: normalizedUsername,
+    role: 'Student' as UserRole,
+    tempPin: params.tempPin,
+  };
+
+  let offlineSaved = false;
+  if (getOnlineToken()) {
+    const res = await apiFetch('/api/users', {
+      method: 'POST',
+      body: apiPayload,
+    });
+    if (!res.ok && !res.offline) {
+      return { ok: false, error: res.error || 'Could not create student user account on the server.' };
+    }
+    offlineSaved = res.offline;
+  } else {
+    offlineSaved = true;
+  }
+
+  const hashedPin = await hashSecret(params.tempPin);
+  const newUser: UserAccount = {
+    id: newId,
+    schoolId: params.schoolId,
+    username: normalizedUsername,
+    pinHash: hashedPin,
+    mustChangePin: true,
+    role: 'Student',
+    fullName: params.fullName.trim(),
+    linkedStudentIds: [params.studentId],
+  };
+
+  await db.transaction('rw', [db.users, db.students, db.auditLogs], async () => {
+    await db.users.put(newUser);
+    await db.students.update(params.studentId, {
+      userId: newId,
+      username: normalizedUsername,
+      schoolId: params.schoolId,
+      updatedAt: new Date().toISOString(),
+    });
+    await db.auditLogs.add({
+      timestamp: new Date().toISOString(),
+      actorId: params.actorId,
+      actorName: params.actorName,
+      schoolId: params.schoolId,
+      action: 'STUDENT_LOGIN_CREATED',
+      details: `Created Student login "@${normalizedUsername}" for "${params.fullName.trim()}".${offlineSaved ? ' Queued for D1 sync.' : ' Synced to D1.'}`,
+    });
+  });
+
+  if (offlineSaved) {
+    await enqueueSyncAction('create_user', apiPayload, params.schoolId);
+  }
+
+  return {
+    ok: true,
+    creds: {
+      fullName: newUser.fullName,
+      username: newUser.username,
+      schoolCode: params.schoolId,
+      pin: params.tempPin,
+      isReset: false,
+      offlineSaved,
+    },
+  };
+}
+
+async function linkExistingUserToStudent(params: {
+  studentId: number;
+  studentFullName: string;
+  user: UserAccount;
+  schoolId: string;
+  actorId: string;
+  actorName: string;
+}): Promise<void> {
+  const now = new Date().toISOString();
+  await db.transaction('rw', [db.users, db.students, db.auditLogs], async () => {
+    // Clear any previous student record pointing to this userId
+    const allStudents = await db.students.toArray();
+    for (const s of allStudents) {
+      if (s.id !== undefined && s.id !== params.studentId && s.userId === params.user.id) {
+        await db.students.update(s.id, { userId: undefined, username: undefined, updatedAt: now });
+      }
+    }
+    // Clear any previous user pointing exclusively to this student
+    const allUsers = await db.users.toArray();
+    for (const u of allUsers) {
+      if (u.id !== params.user.id && u.role === 'Student' && u.linkedStudentIds?.includes(params.studentId)) {
+        await db.users.update(u.id, {
+          linkedStudentIds: u.linkedStudentIds.filter((id) => id !== params.studentId),
+        });
+      }
+    }
+
+    await db.users.update(params.user.id, {
+      linkedStudentIds: [params.studentId],
+      fullName: params.studentFullName,
+      schoolId: params.user.schoolId || params.schoolId,
+    });
+    await db.students.update(params.studentId, {
+      userId: params.user.id,
+      username: params.user.username,
+      schoolId: params.schoolId,
+      updatedAt: now,
+    });
+    await db.auditLogs.add({
+      timestamp: now,
+      actorId: params.actorId,
+      actorName: params.actorName,
+      schoolId: params.schoolId,
+      action: 'STUDENT_ACCOUNT_LINKED',
+      details: `Linked student "${params.studentFullName}" with existing Student user "@${params.user.username}".`,
+    });
+  });
+}
+
+async function resetPinForStudent(params: {
+  student: Student;
+  user: UserAccount;
+  schoolId: string;
+  actorId: string;
+  actorName: string;
+}): Promise<{ ok: boolean; creds?: IssuedStudentCreds; error?: string }> {
+  const newPin = generateSixDigitPin();
+  let offlineSaved = false;
+
+  if (getOnlineToken()) {
+    const res = await apiFetch(`/api/users/${encodeURIComponent(params.user.id)}/reset-pin`, {
+      method: 'POST',
+      body: { newPin },
+    });
+    if (!res.ok && !res.offline) {
+      return { ok: false, error: res.error || 'Could not reset student PIN on the server.' };
+    }
+    offlineSaved = res.offline;
+  } else {
+    offlineSaved = true;
+  }
+
+  const pinHash = await hashSecret(newPin);
+  await db.users.update(params.user.id, { pinHash, mustChangePin: true });
+  await db.auditLogs.add({
+    timestamp: new Date().toISOString(),
+    actorId: params.actorId,
+    actorName: params.actorName,
+    schoolId: params.schoolId,
+    action: 'STUDENT_PIN_RESET',
+    details: `Reset 6-digit PIN for student "${params.student.fullName}" (@${params.user.username}).${offlineSaved ? ' Queued for D1 sync.' : ' Synced to D1.'}`,
+  });
+
+  if (offlineSaved) {
+    await enqueueSyncAction('reset_pin', { userId: params.user.id, newPin }, params.user.schoolId || params.schoolId);
+  }
+
+  return {
+    ok: true,
+    creds: {
+      fullName: params.student.fullName,
+      username: params.user.username,
+      schoolCode: params.user.schoolId || params.schoolId,
+      pin: newPin,
+      isReset: true,
+      offlineSaved,
+    },
+  };
+}
 
 export default function Students() {
-  const settings = getSettings();
+  const session = getCurrentSession();
+  const activeSchoolId = session?.schoolId || 'comfort-academy';
+  const settings = getSettings(activeSchoolId);
+  const canManageLogins = !!session?.role && ALLOWED_ADMIN_ROLES.has(session.role);
+
   const [activeTab, setActiveTab] = useState<'directory' | 'attendance'>('directory');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedStudent, setSelectedStudent] = useState<Student | null>(null);
@@ -18,20 +298,85 @@ export default function Students() {
   const [editingStudent, setEditingStudent] = useState<Student | null>(null);
   const [selectedStudentIds, setSelectedStudentIds] = useState<Set<number>>(new Set());
   const [previewStudentId, setPreviewStudentId] = useState<number | null>(null);
+  const [loginModalStudent, setLoginModalStudent] = useState<Student | null>(null);
+  const [issuedCreds, setIssuedCreds] = useState<IssuedStudentCreds | null>(null);
+  const [actionError, setActionError] = useState('');
 
-  // Example subset fetch - usually you'd filter in query but dexie makes full text search a bit manual
+  useEffect(() => {
+    void autoLinkStudentAccounts(activeSchoolId);
+  }, [activeSchoolId]);
+
   const students = useLiveQuery(
     async () => {
-      const all = await db.students.reverse().toArray();
+      const all = (await db.students.reverse().toArray()).filter(
+        (s) => !s.schoolId || s.schoolId === activeSchoolId
+      );
       if (!searchQuery) return all;
       const lowerQ = searchQuery.toLowerCase();
-      return all.filter(s => 
-        s.fullName.toLowerCase().includes(lowerQ) || 
-        s.nationalId.toLowerCase().includes(lowerQ)
+      return all.filter(
+        (s) =>
+          s.fullName.toLowerCase().includes(lowerQ) ||
+          s.nationalId.toLowerCase().includes(lowerQ) ||
+          (s.username || '').toLowerCase().includes(lowerQ)
       );
     },
-    [searchQuery]
+    [searchQuery, activeSchoolId]
   );
+
+  const classes = useLiveQuery(
+    async () => {
+      const all = await db.classes.toArray();
+      return all.filter((c) => !c.schoolId || c.schoolId === activeSchoolId);
+    },
+    [activeSchoolId]
+  ) || [];
+
+  const allSchoolUsers = useLiveQuery(
+    async () => {
+      const all = await db.users.toArray();
+      return all.filter((u) => !u.schoolId || u.schoolId === activeSchoolId);
+    },
+    [activeSchoolId]
+  ) || [];
+
+  const classMap = useMemo(() => {
+    const map = new Map<number, string>();
+    classes.forEach((c) => {
+      if (c.id !== undefined) map.set(c.id, c.name);
+    });
+    return map;
+  }, [classes]);
+
+  const findLinkedUser = (student: Student): UserAccount | undefined => {
+    if (student.userId) {
+      const byId = allSchoolUsers.find((u) => u.id === student.userId);
+      if (byId) return byId;
+    }
+    if (student.id !== undefined) {
+      const byLink = allSchoolUsers.find(
+        (u) => u.role === 'Student' && u.linkedStudentIds?.includes(student.id!)
+      );
+      if (byLink) return byLink;
+    }
+    return undefined;
+  };
+
+  const handleQuickResetPin = async (student: Student, user: UserAccount) => {
+    if (!session) return;
+    setActionError('');
+    const result = await resetPinForStudent({
+      student,
+      user,
+      schoolId: activeSchoolId,
+      actorId: session.userId || 'admin',
+      actorName: session.fullName || 'Administrator',
+    });
+    if (result.ok && result.creds) {
+      setIssuedCreds(result.creds);
+    } else {
+      setActionError(result.error || 'Could not reset student PIN.');
+    }
+  };
 
   const toggleSelectAll = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.checked) {
@@ -426,6 +771,15 @@ export default function Students() {
               )}
             </div>
             
+            {actionError && (
+              <div className="mx-4 mt-3 p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-xs font-bold text-rose-700 dark:text-rose-300 flex items-center justify-between">
+                <span>{actionError}</span>
+                <button type="button" onClick={() => setActionError('')} className="cursor-pointer">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+
             <div className="flex-1 overflow-auto">
               <table className="w-full text-left border-collapse">
                 <thead className="table-header sticky top-0">
@@ -440,14 +794,15 @@ export default function Students() {
                     </th>
                     <th className="py-3 px-4 font-semibold">Name</th>
                     <th className="py-3 px-4 font-semibold">Student ID</th>
-                    <th className="py-3 px-4 font-semibold">Gender</th>
+                    <th className="py-3 px-4 font-semibold">Class</th>
+                    <th className="py-3 px-4 font-semibold">Portal Login</th>
                     <th className="py-3 px-4 font-semibold text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100 dark:divide-cyan-900/10 text-sm">
                   {students?.length === 0 ? (
                     <tr>
-                      <td colSpan={5} className="py-16 text-center">
+                      <td colSpan={6} className="py-16 text-center">
                         <UserX className="w-16 h-16 mx-auto text-gray-300 dark:text-gray-600 mb-4" strokeWidth={1} />
                         <h3 className="text-gray-900 dark:text-gray-200 font-bold text-lg mb-1">No students registered</h3>
                         <p className="text-gray-500 dark:text-gray-400 text-sm max-w-sm mx-auto mb-4">You haven't added any students yet. Register your first student or use the CSV bulk importer in the Settings view.</p>
@@ -460,7 +815,12 @@ export default function Students() {
                       </td>
                     </tr>
                   ) : (
-                    students?.map(student => (
+                    students?.map(student => {
+                      const linkedUser = findLinkedUser(student);
+                      const clsName = student.schoolData?.classId
+                        ? classMap.get(student.schoolData.classId) || `Class #${student.schoolData.classId}`
+                        : 'Unassigned';
+                      return (
                       <tr 
                         key={student.id} 
                         onClick={() => setSelectedStudent(student)}
@@ -474,23 +834,66 @@ export default function Students() {
                             onChange={(e) => { e.stopPropagation(); toggleSelectStudent(e as any, student.id!); }}
                           />
                         </td>
-                        <td className="py-3 px-4 font-bold text-gray-950 dark:text-white">{student.fullName}</td>
-                        <td className="py-3 px-4 text-gray-600 dark:text-cyan-100/70">{student.nationalId}</td>
-                        <td className="py-3 px-4 text-gray-600 dark:text-cyan-100/70">{student.gender}</td>
-                        <td className="py-3 px-4 text-right">
-                          <button 
-                            className="p-1.5 text-gray-400 hover:text-primary dark:text-cyan-500 rounded bg-gray-100 dark:bg-slate-800 hover:bg-gray-200 dark:hover:bg-slate-700 transition-colors inline-flex"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setPreviewStudentId(student.id!);
-                            }}
-                            title="Preview ID Card"
-                          >
-                            <CreditCard className="w-4 h-4" />
-                          </button>
+                        <td className="py-3 px-4 font-bold text-gray-950 dark:text-white">
+                          <div>{student.fullName}</div>
+                          <div className="text-[11px] font-medium text-slate-400">{student.gender}</div>
+                        </td>
+                        <td className="py-3 px-4 text-gray-600 dark:text-cyan-100/70 font-mono text-xs">{student.nationalId}</td>
+                        <td className="py-3 px-4">
+                          <span className={`inline-flex px-2.5 py-0.5 rounded-full text-xs font-bold ${
+                            student.schoolData?.classId
+                              ? 'bg-primary/10 text-primary dark:bg-cyan-500/15 dark:text-cyan-300'
+                              : 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
+                          }`}>
+                            {clsName}
+                          </span>
+                        </td>
+                        <td className="py-3 px-4" onClick={e => e.stopPropagation()}>
+                          {linkedUser ? (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300 text-xs font-bold">
+                              <UserCheck className="w-3 h-3" /> @{linkedUser.username}
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300 text-xs font-bold">
+                              No Login
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 text-right" onClick={e => e.stopPropagation()}>
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            {canManageLogins && (
+                              linkedUser ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleQuickResetPin(student, linkedUser)}
+                                  className="px-2.5 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-500/30 text-[11px] font-bold inline-flex items-center gap-1 hover:bg-amber-100 cursor-pointer"
+                                  title="Reset 6-digit login PIN"
+                                >
+                                  <RefreshCw className="w-3 h-3" /> Reset PIN
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setLoginModalStudent(student)}
+                                  className="px-2.5 py-1.5 rounded-lg bg-primary text-white text-[11px] font-bold inline-flex items-center gap-1 hover:opacity-95 cursor-pointer"
+                                  title="Assign or link login credentials"
+                                >
+                                  <KeyRound className="w-3 h-3" /> Assign Login
+                                </button>
+                              )
+                            )}
+                            <button 
+                              className="p-1.5 text-gray-400 hover:text-primary dark:text-cyan-500 rounded bg-gray-100 dark:bg-slate-800 hover:bg-gray-200 dark:hover:bg-slate-700 transition-colors inline-flex cursor-pointer"
+                              onClick={() => setPreviewStudentId(student.id!)}
+                              title="Preview ID Card"
+                            >
+                              <CreditCard className="w-4 h-4" />
+                            </button>
+                          </div>
                         </td>
                       </tr>
-                    ))
+                      );
+                    })
                   )}
                 </tbody>
               </table>
@@ -498,7 +901,10 @@ export default function Students() {
           </div>
 
           {isAdding && (
-            <StudentModal onClose={() => setIsAdding(false)} />
+            <StudentModal
+              onClose={() => setIsAdding(false)}
+              onCredsIssued={(creds) => setIssuedCreds(creds)}
+            />
           )}
 
           {/* Off-screen Bulk Print Container */}
@@ -516,6 +922,28 @@ export default function Students() {
             <StudentModal 
               initialData={editingStudent} 
               onClose={() => { setEditingStudent(null); setSelectedStudent(null); }} 
+              onCredsIssued={(creds) => setIssuedCreds(creds)}
+            />
+          )}
+
+          {loginModalStudent && (
+            <StudentLoginModal
+              student={loginModalStudent}
+              schoolId={activeSchoolId}
+              existingUsers={allSchoolUsers}
+              onClose={() => setLoginModalStudent(null)}
+              onCredsIssued={(creds) => {
+                setLoginModalStudent(null);
+                setIssuedCreds(creds);
+              }}
+              onLinked={() => setLoginModalStudent(null)}
+            />
+          )}
+
+          {issuedCreds && (
+            <IssuedStudentCredsModal
+              creds={issuedCreds}
+              onClose={() => setIssuedCreds(null)}
             />
           )}
 
@@ -589,8 +1017,16 @@ export default function Students() {
           {selectedStudent && !editingStudent && (
             <StudentDetailsModal 
               student={selectedStudent} 
+              linkedUser={findLinkedUser(selectedStudent)}
+              canManageLogins={canManageLogins}
+              activeSchoolId={activeSchoolId}
               onClose={() => setSelectedStudent(null)} 
               onEdit={() => setEditingStudent(selectedStudent)}
+              onAssignLogin={() => {
+                setLoginModalStudent(selectedStudent);
+                setSelectedStudent(null);
+              }}
+              onCredsIssued={(creds) => setIssuedCreds(creds)}
             />
           )}
         </>
@@ -624,14 +1060,48 @@ const SUBJECT_OPTIONS = [
   'Visual Arts'
 ];
 
-function StudentModal({ onClose, initialData }: { onClose: () => void, initialData?: Student }) {
-  const settings = getSettings();
+function StudentModal({
+  onClose,
+  initialData,
+  onCredsIssued,
+}: {
+  onClose: () => void;
+  initialData?: Student;
+  onCredsIssued?: (creds: IssuedStudentCreds) => void;
+}) {
+  const session = getCurrentSession();
+  const activeSchoolId = initialData?.schoolId || session?.schoolId || 'comfort-academy';
+  const settings = getSettings(activeSchoolId);
+  const canManageLogins = !!session?.role && ALLOWED_ADMIN_ROLES.has(session.role);
+
   const [fullName, setFullName] = useState(initialData?.fullName || '');
   const [dob, setDob] = useState(initialData?.dob || '');
   const [gender, setGender] = useState<'Male'|'Female'|'Other'>(initialData?.gender || 'Male');
   const [nationalId, setNationalId] = useState(initialData?.nationalId || '');
   const [physicalAddress, setPhysicalAddress] = useState(initialData?.physicalAddress || '');
   const [profilePhoto, setProfilePhoto] = useState<string>(initialData?.profilePhoto || '');
+
+  // Optional portal login creation / linking during enrollment
+  const [loginMode, setLoginMode] = useState<'none' | 'create' | 'link'>('none');
+  const [loginUsername, setLoginUsername] = useState('');
+  const [usernameTouched, setUsernameTouched] = useState(false);
+  const [loginPin, setLoginPin] = useState(() => generateSixDigitPin());
+  const [selectedExistingUserId, setSelectedExistingUserId] = useState('');
+  const [loginError, setLoginError] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  const allSchoolUsers = useLiveQuery(
+    async () => {
+      const all = await db.users.toArray();
+      return all.filter((u) => !u.schoolId || u.schoolId === activeSchoolId);
+    },
+    [activeSchoolId]
+  ) || [];
+
+  const availableStudentUsers = useMemo(
+    () => allSchoolUsers.filter((u) => u.role === 'Student'),
+    [allSchoolUsers]
+  );
   
   React.useEffect(() => {
     if (!initialData?.nationalId) {
@@ -659,8 +1129,13 @@ function StudentModal({ onClose, initialData }: { onClose: () => void, initialDa
   const [newClassFee, setNewClassFee] = useState('');
   const [newClassError, setNewClassError] = useState('');
 
-  const classes = useLiveQuery(() => db.classes.toArray(), []) || [];
-  const activeSchoolId = initialData?.schoolId || settings.schoolId || 'comfort-academy';
+  const classes = useLiveQuery(
+    async () => {
+      const all = await db.classes.toArray();
+      return all.filter((c) => !c.schoolId || c.schoolId === activeSchoolId);
+    },
+    [activeSchoolId]
+  ) || [];
 
   const handleCreateClassInline = async () => {
     setNewClassError('');
@@ -725,24 +1200,77 @@ function StudentModal({ onClose, initialData }: { onClose: () => void, initialDa
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    const validGuardians = guardians.filter(g => g.name.trim() !== '');
+    setLoginError('');
+    setSaving(true);
+    try {
+      const validGuardians = guardians.filter(g => g.name.trim() !== '');
+      const now = new Date().toISOString();
 
-    const studentData = {
-      fullName, dob, gender, nationalId, physicalAddress,
-      profilePhoto,
-      guardianData: validGuardians, 
-      schoolData: {
-        classId: classId ? parseInt(classId) : undefined,
-        assignedSubjects: settings.systemMode === 'Secondary' ? assignedSubjects : undefined
+      const studentData: Student = {
+        ...(initialData || {}),
+        schoolId: activeSchoolId,
+        fullName: fullName.trim(),
+        dob,
+        gender,
+        nationalId: nationalId.trim(),
+        physicalAddress: physicalAddress.trim(),
+        profilePhoto,
+        guardianData: validGuardians,
+        schoolData: {
+          ...(initialData?.schoolData || {}),
+          classId: classId ? parseInt(classId, 10) : undefined,
+          assignedSubjects: settings.systemMode === 'Secondary' ? assignedSubjects : initialData?.schoolData?.assignedSubjects,
+        },
+        createdAt: initialData?.createdAt || now,
+        updatedAt: now,
+      };
+
+      let savedStudentId = initialData?.id;
+      if (initialData?.id) {
+        await db.students.put({ ...studentData, id: initialData.id });
+        // Keep linked user name synced so Student and User stay the same person
+        if (initialData.userId) {
+          await db.users.update(initialData.userId, { fullName: fullName.trim() });
+        }
+      } else {
+        savedStudentId = await db.students.add(studentData);
       }
-    };
 
-    if (initialData?.id) {
-      await db.students.put({ ...studentData, id: initialData.id });
-    } else {
-      await db.students.add(studentData);
+      if (!initialData?.id && canManageLogins && savedStudentId && session) {
+        if (loginMode === 'create') {
+          const result = await createLoginForStudent({
+            studentId: savedStudentId,
+            fullName: fullName.trim(),
+            username: loginUsername,
+            tempPin: loginPin,
+            schoolId: activeSchoolId,
+            actorId: session.userId || 'admin',
+            actorName: session.fullName || 'Administrator',
+          });
+          if (!result.ok) {
+            setLoginError(result.error || 'Could not create student login credentials.');
+            setSaving(false);
+            return;
+          }
+          if (result.creds) onCredsIssued?.(result.creds);
+        } else if (loginMode === 'link' && selectedExistingUserId) {
+          const chosenUser = availableStudentUsers.find((u) => u.id === selectedExistingUserId);
+          if (chosenUser) {
+            await linkExistingUserToStudent({
+              studentId: savedStudentId,
+              studentFullName: fullName.trim(),
+              user: chosenUser,
+              schoolId: activeSchoolId,
+              actorId: session.userId || 'admin',
+              actorName: session.fullName || 'Administrator',
+            });
+          }
+        }
+      }
+      onClose();
+    } finally {
+      setSaving(false);
     }
-    onClose();
   };
 
   return (
@@ -787,7 +1315,19 @@ function StudentModal({ onClose, initialData }: { onClose: () => void, initialDa
                 <div className="flex-1 space-y-4 min-w-0">
                   <div>
                     <label className="block text-sm font-medium text-gray-700 dark:text-cyan-100/70 mb-1">Full Name</label>
-                    <input required type="text" value={fullName} onChange={e=>setFullName(e.target.value)} className="input-field" />
+                    <input
+                      required
+                      type="text"
+                      value={fullName}
+                      onChange={e => {
+                        const val = e.target.value;
+                        setFullName(val);
+                        if (!usernameTouched && !initialData?.id && loginMode === 'create' && val.trim().length >= 2) {
+                          setLoginUsername(suggestStudentUsername(val, allSchoolUsers));
+                        }
+                      }}
+                      className="input-field"
+                    />
                   </div>
                   <div className="grid grid-cols-2 gap-4">
                     <div>
@@ -965,28 +1505,218 @@ function StudentModal({ onClose, initialData }: { onClose: () => void, initialDa
                 </div>
               ))}
             </section>
+
+            {/* Student Portal Login Credentials (new student, Admin only) */}
+            {!initialData?.id && canManageLogins && (
+              <section className="space-y-4">
+                <div className="border-b border-gray-200 dark:border-cyan-900/20 pb-2">
+                  <h4 className="text-sm font-semibold text-gray-950 dark:text-cyan-400 uppercase tracking-wider flex items-center gap-1.5">
+                    <KeyRound className="w-4 h-4" /> Student Portal Login Credentials
+                  </h4>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Assign login details so this student can open their Student Portal, read assignments, and submit answers privately.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setLoginMode('none')}
+                    className={`p-2.5 rounded-xl border text-xs font-bold cursor-pointer ${
+                      loginMode === 'none'
+                        ? 'border-primary bg-primary/10 text-primary'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    Assign Later
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLoginMode('create');
+                      if (!usernameTouched && fullName.trim().length >= 2) {
+                        setLoginUsername(suggestStudentUsername(fullName, allSchoolUsers));
+                      }
+                    }}
+                    className={`p-2.5 rounded-xl border text-xs font-bold cursor-pointer ${
+                      loginMode === 'create'
+                        ? 'border-primary bg-primary/10 text-primary'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    Create New Login
+                  </button>
+                  <button
+                    type="button"
+                    disabled={availableStudentUsers.length === 0}
+                    onClick={() => setLoginMode('link')}
+                    className={`p-2.5 rounded-xl border text-xs font-bold cursor-pointer disabled:opacity-40 ${
+                      loginMode === 'link'
+                        ? 'border-primary bg-primary/10 text-primary'
+                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    Link Existing User ({availableStudentUsers.length})
+                  </button>
+                </div>
+
+                {loginError && (
+                  <p className="text-xs font-bold text-rose-600 bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 rounded-xl p-3">
+                    {loginError}
+                  </p>
+                )}
+
+                {loginMode === 'create' && (
+                  <div className="p-4 rounded-xl border border-primary/25 bg-primary/5 dark:bg-cyan-950/20 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Username</label>
+                      <input
+                        required
+                        type="text"
+                        value={loginUsername}
+                        onChange={(e) => {
+                          setUsernameTouched(true);
+                          setLoginUsername(e.target.value.toLowerCase().replace(/\s+/g, ''));
+                        }}
+                        placeholder="e.g. tmuza"
+                        className="input-field font-mono text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Temporary 6-Digit PIN</label>
+                      <div className="flex gap-2">
+                        <input
+                          required
+                          type="text"
+                          maxLength={6}
+                          value={loginPin}
+                          onChange={(e) => setLoginPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                          className="input-field font-mono font-bold text-sm"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setLoginPin(generateSixDigitPin())}
+                          className="px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-bold cursor-pointer"
+                          title="Generate safe 6-digit PIN"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {loginMode === 'link' && (
+                  <div className="p-4 rounded-xl border border-primary/25 bg-primary/5 dark:bg-cyan-950/20 space-y-2">
+                    <label className="block text-xs font-bold uppercase text-slate-500">
+                      Select Existing Student Account
+                    </label>
+                    <select
+                      required
+                      value={selectedExistingUserId}
+                      onChange={(e) => setSelectedExistingUserId(e.target.value)}
+                      className="input-field text-sm"
+                    >
+                      <option value="">Choose a Student user...</option>
+                      {availableStudentUsers.map((u) => (
+                        <option key={u.id} value={u.id}>
+                          @{u.username} — {u.fullName}
+                          {u.linkedStudentIds?.length ? ' (Currently linked)' : ' (Unlinked)'}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </section>
+            )}
           </form>
         </div>
         <div className="p-4 border-t border-gray-200 dark:border-cyan-900/30 bg-gray-50 dark:bg-slate-950/20 flex justify-end gap-3 shrink-0">
           <button onClick={onClose} type="button" className="px-4 py-2 text-gray-650 dark:text-cyan-150/70 font-medium hover:bg-gray-200 dark:hover:bg-slate-800 rounded-lg transition-colors">Cancel</button>
-          <button form="student-form" type="submit" className="px-4 py-2 bg-primary text-white font-semibold rounded-lg hover:bg-primary/90 transition-colors shadow-sm">Save Student</button>
+          <button form="student-form" type="submit" disabled={saving} className="px-4 py-2 bg-primary text-white font-semibold rounded-lg hover:bg-primary/90 transition-colors shadow-sm disabled:opacity-60">
+            {saving ? 'Saving...' : !initialData?.id && loginMode === 'create' ? 'Save Student & Issue Login' : 'Save Student'}
+          </button>
         </div>
       </div>
     </div>
   );
 }
 
-function StudentDetailsModal({ student, onClose, onEdit }: { student: Student, onClose: () => void, onEdit: () => void }) {
-  const settings = getSettings();
+function StudentDetailsModal({
+  student,
+  linkedUser,
+  canManageLogins,
+  activeSchoolId,
+  onClose,
+  onEdit,
+  onAssignLogin,
+  onCredsIssued,
+}: {
+  student: Student;
+  linkedUser?: UserAccount;
+  canManageLogins: boolean;
+  activeSchoolId: string;
+  onClose: () => void;
+  onEdit: () => void;
+  onAssignLogin: () => void;
+  onCredsIssued: (creds: IssuedStudentCreds) => void;
+}) {
+  const session = getCurrentSession();
+  const settings = getSettings(activeSchoolId);
   const classes = useLiveQuery(() => db.classes.toArray(), []) || [];
   const assignedClass = classes.find(c => c.id === student.schoolData.classId);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [shareFeedback, setShareFeedback] = useState('');
+  const [loginFeedback, setLoginFeedback] = useState('');
 
   const handleConfirmDelete = async () => {
     if (student.id) {
+      if (linkedUser) {
+        await db.users.update(linkedUser.id, {
+          linkedStudentIds: (linkedUser.linkedStudentIds || []).filter((id) => id !== student.id),
+        });
+      }
       await db.students.delete(student.id);
       onClose();
+    }
+  };
+
+  const handleUnlinkAccount = async () => {
+    if (!linkedUser || !student.id) return;
+    await db.transaction('rw', [db.users, db.students, db.auditLogs], async () => {
+      await db.users.update(linkedUser.id, {
+        linkedStudentIds: (linkedUser.linkedStudentIds || []).filter((id) => id !== student.id),
+      });
+      await db.students.update(student.id!, {
+        userId: undefined,
+        username: undefined,
+        updatedAt: new Date().toISOString(),
+      });
+      await db.auditLogs.add({
+        timestamp: new Date().toISOString(),
+        actorId: session?.userId || 'admin',
+        actorName: session?.fullName || 'Administrator',
+        schoolId: activeSchoolId,
+        action: 'STUDENT_ACCOUNT_UNLINKED',
+        details: `Unlinked Student user "@${linkedUser.username}" from "${student.fullName}".`,
+      });
+    });
+    setLoginFeedback(`Unlinked @${linkedUser.username}.`);
+  };
+
+  const handleResetPinHere = async () => {
+    if (!linkedUser || !session) return;
+    const res = await resetPinForStudent({
+      student,
+      user: linkedUser,
+      schoolId: activeSchoolId,
+      actorId: session.userId || 'admin',
+      actorName: session.fullName || 'Administrator',
+    });
+    if (res.ok && res.creds) {
+      onCredsIssued(res.creds);
+    } else {
+      setLoginFeedback(res.error || 'Could not reset PIN.');
     }
   };
 
@@ -1323,6 +2053,347 @@ function StudentDetailsModal({ student, onClose, onEdit }: { student: Student, o
               )}
             </div>
           </section>
+
+          {/* Portal Login Account Section */}
+          <section>
+            <h3 className="text-base font-black text-[#111111] dark:text-cyan-400 uppercase tracking-wide mb-4 border-b border-slate-200 dark:border-cyan-900/20 pb-2 flex items-center gap-2">
+              <KeyRound className="w-4 h-4" /> Student Portal Login Account
+            </h3>
+            {loginFeedback && (
+              <p className="text-xs font-bold text-emerald-700 dark:text-emerald-300 mb-3">{loginFeedback}</p>
+            )}
+            {linkedUser ? (
+              <div className="bg-emerald-50/70 dark:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-800/50 p-4 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300 text-xs font-black">
+                      <UserCheck className="w-3.5 h-3.5" /> Linked
+                    </span>
+                    <span className="font-mono font-black text-base text-[#111111] dark:text-white">
+                      @{linkedUser.username}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-600 dark:text-slate-300 mt-1">
+                    Signing in as <strong>@{linkedUser.username}</strong> opens {student.fullName}&apos;s Student Portal for {assignedClass?.name || 'their assigned class'}.
+                  </p>
+                </div>
+                {canManageLogins && (
+                  <div className="flex flex-wrap gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void handleResetPinHere()}
+                      className="px-3 py-2 rounded-lg bg-amber-500 text-white text-xs font-bold flex items-center gap-1.5 hover:bg-amber-600 cursor-pointer"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" /> Reset PIN
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleUnlinkAccount()}
+                      className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 hover:border-red-400 hover:text-red-600 cursor-pointer"
+                    >
+                      <Unlink className="w-3.5 h-3.5" /> Unlink
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="bg-amber-50/70 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-800/50 p-4 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <p className="text-sm font-bold text-amber-900 dark:text-amber-200">
+                    No portal login assigned yet
+                  </p>
+                  <p className="text-xs text-amber-800/80 dark:text-amber-300/80 mt-0.5">
+                    Create a new login or link an existing Student user so {student.fullName} can view class assignments and submit answers privately.
+                  </p>
+                </div>
+                {canManageLogins && (
+                  <button
+                    type="button"
+                    onClick={onAssignLogin}
+                    className="px-4 py-2 rounded-xl bg-primary text-white text-xs font-extrabold flex items-center gap-1.5 shrink-0 cursor-pointer hover:opacity-95"
+                  >
+                    <KeyRound className="w-3.5 h-3.5" /> Create / Link Login
+                  </button>
+                )}
+              </div>
+            )}
+          </section>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function StudentLoginModal({
+  student,
+  schoolId,
+  existingUsers,
+  onClose,
+  onCredsIssued,
+  onLinked,
+}: {
+  student: Student;
+  schoolId: string;
+  existingUsers: UserAccount[];
+  onClose: () => void;
+  onCredsIssued: (creds: IssuedStudentCreds) => void;
+  onLinked: () => void;
+}) {
+  const session = getCurrentSession();
+  const studentRoleUsers = useMemo(
+    () => existingUsers.filter((u) => u.role === 'Student'),
+    [existingUsers]
+  );
+
+  const [tab, setTab] = useState<'create' | 'link'>(
+    studentRoleUsers.some((u) => !u.linkedStudentIds?.length) ? 'link' : 'create'
+  );
+  const [username, setUsername] = useState(() => suggestStudentUsername(student.fullName, existingUsers));
+  const [tempPin, setTempPin] = useState(() => generateSixDigitPin());
+  const [selectedUserId, setSelectedUserId] = useState(() => {
+    const unlinked = studentRoleUsers.find((u) => !u.linkedStudentIds?.length);
+    return unlinked?.id || studentRoleUsers[0]?.id || '';
+  });
+  const [error, setError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
+  const handleCreate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!student.id || !session) return;
+    setError('');
+    setSubmitting(true);
+    try {
+      const res = await createLoginForStudent({
+        studentId: student.id,
+        fullName: student.fullName,
+        username,
+        tempPin,
+        schoolId,
+        actorId: session.userId || 'admin',
+        actorName: session.fullName || 'Administrator',
+      });
+      if (res.ok && res.creds) {
+        onCredsIssued(res.creds);
+      } else {
+        setError(res.error || 'Could not create student login.');
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleLink = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!student.id || !session) return;
+    const chosen = studentRoleUsers.find((u) => u.id === selectedUserId);
+    if (!chosen) {
+      setError('Please select a Student user account to link.');
+      return;
+    }
+    setError('');
+    setSubmitting(true);
+    try {
+      await linkExistingUserToStudent({
+        studentId: student.id,
+        studentFullName: student.fullName,
+        user: chosen,
+        schoolId,
+        actorId: session.userId || 'admin',
+        actorName: session.fullName || 'Administrator',
+      });
+      onLinked();
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 bg-black/60 z-[80] flex items-center justify-center p-3 backdrop-blur-xs" onClick={onClose}>
+      <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-md border border-slate-200 dark:border-cyan-900/30 overflow-hidden" onClick={(e) => e.stopPropagation()}>
+        <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+          <div>
+            <h3 className="text-lg font-black text-[#111111] dark:text-white">
+              Student Login: {student.fullName}
+            </h3>
+            <p className="text-xs text-slate-500">ID: {student.nationalId}</p>
+          </div>
+          <button type="button" onClick={onClose} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="flex border-b border-slate-200 dark:border-slate-800">
+          <button
+            type="button"
+            onClick={() => { setTab('create'); setError(''); }}
+            className={`flex-1 py-2.5 text-xs font-extrabold uppercase tracking-wider cursor-pointer border-b-2 ${
+              tab === 'create' ? 'border-primary text-primary' : 'border-transparent text-slate-400'
+            }`}
+          >
+            <KeyRound className="w-3.5 h-3.5 inline mr-1" /> Create New Login
+          </button>
+          <button
+            type="button"
+            onClick={() => { setTab('link'); setError(''); }}
+            disabled={studentRoleUsers.length === 0}
+            className={`flex-1 py-2.5 text-xs font-extrabold uppercase tracking-wider cursor-pointer border-b-2 disabled:opacity-40 ${
+              tab === 'link' ? 'border-primary text-primary' : 'border-transparent text-slate-400'
+            }`}
+          >
+            <Link2 className="w-3.5 h-3.5 inline mr-1" /> Link Existing ({studentRoleUsers.length})
+          </button>
+        </div>
+
+        <div className="p-5 space-y-4">
+          {error && (
+            <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-xs font-bold text-rose-700 dark:text-rose-300">
+              {error}
+            </div>
+          )}
+
+          {tab === 'create' ? (
+            <form onSubmit={handleCreate} className="space-y-4">
+              <div>
+                <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Username</label>
+                <input
+                  required
+                  type="text"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value.toLowerCase().replace(/\s+/g, ''))}
+                  className="input-field font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Temporary 6-Digit PIN</label>
+                <div className="flex gap-2">
+                  <input
+                    required
+                    type="text"
+                    maxLength={6}
+                    value={tempPin}
+                    onChange={(e) => setTempPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    className="input-field font-mono font-bold text-lg"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setTempPin(generateSixDigitPin())}
+                    className="px-3.5 rounded-xl border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                    title="Generate new 6-digit PIN"
+                  >
+                    <RefreshCw className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={onClose} className="px-4 py-2 rounded-xl border font-bold text-sm cursor-pointer">Cancel</button>
+                <button type="submit" disabled={submitting} className="px-5 py-2 rounded-xl bg-primary text-white font-extrabold text-sm cursor-pointer disabled:opacity-60">
+                  {submitting ? 'Creating...' : 'Create & Issue Login'}
+                </button>
+              </div>
+            </form>
+          ) : (
+            <form onSubmit={handleLink} className="space-y-4">
+              <p className="text-xs text-slate-600 dark:text-slate-300">
+                Link an existing Student user account so both records represent <strong>{student.fullName}</strong>.
+              </p>
+              <div>
+                <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Select Student User</label>
+                <select
+                  required
+                  value={selectedUserId}
+                  onChange={(e) => setSelectedUserId(e.target.value)}
+                  className="input-field text-sm"
+                >
+                  {studentRoleUsers.map((u) => (
+                    <option key={u.id} value={u.id}>
+                      @{u.username} — {u.fullName}
+                      {u.linkedStudentIds?.length ? ' (Linked)' : ' (Unlinked)'}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={onClose} className="px-4 py-2 rounded-xl border font-bold text-sm cursor-pointer">Cancel</button>
+                <button type="submit" disabled={submitting} className="px-5 py-2 rounded-xl bg-emerald-600 text-white font-extrabold text-sm cursor-pointer disabled:opacity-60">
+                  {submitting ? 'Linking...' : 'Link Account'}
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function IssuedStudentCredsModal({
+  creds,
+  onClose,
+}: {
+  creds: IssuedStudentCreds;
+  onClose: () => void;
+}) {
+  const [copied, setCopied] = useState(false);
+
+  const shareText = `Student Portal Login Credentials\nStudent: ${creds.fullName}\nSchool Code: ${creds.schoolCode}\nUsername: ${creds.username}\nRole: Student\nTemporary PIN: ${creds.pin}\n(Please change your PIN after first sign-in.)`;
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(shareText);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 3000);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 bg-black/70 z-[90] flex items-center justify-center p-3 backdrop-blur-xs" onClick={onClose}>
+      <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-md p-6 space-y-4 border border-slate-200 dark:border-cyan-900/30" onClick={(e) => e.stopPropagation()}>
+        <div className="flex items-start justify-between gap-2">
+          <div>
+            <span className="inline-flex items-center gap-1 text-[10px] font-black uppercase text-emerald-700 dark:text-emerald-400">
+              <CheckCircle2 className="w-3.5 h-3.5" /> {creds.isReset ? 'PIN Reset Complete' : 'Student Login Created'}
+            </span>
+            <h3 className="text-xl font-black text-[#111111] dark:text-white mt-0.5">{creds.fullName}</h3>
+          </div>
+          <button type="button" onClick={onClose} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 space-y-2 text-sm">
+          <div className="flex justify-between"><span className="text-slate-500 font-bold">School Code</span><span className="font-mono font-bold">{creds.schoolCode}</span></div>
+          <div className="flex justify-between"><span className="text-slate-500 font-bold">Username</span><span className="font-mono font-black text-primary">@{creds.username}</span></div>
+          <div className="flex justify-between"><span className="text-slate-500 font-bold">Role</span><span className="font-bold">Student</span></div>
+          <div className="flex justify-between pt-2 border-t border-slate-200 dark:border-slate-700">
+            <span className="text-slate-500 font-bold">Temporary 6-Digit PIN</span>
+            <span className="font-mono font-black text-xl text-emerald-700 dark:text-emerald-400">{creds.pin}</span>
+          </div>
+        </div>
+
+        <p className="text-xs text-slate-500">
+          {creds.offlineSaved
+            ? 'Saved locally and queued to sync automatically when online. Copy and share these details with the student.'
+            : 'Synced immediately to the server. Copy and share these details with the student.'}
+        </p>
+
+        <div className="flex justify-end gap-2">
+          <button
+            type="button"
+            onClick={() => void handleCopy()}
+            className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 font-bold text-sm flex items-center gap-1.5 cursor-pointer"
+          >
+            {copied ? <CheckCircle2 className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4" />}
+            {copied ? 'Copied!' : 'Copy Details'}
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-5 py-2 rounded-xl bg-primary text-white font-extrabold text-sm cursor-pointer"
+          >
+            Done
+          </button>
         </div>
       </div>
     </div>

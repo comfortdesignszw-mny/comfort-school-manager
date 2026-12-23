@@ -459,6 +459,135 @@ export async function wipeOtherSchoolsLocalData(keepSchoolId: string, keepUserId
   );
 }
 
+/**
+ * Idempotently ensure Student-role UserAccounts are linked bidirectionally to their
+ * Student record in the same school. When a Student user has no valid linkedStudentIds:
+ *   1. Match exact lowercase fullName in the school.
+ *   2. Match a sole unlinked student assigned to Upper Six (Upper 6 / U6 / Form 6).
+ *   3. Match the sole unlinked student if the school has only 1 student.
+ */
+export async function autoLinkStudentAccounts(schoolId?: string): Promise<number> {
+  let linkedCount = 0;
+  try {
+    const allUsers = await db.users.toArray();
+    const allStudents = await db.students.toArray();
+    const allClasses = await db.classes.toArray();
+
+    const classById = new Map<number, Class>();
+    allClasses.forEach((c) => {
+      if (c.id !== undefined) classById.set(c.id, c);
+    });
+
+    const studentById = new Map<number, Student>();
+    allStudents.forEach((s) => {
+      if (s.id !== undefined) studentById.set(s.id, s);
+    });
+
+    const isUpperSixClassName = (name: string) => {
+      const n = (name || '').toLowerCase();
+      return (
+        (n.includes('upper') && (n.includes('6') || n.includes('six'))) ||
+        /\bu6\b/.test(n) ||
+        /\bform\s*6\b/.test(n)
+      );
+    };
+
+    // Track already validly claimed student IDs across Student-role users
+    const claimedStudentIds = new Set<number>();
+    const studentUsers = allUsers.filter(
+      (u) => u.role === 'Student' && (!schoolId || !u.schoolId || u.schoolId === schoolId)
+    );
+
+    // First pass: keep existing valid links synchronized bidirectionally
+    for (const user of studentUsers) {
+      const validIds = (user.linkedStudentIds || []).filter((id) => studentById.has(id));
+      if (validIds.length > 0) {
+        const primaryStudent = studentById.get(validIds[0])!;
+        claimedStudentIds.add(primaryStudent.id!);
+        const updates: Partial<Student> = {};
+        if (primaryStudent.userId !== user.id) updates.userId = user.id;
+        if (primaryStudent.username !== user.username) updates.username = user.username;
+        if (!primaryStudent.schoolId && user.schoolId) updates.schoolId = user.schoolId;
+        if (Object.keys(updates).length > 0) {
+          await db.students.update(primaryStudent.id!, updates);
+        }
+        if (validIds.length !== (user.linkedStudentIds || []).length) {
+          await db.users.update(user.id, { linkedStudentIds: validIds });
+        }
+      }
+    }
+
+    // Second pass: auto-link Student users that have no valid linked student
+    for (const user of studentUsers) {
+      const validIds = (user.linkedStudentIds || []).filter((id) => studentById.has(id));
+      if (validIds.length > 0) continue;
+
+      const userSchoolId = user.schoolId || schoolId || 'comfort-academy';
+      const schoolStudents = allStudents.filter(
+        (s) => s.id !== undefined && (!s.schoolId || s.schoolId === userSchoolId)
+      );
+      if (schoolStudents.length === 0) continue;
+
+      const unlinkedStudents = schoolStudents.filter(
+        (s) => !claimedStudentIds.has(s.id!) && (!s.userId || s.userId === user.id)
+      );
+      if (unlinkedStudents.length === 0) continue;
+
+      let matched: Student | undefined;
+
+      // 1. Exact name match
+      const targetName = (user.fullName || '').trim().toLowerCase();
+      if (targetName) {
+        matched = unlinkedStudents.find((s) => s.fullName.trim().toLowerCase() === targetName);
+      }
+
+      // 2. If only 1 student exists in the school, link them directly
+      if (!matched && schoolStudents.length === 1 && unlinkedStudents.length === 1) {
+        matched = unlinkedStudents[0];
+      }
+
+      // 3. If there is exactly 1 unlinked student assigned to Upper Six, link them
+      if (!matched) {
+        const upperSixCandidates = unlinkedStudents.filter((s) => {
+          const cls = s.schoolData?.classId ? classById.get(s.schoolData.classId) : undefined;
+          return cls ? isUpperSixClassName(cls.name) : false;
+        });
+        if (upperSixCandidates.length === 1) {
+          matched = upperSixCandidates[0];
+        }
+      }
+
+      if (matched?.id) {
+        claimedStudentIds.add(matched.id);
+        await db.transaction('rw', [db.users, db.students, db.auditLogs], async () => {
+          await db.users.update(user.id, {
+            linkedStudentIds: [matched!.id!],
+            fullName: matched!.fullName,
+          });
+          await db.students.update(matched!.id!, {
+            userId: user.id,
+            username: user.username,
+            schoolId: matched!.schoolId || userSchoolId,
+            updatedAt: new Date().toISOString(),
+          });
+          await db.auditLogs.add({
+            timestamp: new Date().toISOString(),
+            actorId: 'system',
+            actorName: 'System Auto-Link',
+            schoolId: userSchoolId,
+            action: 'STUDENT_ACCOUNT_LINKED',
+            details: `Automatically linked student "${matched!.fullName}" (${matched!.nationalId}) with Student user "@${user.username}".`,
+          });
+        });
+        linkedCount += 1;
+      }
+    }
+  } catch (err) {
+    console.error('autoLinkStudentAccounts error:', err);
+  }
+  return linkedCount;
+}
+
 // Active session management helpers
 export function getCurrentSession() {
   const sessionStr = localStorage.getItem('school_user_session');

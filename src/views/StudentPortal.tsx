@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { db, getCurrentSession, getSettings } from '../db';
+import { db, autoLinkStudentAccounts, getCurrentSession, getSettings } from '../db';
 import {
   GraduationCap,
   Award,
@@ -41,26 +41,71 @@ export default function StudentPortal() {
 
   const student = useLiveQuery(async () => {
     if (!session) return null;
-    if (session.role === 'Student' && session.userId) {
-      const user = await db.users.get(session.userId);
+    if (session.role === 'Student') {
+      const user = session.userId ? await db.users.get(session.userId) : undefined;
       if (user?.linkedStudentIds && user.linkedStudentIds.length > 0) {
-        return db.students.get(user.linkedStudentIds[0]);
+        const linked = await db.students.get(user.linkedStudentIds[0]);
+        if (linked) return linked;
       }
-      // Graceful fallback: match student record by lowercase fullName inside active school
+
+      const schoolStudents = (await db.students.toArray()).filter(
+        (s) => !s.schoolId || s.schoolId === activeSchoolId
+      );
+
+      // Match by explicit userId or username stored on the Student record
+      if (session.userId) {
+        const byUserId = schoolStudents.find((s) => s.userId === session.userId);
+        if (byUserId) return byUserId;
+      }
+      if (session.username) {
+        const uname = session.username.trim().toLowerCase();
+        const byUsername = schoolStudents.find((s) => s.username?.trim().toLowerCase() === uname);
+        if (byUsername) return byUsername;
+      }
+
+      // Trigger idempotent auto-link (name match / sole student / sole Upper Six student)
+      await autoLinkStudentAccounts(activeSchoolId);
+      if (session.userId) {
+        const refreshedUser = await db.users.get(session.userId);
+        if (refreshedUser?.linkedStudentIds?.length) {
+          const autoLinked = await db.students.get(refreshedUser.linkedStudentIds[0]);
+          if (autoLinked) return autoLinked;
+        }
+      }
+
+      // Fallback match by lowercase fullName inside active school
       const targetName = (session.fullName || user?.fullName || '').trim().toLowerCase();
       if (targetName) {
-        const schoolStudents = await db.students.toArray();
-        const match = schoolStudents.find(
-          (s) =>
-            (!s.schoolId || s.schoolId === activeSchoolId) &&
-            s.fullName.trim().toLowerCase() === targetName
-        );
+        const match = schoolStudents.find((s) => s.fullName.trim().toLowerCase() === targetName);
         if (match) return match;
       }
+
+      // Final graceful fallback if school has only 1 student or exactly 1 student in Upper Six
+      if (schoolStudents.length === 1) return schoolStudents[0];
+      const allClasses = await db.classes.toArray();
+      const upperSixIds = new Set(
+        allClasses
+          .filter((c) => {
+            const n = (c.name || '').toLowerCase();
+            return (
+              (!c.schoolId || c.schoolId === activeSchoolId) &&
+              ((n.includes('upper') && (n.includes('6') || n.includes('six'))) ||
+                /\bu6\b/.test(n) ||
+                /\bform\s*6\b/.test(n))
+            );
+          })
+          .map((c) => c.id!)
+          .filter(Boolean)
+      );
+      const upperSixStudents = schoolStudents.filter(
+        (s) => s.schoolData?.classId && upperSixIds.has(s.schoolData.classId)
+      );
+      if (upperSixStudents.length === 1) return upperSixStudents[0];
+
       return null;
     }
     return db.students.toCollection().first();
-  }, [session?.userId, session?.role, session?.fullName, activeSchoolId]);
+  }, [session?.userId, session?.username, session?.role, session?.fullName, activeSchoolId]);
 
   const studentClass = useLiveQuery(
     async () => (student?.schoolData?.classId ? db.classes.get(student.schoolData.classId) : undefined),

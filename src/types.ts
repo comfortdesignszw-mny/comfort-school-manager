@@ -93,6 +93,8 @@ export interface Guardian {
 export interface Student {
   id?: number;
   schoolId?: string;
+  userId?: string;
+  username?: string;
   profilePhoto?: string;
   fullName: string;
   dob: string;
