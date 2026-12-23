@@ -380,6 +380,8 @@ export interface Staff {
   title: string;
   contact?: string;
   email?: string;
+  physicalAddress?: string;
+  address?: string;
   status: 'Active' | 'Inactive';
   version?: number;
   updatedAt?: string;

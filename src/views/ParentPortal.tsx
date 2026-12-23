@@ -20,6 +20,8 @@ import {
   RefreshCw,
   Share2,
   Eye,
+  EyeOff,
+  Lock,
   AlertTriangle,
   Search,
   Phone,
@@ -27,6 +29,7 @@ import {
   ShieldCheck,
   GraduationCap,
 } from 'lucide-react';
+import { maskPhone, maskEmail } from '../utils/privacy';
 import {
   computeStudentFeeStatus,
   downloadAttachment,
@@ -311,6 +314,17 @@ export default function ParentPortal() {
     } finally {
       setDirectoryLoading(false);
     }
+  };
+
+  const [unmaskedParentIds, setUnmaskedParentIds] = useState<Set<string>>(() => new Set());
+
+  const toggleUnmaskParent = (parentId: string) => {
+    setUnmaskedParentIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(parentId)) next.delete(parentId);
+      else next.add(parentId);
+      return next;
+    });
   };
 
   useEffect(() => {
@@ -848,16 +862,36 @@ export default function ParentPortal() {
                       {parent.fullName}
                     </h3>
                     <p className="text-xs font-mono text-primary">@{parent.username}</p>
-                    <div className="flex flex-wrap gap-3 mt-1.5 text-xs text-slate-500">
+                    <div className="flex flex-wrap items-center gap-3 mt-1.5 text-xs text-slate-500">
                       {parent.phone && (
-                        <span className="inline-flex items-center gap-1">
-                          <Phone className="w-3 h-3" /> {parent.phone}
+                        <span className="inline-flex items-center gap-1 font-mono">
+                          <Phone className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                          {unmaskedParentIds.has(parent.id) ? parent.phone : maskPhone(parent.phone)}
                         </span>
                       )}
                       {parent.email && (
-                        <span className="inline-flex items-center gap-1 truncate">
-                          <Mail className="w-3 h-3" /> {parent.email}
+                        <span className="inline-flex items-center gap-1 font-mono truncate max-w-[200px]">
+                          <Mail className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                          {unmaskedParentIds.has(parent.id) ? parent.email : maskEmail(parent.email)}
                         </span>
+                      )}
+                      {(parent.phone || parent.email) && (
+                        <button
+                          type="button"
+                          onClick={() => toggleUnmaskParent(parent.id)}
+                          className="text-[11px] font-semibold text-primary dark:text-cyan-400 hover:underline flex items-center gap-0.5 cursor-pointer ml-1"
+                          title={unmaskedParentIds.has(parent.id) ? 'Mask contact details' : 'Unmask contact details'}
+                        >
+                          {unmaskedParentIds.has(parent.id) ? (
+                            <>
+                              <EyeOff className="w-3 h-3" /> Mask
+                            </>
+                          ) : (
+                            <>
+                              <Eye className="w-3 h-3" /> Reveal
+                            </>
+                          )}
+                        </button>
                       )}
                     </div>
                   </div>

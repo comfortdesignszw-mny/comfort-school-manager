@@ -17,10 +17,15 @@ import {
   CheckCircle2,
   AlertTriangle,
   BookOpen,
+  Eye,
+  EyeOff,
+  Lock,
+  ShieldCheck,
 } from 'lucide-react';
 import type { Staff as StaffType, UserAccount, UserRole, Class } from '../types';
 import { apiFetch, ensureCloudSession } from '../services/apiClient';
 import { hashSecret } from '../utils/authCrypto';
+import { canViewSensitivePersonalData, maskPhone, maskEmail, maskAddress } from '../utils/privacy';
 
 const ALLOWED_ADMIN_ROLES = new Set<UserRole>(['TenantAdmin', 'HeadTeacher', 'PlatformOwner']);
 
@@ -221,6 +226,18 @@ export default function StaffView() {
   const [issuedCreds, setIssuedCreds] = useState<IssuedCreds | null>(null);
   const [copiedCreds, setCopiedCreds] = useState(false);
   const [notice, setNotice] = useState<{ type: 'info' | 'error'; text: string } | null>(null);
+  const [showSensitiveDetails, setShowSensitiveDetails] = useState(false);
+  const [revealedStaffIds, setRevealedStaffIds] = useState<Set<number>>(() => new Set());
+
+  const toggleRevealStaffMember = (id?: number) => {
+    if (!id || !canManageLogins) return;
+    setRevealedStaffIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -444,16 +461,58 @@ export default function StaffView() {
         <div>
           <h2 className="text-2xl font-bold text-gray-900 dark:text-white tracking-tight">Staff Section</h2>
           <p className="text-gray-500 dark:text-slate-400 mt-1">
-            Manage teachers, bursars, and staff members — and issue login credentials so they can access their accounts.
+            Manage teachers, bursars, and staff members — personal phone, email, and addresses are protected from public view.
           </p>
         </div>
-        <button
-          onClick={() => setIsAdding(true)}
-          className="bg-primary text-white px-4 py-2 rounded-lg font-medium flex items-center gap-2 hover:bg-primary/95 transition-colors shadow-lg shadow-cyan-500/10 cursor-pointer"
-        >
-          <Plus className="w-4 h-4" />
-          Add Staff Member
-        </button>
+        <div className="flex items-center gap-2">
+          {canManageLogins && (
+            <button
+              type="button"
+              onClick={() => setShowSensitiveDetails((prev) => !prev)}
+              className={`px-3 py-2 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer border ${
+                showSensitiveDetails
+                  ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200 border-amber-300 dark:border-amber-700 hover:bg-amber-100'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700 hover:bg-slate-200'
+              }`}
+              title={showSensitiveDetails ? 'Hide sensitive contact details' : 'Unmask sensitive contact details (Admin view)'}
+            >
+              {showSensitiveDetails ? (
+                <>
+                  <EyeOff className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                  <span>Mask Details</span>
+                </>
+              ) : (
+                <>
+                  <Eye className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                  <span>Reveal Personal Info</span>
+                </>
+              )}
+            </button>
+          )}
+          <button
+            onClick={() => setIsAdding(true)}
+            className="bg-primary text-white px-4 py-2 rounded-lg font-medium flex items-center gap-2 hover:bg-primary/95 transition-colors shadow-lg shadow-cyan-500/10 cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            Add Staff Member
+          </button>
+        </div>
+      </div>
+
+      {/* Privacy Protection Banner */}
+      <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 text-xs text-slate-700 dark:text-slate-300 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2 min-w-0">
+          <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+          <span className="truncate">
+            <strong className="text-gray-900 dark:text-white">Privacy Protection Active:</strong> Personal phone numbers, emails, and physical addresses are masked from public view.
+          </span>
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300">
+            <Lock className="w-3 h-3" />
+            {showSensitiveDetails ? 'Admin Unmasked View' : 'Protected / Masked'}
+          </span>
+        </div>
       </div>
 
       {notice && (
@@ -586,18 +645,76 @@ export default function StaffView() {
                         </div>
                       );
                     })()}
-                    {member.contact && (
-                      <div className="flex justify-between gap-2">
-                        <span className="text-gray-400">Phone:</span>
-                        <span className="font-medium text-gray-900 dark:text-white">{member.contact}</span>
-                      </div>
-                    )}
-                    {member.email && (
-                      <div className="flex justify-between gap-2">
-                        <span className="text-gray-400">Email:</span>
-                        <span className="font-medium text-gray-900 dark:text-white truncate max-w-[180px]">{member.email}</span>
-                      </div>
-                    )}
+
+                    {/* Sensitive Personal Details — Hidden from public view */}
+                    {(() => {
+                      const isMemberRevealed =
+                        canManageLogins &&
+                        (showSensitiveDetails || (member.id !== undefined && revealedStaffIds.has(member.id)));
+                      const hasAddress = !!(member.physicalAddress || member.address);
+                      const hasContact = !!member.contact;
+                      const hasEmail = !!member.email;
+                      const hasAnySensitive = hasContact || hasEmail || hasAddress;
+
+                      return (
+                        <div className="p-2.5 rounded-xl bg-slate-50/70 dark:bg-slate-900/60 border border-slate-200/70 dark:border-slate-800 space-y-1.5 mt-2">
+                          <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                            <span className="flex items-center gap-1 text-slate-700 dark:text-slate-300">
+                              <Lock className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                              Contact &amp; Address
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-[10px] font-medium lowercase text-emerald-600 dark:text-emerald-400">
+                                {isMemberRevealed ? 'admin visible' : 'hidden from public view'}
+                              </span>
+                              {canManageLogins && member.id && hasAnySensitive && (
+                                <button
+                                  type="button"
+                                  onClick={() => toggleRevealStaffMember(member.id)}
+                                  className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 p-0.5 rounded cursor-pointer"
+                                  title={isMemberRevealed ? 'Mask this staff member' : 'Unmask this staff member'}
+                                >
+                                  {isMemberRevealed ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {hasAnySensitive ? (
+                            <div className="space-y-1 text-xs">
+                              {hasContact && (
+                                <div className="flex justify-between items-center gap-2">
+                                  <span className="text-slate-400 shrink-0">Phone:</span>
+                                  <span className="font-mono font-semibold text-gray-900 dark:text-white">
+                                    {isMemberRevealed ? member.contact : maskPhone(member.contact)}
+                                  </span>
+                                </div>
+                              )}
+                              {hasEmail && (
+                                <div className="flex justify-between items-center gap-2">
+                                  <span className="text-slate-400 shrink-0">Email:</span>
+                                  <span className="font-mono font-semibold text-gray-900 dark:text-white truncate max-w-[190px]">
+                                    {isMemberRevealed ? member.email : maskEmail(member.email)}
+                                  </span>
+                                </div>
+                              )}
+                              {hasAddress && (
+                                <div className="flex justify-between items-center gap-2">
+                                  <span className="text-slate-400 shrink-0">Address:</span>
+                                  <span className="font-medium text-gray-900 dark:text-white truncate max-w-[190px]">
+                                    {isMemberRevealed
+                                      ? (member.physicalAddress || member.address)
+                                      : maskAddress(member.physicalAddress || member.address)}
+                                  </span>
+                                </div>
+                              )}
+                            </div>
+                          ) : (
+                            <p className="text-[11px] italic text-slate-400">No personal contact details recorded</p>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
                 </div>
 
@@ -1059,6 +1176,7 @@ function StaffFormModal({
   const [customTitle, setCustomTitle] = useState(isInitialCustom ? staff?.title || '' : '');
   const [contact, setContact] = useState(staff?.contact || '');
   const [email, setEmail] = useState(staff?.email || '');
+  const [physicalAddress, setPhysicalAddress] = useState(staff?.physicalAddress || staff?.address || '');
   const [status, setStatus] = useState<'Active' | 'Inactive'>(staff?.status || 'Active');
 
   // Optional inline credential creation (for new staff or existing staff without login)
@@ -1113,6 +1231,8 @@ function StaffFormModal({
         title: resolvedTitle,
         contact: contact.trim(),
         email: email.trim(),
+        physicalAddress: physicalAddress.trim() || undefined,
+        address: physicalAddress.trim() || undefined,
         status,
       };
 
@@ -1253,7 +1373,9 @@ function StaffFormModal({
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div>
-                <label className="block text-sm font-medium text-gray-700 dark:text-cyan-100/70 mb-1">Contact Number</label>
+                <label className="block text-sm font-medium text-gray-700 dark:text-cyan-100/70 mb-1">
+                  Contact Number <span className="text-xs text-emerald-600 dark:text-emerald-400 font-semibold">(Protected)</span>
+                </label>
                 <input
                   type="text"
                   value={contact}
@@ -1263,7 +1385,9 @@ function StaffFormModal({
                 />
               </div>
               <div>
-                <label className="block text-sm font-medium text-gray-700 dark:text-cyan-100/70 mb-1">Email Address</label>
+                <label className="block text-sm font-medium text-gray-700 dark:text-cyan-100/70 mb-1">
+                  Email Address <span className="text-xs text-emerald-600 dark:text-emerald-400 font-semibold">(Protected)</span>
+                </label>
                 <input
                   type="email"
                   value={email}
@@ -1272,6 +1396,23 @@ function StaffFormModal({
                   placeholder="e.g. tmoyo@school.edu"
                 />
               </div>
+            </div>
+
+            <div>
+              <label className="block text-sm font-medium text-gray-700 dark:text-cyan-100/70 mb-1">
+                Physical / Residential Address <span className="text-xs text-emerald-600 dark:text-emerald-400 font-semibold">(Protected)</span>
+              </label>
+              <input
+                type="text"
+                value={physicalAddress}
+                onChange={(e) => setPhysicalAddress(e.target.value)}
+                className="input-field"
+                placeholder="e.g. 14 Josiah Tongogara St, Harare"
+              />
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 flex items-center gap-1">
+                <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                <span>Phone numbers, emails, and physical addresses are strictly hidden from public view.</span>
+              </p>
             </div>
 
             <div>

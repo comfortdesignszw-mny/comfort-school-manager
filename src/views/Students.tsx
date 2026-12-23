@@ -23,6 +23,10 @@ import {
   CheckCircle2,
   Link2,
   Unlink,
+  Eye,
+  EyeOff,
+  Lock,
+  ShieldCheck,
 } from 'lucide-react';
 import type { Student, Guardian, UserAccount, UserRole } from '../types';
 import { downloadPDF, downloadElementAsPDF, downloadElementAsImage } from '../utils/pdf';
@@ -33,6 +37,7 @@ import { flushPendingCloudMutations, pullCloudTruth } from '../services/cloudSyn
 import { hashSecret } from '../utils/authCrypto';
 import { dedupeStudents } from '../utils/studentStats';
 import { computeStudentFeeStatus, getStudentLedgerFees } from '../utils/grading';
+import { maskPhone, maskAddress } from '../utils/privacy';
 
 const ALLOWED_ADMIN_ROLES = new Set<UserRole>(['TenantAdmin', 'HeadTeacher', 'PlatformOwner']);
 
