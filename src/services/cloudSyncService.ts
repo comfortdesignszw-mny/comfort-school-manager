@@ -51,6 +51,9 @@ let flushTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingMutations: CloudMutation[] = [];
 let channel: BroadcastChannel | null = null;
 let pullInFlight = false;
+let inFlightPullPromise: Promise<PullCloudTruthResult> | null = null;
+let inFlightPullSchoolId = '';
+let inFlightPullForceFull = false;
 let queuedFollowUpPull: { schoolId: string; forceFull: boolean } | null = null;
 let lastCloudCursorBySchool = new Map<string, string>();
 let lastCloudVersionBySchool = new Map<string, string>();
@@ -315,7 +318,9 @@ async function pullSchoolsAndUsersFromCloud(schoolId: string): Promise<number> {
                 ...(existing || {}),
                 ...u,
                 pinHash: existing?.pinHash || '',
-                linkedStudentIds: existing?.linkedStudentIds,
+                linkedStudentIds: u.linkedStudentIds?.length
+                  ? u.linkedStudentIds
+                  : existing?.linkedStudentIds,
                 assignedClassIds: existing?.assignedClassIds,
               });
               updated += 1;
@@ -394,7 +399,7 @@ async function backfillMissingLocalRecords(
         const rawId = rec.id;
         if (rawId === undefined || rawId === null) continue;
         const recSchool = typeof rec.schoolId === 'string' && rec.schoolId.trim() ? rec.schoolId.trim() : schoolId;
-        if (recSchool !== schoolId) continue;
+        if (recSchool.toLowerCase() !== schoolId.toLowerCase()) continue;
 
         const recordId = String(rawId);
         if (serverKeys.has(`${tableName}:${recordId}`)) continue;
@@ -464,7 +469,7 @@ async function reconcileRestrictedLocalCache(
         if (id === undefined || id === null) continue;
         const recSchool = typeof rec.schoolId === 'string' ? rec.schoolId : '';
         // Remove any row from another school (e.g. demo seed) OR missing from authoritative D1 snapshot
-        if (recSchool && recSchool !== schoolId) {
+        if (recSchool && recSchool.toLowerCase() !== schoolId.toLowerCase()) {
           staleIds.push(id);
           continue;
         }
@@ -512,13 +517,22 @@ export async function pullCloudTruth(options?: {
   const schoolId = options?.schoolId || session?.schoolId || 'comfort-academy';
   const forceFull = !!options?.forceFull;
 
-  if (pullInFlight) {
-    // Queue a follow-up pull so forceFull or SSE updates arriving mid-flight are NEVER dropped
-    if (forceFull || !queuedFollowUpPull) {
-      queuedFollowUpPull = {
-        schoolId,
-        forceFull: forceFull || !!queuedFollowUpPull?.forceFull,
-      };
+  if (pullInFlight && inFlightPullPromise) {
+    // If an equivalent pull is already running (e.g. App startup + StudentPortal mount),
+    // wait for the same authoritative result rather than resolving early with 0 records.
+    const sameSchool = inFlightPullSchoolId.toLowerCase() === schoolId.toLowerCase();
+    if (sameSchool && (!forceFull || inFlightPullForceFull)) {
+      return inFlightPullPromise;
+    }
+    queuedFollowUpPull = {
+      schoolId,
+      forceFull: forceFull || !!queuedFollowUpPull?.forceFull,
+    };
+    await inFlightPullPromise;
+    if (queuedFollowUpPull && queuedFollowUpPull.schoolId.toLowerCase() === schoolId.toLowerCase()) {
+      const next = queuedFollowUpPull;
+      queuedFollowUpPull = null;
+      return pullCloudTruth(next);
     }
     return { online: canCallCloudApi(), updatedCount: 0, syncedAt, fullRefresh: false };
   }
@@ -536,6 +550,9 @@ export async function pullCloudTruth(options?: {
   }
 
   pullInFlight = true;
+  inFlightPullSchoolId = schoolId;
+  inFlightPullForceFull = forceFull;
+  const runPull = async (): Promise<PullCloudTruthResult> => {
   try {
     const since = forceFull ? '' : getCursor(schoolId);
     const params = new URLSearchParams();
@@ -675,12 +692,18 @@ export async function pullCloudTruth(options?: {
     };
   } finally {
     pullInFlight = false;
+    inFlightPullPromise = null;
+    inFlightPullSchoolId = '';
+    inFlightPullForceFull = false;
     if (queuedFollowUpPull) {
       const next = queuedFollowUpPull;
       queuedFollowUpPull = null;
       void pullCloudTruth(next);
     }
   }
+  };
+  inFlightPullPromise = runPull();
+  return inFlightPullPromise;
 }
 
 /**

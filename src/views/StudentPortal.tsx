@@ -41,6 +41,9 @@ export default function StudentPortal() {
 
   const student = useLiveQuery(async () => {
     if (!session) return null;
+    const sameSchool = (sid?: string) =>
+      !sid || sid.trim().toLowerCase() === activeSchoolId.trim().toLowerCase();
+
     if (session.role === 'Student') {
       const user = session.userId ? await db.users.get(session.userId) : undefined;
       if (user?.linkedStudentIds && user.linkedStudentIds.length > 0) {
@@ -48,18 +51,20 @@ export default function StudentPortal() {
         if (linked) return linked;
       }
 
-      const schoolStudents = (await db.students.toArray()).filter(
-        (s) => !s.schoolId || s.schoolId === activeSchoolId
-      );
+      const schoolStudents = (await db.students.toArray()).filter((s) => sameSchool(s.schoolId));
 
-      // Match by explicit userId or username stored on the Student record
+      // Match by explicit userId, username, or nationalId stored on the Student record
       if (session.userId) {
         const byUserId = schoolStudents.find((s) => s.userId === session.userId);
         if (byUserId) return byUserId;
       }
       if (session.username) {
         const uname = session.username.trim().toLowerCase();
-        const byUsername = schoolStudents.find((s) => s.username?.trim().toLowerCase() === uname);
+        const byUsername = schoolStudents.find(
+          (s) =>
+            s.username?.trim().toLowerCase() === uname ||
+            s.nationalId?.trim().toLowerCase() === uname
+        );
         if (byUsername) return byUsername;
       }
 
@@ -88,7 +93,7 @@ export default function StudentPortal() {
           .filter((c) => {
             const n = (c.name || '').toLowerCase();
             return (
-              (!c.schoolId || c.schoolId === activeSchoolId) &&
+              sameSchool(c.schoolId) &&
               ((n.includes('upper') && (n.includes('6') || n.includes('six'))) ||
                 /\bu6\b/.test(n) ||
                 /\bform\s*6\b/.test(n))
@@ -182,7 +187,7 @@ export default function StudentPortal() {
       onSync: (res) => {
         setSyncStatus((prev) => ({
           online: res.online,
-          syncing: false,
+          syncing: prev.syncing && !student ? prev.syncing : false,
           lastSyncedAt: res.online ? res.syncedAt : prev.lastSyncedAt,
           error: res.error,
           authRequired: res.authRequired,
@@ -316,30 +321,42 @@ export default function StudentPortal() {
     );
   }
 
+  const marksEntries = Object.entries(student.schoolData?.marks || {});
+  const averageMark =
+    marksEntries.length > 0
+      ? Math.round(marksEntries.reduce((sum, [, val]) => sum + Number(val || 0), 0) / marksEntries.length)
+      : null;
+
+  const presentCount = attendanceRecords.filter((a) => a.status === 'Present').length;
+  const lateCount = attendanceRecords.filter((a) => a.status === 'Late').length;
   const attendanceRate =
     attendanceRecords.length > 0
-      ? Math.round(
-          ((attendanceRecords.filter((a) => a.status === 'Present').length +
-            attendanceRecords.filter((a) => a.status === 'Late').length * 0.5) /
-            attendanceRecords.length) *
-            100
-        )
+      ? Math.round(((presentCount + lateCount * 0.5) / attendanceRecords.length) * 100)
       : 100;
 
   const expectedFee = studentClass?.feeAmount || settings.standardFeeAmount || 450;
   const feeStatus = computeStudentFeeStatus(fees, expectedFee);
+  const totalFeePaid = fees
+    .filter((f) => f.reversalStatus !== 'Reversed' && (f.status === 'Paid' || f.status === 'Partial'))
+    .reduce((sum, f) => sum + (Number(f.amount) || 0), 0);
+  const currency = settings.currency || 'USD';
 
   return (
     <div className="space-y-6 pb-12">
       <div className="bg-gradient-to-r from-emerald-600 to-teal-700 text-white p-6 rounded-2xl shadow-lg flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
         <div>
-          <span className="bg-white/20 text-xs px-2.5 py-1 rounded-full font-bold uppercase tracking-wider">Student Portal</span>
+          <span className="bg-white/20 text-xs px-2.5 py-1 rounded-full font-bold uppercase tracking-wider">
+            Student Portal {settings.schoolName ? `• ${settings.schoolName}` : ''}
+          </span>
           <h1 className="text-2xl font-black mt-2">Hello, {student.fullName}</h1>
           <p className="text-sm text-emerald-100 mt-1">
             ID: <span className="font-mono font-bold">{student.nationalId}</span>
             {studentClass ? ` • Class: ${studentClass.name}` : ''}
             {studentClass?.assignedTeacherName ? ` • Teacher: ${studentClass.assignedTeacherName}` : ''}
           </p>
+        </div>
+        <div className="text-xs font-bold bg-white/15 px-3.5 py-2 rounded-xl text-emerald-50">
+          {assignments.length} Assignment{assignments.length === 1 ? '' : 's'} &bull; {mySubmissions.length} Submitted
         </div>
       </div>
 
@@ -350,7 +367,14 @@ export default function StudentPortal() {
           </div>
           <span className="text-xs text-gray-400 uppercase font-bold block">Subjects / Marks</span>
           <span className="text-2xl font-black text-gray-900 dark:text-white mt-1 block">
-            {student.schoolData?.marks ? Object.keys(student.schoolData.marks).length : student.schoolData?.assignedSubjects?.length || 0}
+            {averageMark !== null
+              ? `${averageMark}% Avg`
+              : `${student.schoolData?.assignedSubjects?.length || 0} Subject${(student.schoolData?.assignedSubjects?.length || 0) === 1 ? '' : 's'}`}
+          </span>
+          <span className="text-xs text-slate-500 mt-1 block">
+            {marksEntries.length > 0
+              ? `${marksEntries.length} graded subject${marksEntries.length === 1 ? '' : 's'}`
+              : 'No graded marks yet'}
           </span>
         </div>
 
@@ -362,6 +386,11 @@ export default function StudentPortal() {
           <span className="text-2xl font-black text-gray-900 dark:text-white mt-1 block">
             {attendanceRecords.length > 0 ? `${attendanceRate}%` : 'No logs yet'}
           </span>
+          <span className="text-xs text-slate-500 mt-1 block">
+            {attendanceRecords.length > 0
+              ? `${presentCount} present out of ${attendanceRecords.length} day${attendanceRecords.length === 1 ? '' : 's'}`
+              : 'Attendance records appear once marked'}
+          </span>
         </div>
 
         <div className="bg-white dark:bg-slate-900 border border-gray-200 dark:border-cyan-900/30 p-6 rounded-2xl shadow-sm text-center">
@@ -370,6 +399,9 @@ export default function StudentPortal() {
           </div>
           <span className="text-xs text-gray-400 uppercase font-bold block">Fee Status</span>
           <span className="text-2xl font-black text-gray-900 dark:text-white mt-1 block">{feeStatus}</span>
+          <span className="text-xs text-slate-500 mt-1 block">
+            {currency} {totalFeePaid.toFixed(0)} paid / {currency} {expectedFee.toFixed(0)}
+          </span>
         </div>
       </div>
 

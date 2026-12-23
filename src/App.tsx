@@ -29,6 +29,7 @@ import type { UserSession } from './types';
 import LegalModal from './components/LegalModal';
 import { apiFetch, canCallCloudApi, restoreOnlineSession, setOnlineToken } from './services/apiClient';
 import {
+  cacheUserFromServer,
   getSyncStatus,
   registerOnlineSyncHandler,
   setSyncStatusPatch,
@@ -174,6 +175,12 @@ export default function App() {
         if (cancelled) return;
         if (restored.status === 'authenticated') {
           localStorage.setItem('skip_demo_seed', 'true');
+          if (restored.user) {
+            await cacheUserFromServer({
+              ...restored.user,
+              role: restored.user.role as UserSession['role'],
+            });
+          }
           setCloudSessionReady(true);
           setSyncStatusPatch({ state: 'syncing', source: 'cloud', authRequired: false, lastError: null });
           await syncPendingQueue();

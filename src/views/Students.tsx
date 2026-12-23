@@ -28,6 +28,7 @@ import { downloadPDF, downloadElementAsPDF, downloadElementAsImage } from '../ut
 import AttendanceTracker from './AttendanceTracker';
 import StudentIDCard from '../components/StudentIDCard';
 import { apiFetch, canCallCloudApi } from '../services/apiClient';
+import { flushPendingCloudMutations } from '../services/cloudSyncService';
 import { enqueueSyncAction } from '../services/syncService';
 import { hashSecret } from '../utils/authCrypto';
 
@@ -122,6 +123,7 @@ async function createLoginForStudent(params: {
     username: normalizedUsername,
     role: 'Student' as UserRole,
     tempPin: params.tempPin,
+    linkedStudentIds: [params.studentId],
   };
 
   let offlineSaved = false;
@@ -171,6 +173,7 @@ async function createLoginForStudent(params: {
   if (offlineSaved) {
     await enqueueSyncAction('create_user', apiPayload, params.schoolId);
   }
+  void flushPendingCloudMutations();
 
   return {
     ok: true,
@@ -232,6 +235,14 @@ async function linkExistingUserToStudent(params: {
       details: `Linked student "${params.studentFullName}" with existing Student user "@${params.user.username}".`,
     });
   });
+
+  if (canCallCloudApi()) {
+    void apiFetch(`/api/users/${encodeURIComponent(params.user.id)}/links`, {
+      method: 'PATCH',
+      body: { linkedStudentIds: [params.studentId] },
+    });
+  }
+  void flushPendingCloudMutations();
 }
 
 async function resetPinForStudent(params: {
@@ -308,8 +319,9 @@ export default function Students() {
 
   const students = useLiveQuery(
     async () => {
+      const target = activeSchoolId.toLowerCase();
       const all = (await db.students.reverse().toArray()).filter(
-        (s) => !s.schoolId || s.schoolId === activeSchoolId
+        (s) => !s.schoolId || s.schoolId.toLowerCase() === target
       );
       if (!searchQuery) return all;
       const lowerQ = searchQuery.toLowerCase();
@@ -325,16 +337,18 @@ export default function Students() {
 
   const classes = useLiveQuery(
     async () => {
+      const target = activeSchoolId.toLowerCase();
       const all = await db.classes.toArray();
-      return all.filter((c) => !c.schoolId || c.schoolId === activeSchoolId);
+      return all.filter((c) => !c.schoolId || c.schoolId.toLowerCase() === target);
     },
     [activeSchoolId]
   ) || [];
 
   const allSchoolUsers = useLiveQuery(
     async () => {
+      const target = activeSchoolId.toLowerCase();
       const all = await db.users.toArray();
-      return all.filter((u) => !u.schoolId || u.schoolId === activeSchoolId);
+      return all.filter((u) => !u.schoolId || u.schoolId.toLowerCase() === target);
     },
     [activeSchoolId]
   ) || [];
@@ -1683,9 +1697,10 @@ function StudentDetailsModal({
 
   const handleUnlinkAccount = async () => {
     if (!linkedUser || !student.id) return;
+    const remainingIds = (linkedUser.linkedStudentIds || []).filter((id) => id !== student.id);
     await db.transaction('rw', [db.users, db.students, db.auditLogs], async () => {
       await db.users.update(linkedUser.id, {
-        linkedStudentIds: (linkedUser.linkedStudentIds || []).filter((id) => id !== student.id),
+        linkedStudentIds: remainingIds,
       });
       await db.students.update(student.id!, {
         userId: undefined,
@@ -1701,6 +1716,13 @@ function StudentDetailsModal({
         details: `Unlinked Student user "@${linkedUser.username}" from "${student.fullName}".`,
       });
     });
+    if (canCallCloudApi()) {
+      void apiFetch(`/api/users/${encodeURIComponent(linkedUser.id)}/links`, {
+        method: 'PATCH',
+        body: { linkedStudentIds: remainingIds },
+      });
+    }
+    void flushPendingCloudMutations();
     setLoginFeedback(`Unlinked @${linkedUser.username}.`);
   };
 

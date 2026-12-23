@@ -17,6 +17,7 @@ import {
 import { db, getCurrentSession } from '../db';
 import type { UserAccount, UserRole } from '../types';
 import { apiFetch, canCallCloudApi } from '../services/apiClient';
+import { flushPendingCloudMutations } from '../services/cloudSyncService';
 import { cacheUserFromServer, enqueueSyncAction } from '../services/syncService';
 import { hashSecret } from '../utils/authCrypto';
 
@@ -225,6 +226,7 @@ export default function UserManagement() {
       email: email.trim() || undefined,
       phone: phone.trim() || undefined,
       tempPin,
+      linkedStudentIds: role === 'Parent' || role === 'Student' ? linkedStudentIds : undefined,
     };
 
     setIsSaving(true);
@@ -272,10 +274,21 @@ export default function UserManagement() {
         assignedClassIds: role === 'Teacher' ? assignedClassIds : undefined,
       };
 
-      await db.transaction('rw', [db.users, db.auditLogs], async () => {
+      const nowIsoStr = new Date().toISOString();
+      await db.transaction('rw', [db.users, db.students, db.auditLogs], async () => {
         await db.users.put(newUser);
+        if (role === 'Student' && linkedStudentIds.length > 0) {
+          for (const stId of linkedStudentIds) {
+            await db.students.update(stId, {
+              userId: newId,
+              username: normalizedUsername,
+              schoolId: schoolCodeToUse,
+              updatedAt: nowIsoStr,
+            });
+          }
+        }
         await db.auditLogs.add({
-          timestamp: new Date().toISOString(),
+          timestamp: nowIsoStr,
           actorId: session.userId,
           actorName: session.fullName,
           schoolId: schoolCodeToUse,
@@ -283,6 +296,10 @@ export default function UserManagement() {
           details: `Created user "${normalizedUsername}" with role ${role}.${offlineSaved ? ' Queued for D1 sync.' : ' Synced to D1.'}`,
         });
       });
+
+      if (role === 'Student' && linkedStudentIds.length > 0) {
+        void flushPendingCloudMutations();
+      }
 
       if (offlineSaved) {
         await enqueueSyncAction('create_user', apiPayload, schoolCodeToUse);

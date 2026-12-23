@@ -36,6 +36,7 @@ export async function restoreOnlineSession(): Promise<{
     fullName: string;
     role: string;
     isPlatformOwner?: boolean;
+    linkedStudentIds?: number[];
   };
 }> {
   const res = await apiFetch<{
@@ -46,6 +47,7 @@ export async function restoreOnlineSession(): Promise<{
       fullName: string;
       role: string;
       isPlatformOwner?: boolean;
+      linkedStudentIds?: number[];
     };
   }>('/api/auth/me', { timeoutMs: 5000 });
 

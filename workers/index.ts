@@ -9,6 +9,7 @@ interface SessionRow {
   username: string;
   full_name: string;
   is_platform_owner: number;
+  linked_student_ids_json?: string | null;
   active_school_id: string | null;
   expires_at: string;
   revoked_at: string | null;
@@ -24,6 +25,7 @@ interface UserDbRow {
   password_hash: string;
   must_change_password: number;
   is_platform_owner: number;
+  linked_student_ids_json?: string | null;
   status: string;
   school_id: string;
   role: string;
@@ -238,6 +240,9 @@ const CORE_AUTH_TABLES = [
   "user_sessions",
   "recovery_codes",
   "audit_logs",
+  "assignments",
+  "assignment_submissions",
+  "cloud_sync_records",
 ];
 
 const REQUIRED_COLUMNS: Record<string, Array<{ name: string; ddl: string }>> = {
@@ -285,6 +290,7 @@ const REQUIRED_COLUMNS: Record<string, Array<{ name: string; ddl: string }>> = {
     { name: "password_hash", ddl: "TEXT NOT NULL DEFAULT ''" },
     { name: "must_change_password", ddl: "INTEGER NOT NULL DEFAULT 1" },
     { name: "is_platform_owner", ddl: "INTEGER NOT NULL DEFAULT 0" },
+    { name: "linked_student_ids_json", ddl: "TEXT" },
     { name: "mfa_enabled", ddl: "INTEGER NOT NULL DEFAULT 0" },
     { name: "mfa_secret_encrypted", ddl: "TEXT" },
     { name: "email_verified_at", ddl: "TEXT" },
@@ -334,6 +340,40 @@ const REQUIRED_COLUMNS: Record<string, Array<{ name: string; ddl: string }>> = {
     { name: "ip_address", ddl: "TEXT" },
     { name: "created_at", ddl: "TEXT NOT NULL DEFAULT ''" },
   ],
+  assignments: [
+    { name: "school_id", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "class_id", ddl: "INTEGER NOT NULL DEFAULT 0" },
+    { name: "subject", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "title", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "instructions", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "due_date", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "max_score", ddl: "REAL NOT NULL DEFAULT 100" },
+    { name: "teacher_id", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "teacher_name", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "attachments_json", ddl: "TEXT NOT NULL DEFAULT '[]'" },
+    { name: "created_at", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "updated_at", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "deleted_at", ddl: "TEXT" },
+  ],
+  assignment_submissions: [
+    { name: "school_id", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "assignment_sync_id", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "class_id", ddl: "INTEGER NOT NULL DEFAULT 0" },
+    { name: "student_id", ddl: "INTEGER NOT NULL DEFAULT 0" },
+    { name: "student_user_id", ddl: "TEXT" },
+    { name: "student_name", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "answer_text", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "attachments_json", ddl: "TEXT NOT NULL DEFAULT '[]'" },
+    { name: "submitted_at", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "score", ddl: "REAL" },
+    { name: "max_score", ddl: "REAL" },
+    { name: "grade", ddl: "TEXT" },
+    { name: "feedback", ddl: "TEXT" },
+    { name: "graded_by", ddl: "TEXT" },
+    { name: "graded_at", ddl: "TEXT" },
+    { name: "updated_at", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "deleted_at", ddl: "TEXT" },
+  ],
 };
 
 async function getMissingColumns(db: D1Database): Promise<string[]> {
@@ -349,6 +389,192 @@ async function getMissingColumns(db: D1Database): Promise<string[]> {
     }
   }
   return missing;
+}
+
+async function upgradeLegacyAssignmentsTablesIfNeeded(db: D1Database): Promise<void> {
+  const asgInfo = await db.prepare(`PRAGMA table_info(assignments)`).all<{ name: string; notnull: number }>();
+  const asgCols = new Set((asgInfo.results || []).map((c) => c.name.toLowerCase()));
+  const needsAsgUpgrade =
+    asgCols.size > 0 &&
+    (!asgCols.has("subject") ||
+      !asgCols.has("teacher_id") ||
+      !asgCols.has("teacher_name") ||
+      !asgCols.has("attachments_json") ||
+      asgCols.has("subject_id"));
+
+  if (needsAsgUpgrade) {
+    try {
+      await db.prepare(`PRAGMA foreign_keys = OFF`).run();
+      await db.prepare(`DROP TABLE IF EXISTS assignments_v2`).run();
+      await db
+        .prepare(
+          `CREATE TABLE assignments_v2 (
+            id TEXT PRIMARY KEY,
+            school_id TEXT NOT NULL,
+            class_id INTEGER NOT NULL,
+            subject TEXT NOT NULL,
+            title TEXT NOT NULL,
+            instructions TEXT NOT NULL DEFAULT '',
+            due_date TEXT NOT NULL,
+            max_score REAL NOT NULL DEFAULT 100,
+            teacher_id TEXT NOT NULL,
+            teacher_name TEXT NOT NULL,
+            attachments_json TEXT NOT NULL DEFAULT '[]',
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+            updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+            deleted_at TEXT
+          )`
+        )
+        .run();
+
+      const subjectExpr = asgCols.has("subject")
+        ? `COALESCE(subject, 'General')`
+        : asgCols.has("subject_id")
+          ? `COALESCE(subject_id, 'General')`
+          : `'General'`;
+      const teacherIdExpr = asgCols.has("teacher_id")
+        ? `COALESCE(teacher_id, 'teacher')`
+        : asgCols.has("created_by")
+          ? `COALESCE(created_by, 'teacher')`
+          : `'teacher'`;
+      const teacherNameExpr = asgCols.has("teacher_name")
+        ? `COALESCE(teacher_name, 'Teacher')`
+        : asgCols.has("created_by")
+          ? `COALESCE(created_by, 'Teacher')`
+          : `'Teacher'`;
+      const attExpr = asgCols.has("attachments_json") ? `COALESCE(attachments_json, '[]')` : `'[]'`;
+
+      await db
+        .prepare(
+          `INSERT OR IGNORE INTO assignments_v2 (
+             id, school_id, class_id, subject, title, instructions, due_date,
+             max_score, teacher_id, teacher_name, attachments_json, created_at, updated_at, deleted_at
+           )
+           SELECT
+             id,
+             COALESCE(school_id, 'comfort-academy'),
+             COALESCE(CAST(class_id AS INTEGER), 0),
+             ${subjectExpr},
+             COALESCE(title, 'Assignment'),
+             COALESCE(instructions, ''),
+             COALESCE(due_date, ''),
+             COALESCE(max_score, 100),
+             ${teacherIdExpr},
+             ${teacherNameExpr},
+             ${attExpr},
+             COALESCE(created_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+             COALESCE(updated_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+             deleted_at
+           FROM assignments`
+        )
+        .run();
+
+      await db.prepare(`DROP TABLE assignments`).run();
+      await db.prepare(`ALTER TABLE assignments_v2 RENAME TO assignments`).run();
+    } catch (err) {
+      console.error("assignments auto-upgrade failed:", err);
+    } finally {
+      await db.prepare(`PRAGMA foreign_keys = ON`).run();
+    }
+  }
+
+  const subInfo = await db.prepare(`PRAGMA table_info(assignment_submissions)`).all<{ name: string; notnull: number }>();
+  const subCols = new Set((subInfo.results || []).map((c) => c.name.toLowerCase()));
+  const needsSubUpgrade =
+    subCols.size > 0 &&
+    (!subCols.has("assignment_sync_id") ||
+      !subCols.has("class_id") ||
+      !subCols.has("student_user_id") ||
+      !subCols.has("student_name") ||
+      !subCols.has("answer_text") ||
+      !subCols.has("attachments_json") ||
+      subCols.has("assignment_id"));
+
+  if (needsSubUpgrade) {
+    try {
+      await db.prepare(`PRAGMA foreign_keys = OFF`).run();
+      await db.prepare(`DROP TABLE IF EXISTS assignment_submissions_v2`).run();
+      await db
+        .prepare(
+          `CREATE TABLE assignment_submissions_v2 (
+            id TEXT PRIMARY KEY,
+            school_id TEXT NOT NULL,
+            assignment_sync_id TEXT NOT NULL,
+            class_id INTEGER NOT NULL,
+            student_id INTEGER NOT NULL,
+            student_user_id TEXT,
+            student_name TEXT NOT NULL,
+            answer_text TEXT NOT NULL DEFAULT '',
+            attachments_json TEXT NOT NULL DEFAULT '[]',
+            submitted_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+            score REAL,
+            max_score REAL,
+            grade TEXT,
+            feedback TEXT,
+            graded_by TEXT,
+            graded_at TEXT,
+            updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+            deleted_at TEXT,
+            UNIQUE(school_id, assignment_sync_id, student_id)
+          )`
+        )
+        .run();
+
+      const asgSyncExpr = subCols.has("assignment_sync_id")
+        ? `COALESCE(assignment_sync_id, '')`
+        : subCols.has("assignment_id")
+          ? `COALESCE(assignment_id, '')`
+          : `''`;
+      const answerExpr = subCols.has("answer_text")
+        ? `COALESCE(answer_text, '')`
+        : subCols.has("submission_text")
+          ? `COALESCE(submission_text, '')`
+          : `''`;
+      const classExpr = subCols.has("class_id") ? `COALESCE(CAST(class_id AS INTEGER), 0)` : `0`;
+      const userExpr = subCols.has("student_user_id") ? `student_user_id` : `NULL`;
+      const nameExpr = subCols.has("student_name") ? `COALESCE(student_name, 'Student')` : `'Student'`;
+      const attExpr = subCols.has("attachments_json") ? `COALESCE(attachments_json, '[]')` : `'[]'`;
+      const maxScoreExpr = subCols.has("max_score") ? `max_score` : `100`;
+      const gradeExpr = subCols.has("grade") ? `grade` : `NULL`;
+
+      await db
+        .prepare(
+          `INSERT OR IGNORE INTO assignment_submissions_v2 (
+             id, school_id, assignment_sync_id, class_id, student_id, student_user_id,
+             student_name, answer_text, attachments_json, submitted_at, score, max_score,
+             grade, feedback, graded_by, graded_at, updated_at, deleted_at
+           )
+           SELECT
+             id,
+             COALESCE(school_id, 'comfort-academy'),
+             ${asgSyncExpr},
+             ${classExpr},
+             COALESCE(CAST(student_id AS INTEGER), 0),
+             ${userExpr},
+             ${nameExpr},
+             ${answerExpr},
+             ${attExpr},
+             COALESCE(submitted_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+             score,
+             ${maxScoreExpr},
+             ${gradeExpr},
+             feedback,
+             graded_by,
+             graded_at,
+             COALESCE(updated_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+             deleted_at
+           FROM assignment_submissions`
+        )
+        .run();
+
+      await db.prepare(`DROP TABLE assignment_submissions`).run();
+      await db.prepare(`ALTER TABLE assignment_submissions_v2 RENAME TO assignment_submissions`).run();
+    } catch (err) {
+      console.error("assignment_submissions auto-upgrade failed:", err);
+    } finally {
+      await db.prepare(`PRAGMA foreign_keys = ON`).run();
+    }
+  }
 }
 
 let schemaReady = false;
@@ -523,6 +749,9 @@ async function ensureCoreSchema(db: D1Database): Promise<void> {
     )`),
   ]);
 
+  // Upgrade legacy assignments / assignment_submissions from 0001_initial_schema.sql cleanly
+  await upgradeLegacyAssignmentsTablesIfNeeded(db);
+
   // Upgrade any pre-existing older tables by adding missing columns non-destructively
   const alterStatements: D1PreparedStatement[] = [];
   for (const [table, cols] of Object.entries(REQUIRED_COLUMNS)) {
@@ -557,6 +786,7 @@ async function ensureCoreSchema(db: D1Database): Promise<void> {
   }
   try {
     await db.prepare(`CREATE INDEX IF NOT EXISTS idx_assignments_school_class_updated ON assignments(school_id, class_id, updated_at)`).run();
+    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_assignments_school_updated ON assignments(school_id, updated_at)`).run();
     await db.prepare(`CREATE INDEX IF NOT EXISTS idx_submissions_school_class_updated ON assignment_submissions(school_id, class_id, updated_at)`).run();
     await db.prepare(`CREATE INDEX IF NOT EXISTS idx_submissions_assignment_student ON assignment_submissions(assignment_sync_id, student_id)`).run();
     await db.prepare(`CREATE INDEX IF NOT EXISTS idx_submissions_student_updated ON assignment_submissions(school_id, student_id, updated_at)`).run();
@@ -578,7 +808,7 @@ function classifyServerError(err: unknown): { status: number; error: string; cod
     return {
       status: 503,
       code: "DB_TABLE_MISSING",
-      error: `Database table "${match?.[1] || "required"}" is missing in Cloudflare D1. Please run migrations/0001_initial_schema.sql in your D1 console.`,
+      error: `Database table "${match?.[1] || "required"}" is missing in Cloudflare D1. Please refresh or run migrations/0006_upgrade_assignments_and_sync.sql in your D1 console.`,
     };
   }
 
@@ -588,16 +818,17 @@ function classifyServerError(err: unknown): { status: number; error: string; cod
     return {
       status: 503,
       code: "DB_COLUMN_MISSING",
-      error: `Database schema is out of date (missing column "${match?.[1] || ""}"). Please update your D1 database using migrations/0001_initial_schema.sql.`,
+      error: `Database schema is out of date (missing column "${match?.[1] || ""}"). Please update your D1 database using migrations/0006_upgrade_assignments_and_sync.sql.`,
     };
   }
 
   if (/NOT NULL constraint failed:\s*([a-zA-Z0-9_.]+)/i.test(msg)) {
+    schemaReady = false;
     const match = msg.match(/NOT NULL constraint failed:\s*([a-zA-Z0-9_.]+)/i);
     return {
       status: 503,
       code: "DB_COLUMN_MISSING",
-      error: `An older D1 column ("${match?.[1] || "required"}") blocked the save because it is NOT NULL with no default. Please drop the outdated table(s) and run migrations/0001_initial_schema.sql.`,
+      error: `An older D1 column ("${match?.[1] || "required"}") blocked the save because it is NOT NULL with no default. Please run migrations/0006_upgrade_assignments_and_sync.sql in your D1 console.`,
     };
   }
 
@@ -695,13 +926,14 @@ async function getAuthenticatedSession(
   const tokenHash = await sha256Hex(token);
   const session = await env.DB.prepare(
     `SELECT s.id AS session_id, s.user_id, u.username, u.full_name, u.is_platform_owner,
+            u.linked_student_ids_json,
             s.active_school_id, s.expires_at, s.revoked_at,
             COALESCE(m.role, CASE WHEN u.is_platform_owner = 1 THEN 'PlatformOwner' ELSE '' END) AS role
      FROM user_sessions s
      INNER JOIN users u ON u.id = s.user_id AND u.deleted_at IS NULL AND u.status = 'Active'
      LEFT JOIN user_school_memberships m
        ON m.user_id = s.user_id
-      AND m.school_id = s.active_school_id
+      AND LOWER(m.school_id) = LOWER(s.active_school_id)
       AND m.is_active = 1
       AND m.deleted_at IS NULL
      WHERE s.token_hash = ?
@@ -784,6 +1016,25 @@ function isUpperSixLabel(raw: unknown): boolean {
   );
 }
 
+function parseLinkedStudentIds(raw: unknown): number[] | undefined {
+  if (Array.isArray(raw)) {
+    const nums = raw.map((v) => Number(v)).filter((n) => Number.isFinite(n) && n > 0);
+    return nums.length > 0 ? nums : undefined;
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        const nums = parsed.map((v) => Number(v)).filter((n) => Number.isFinite(n) && n > 0);
+        return nums.length > 0 ? nums : undefined;
+      }
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Resolve the Student record(s) belonging strictly to the authenticated Student user.
  * Never returns a student record explicitly linked to a different user_id.
@@ -805,18 +1056,20 @@ async function resolveStudentIdentityFromCloud(
     studentNames.add(normalizeNameForMatch(session.full_name));
   }
 
+  const explicitLinkedIds = new Set<number>(parseLinkedStudentIds(session.linked_student_ids_json) || []);
+
   const [studentRows, classRows] = await Promise.all([
     db
       .prepare(
         `SELECT record_id, payload FROM cloud_sync_records
-         WHERE school_id = ? AND table_name = 'students' AND deleted_at IS NULL`
+         WHERE LOWER(school_id) = LOWER(?) AND table_name = 'students' AND deleted_at IS NULL`
       )
       .bind(schoolId)
       .all<{ record_id: string; payload: string }>(),
     db
       .prepare(
         `SELECT record_id, payload FROM cloud_sync_records
-         WHERE school_id = ? AND table_name = 'classes' AND deleted_at IS NULL`
+         WHERE LOWER(school_id) = LOWER(?) AND table_name = 'classes' AND deleted_at IS NULL`
       )
       .bind(schoolId)
       .all<{ record_id: string; payload: string }>(),
@@ -846,18 +1099,32 @@ async function resolveStudentIdentityFromCloud(
     if (nm) studentNames.add(nm);
   };
 
-  // Pass 1: explicit link by userId, username, or exact normalized fullName (never steal another user's linked student)
-  for (const s of parsedStudents) {
-    const uid = String(s.data.userId || "").trim();
-    if (uid && uid !== myUserId) continue;
-    const uname = normalizeNameForMatch(s.data.username);
-    const fullName = normalizeNameForMatch(s.data.fullName);
-    if (
-      (uid && uid === myUserId) ||
-      (!!myUsername && uname === myUsername) ||
-      (!!myFullName && fullName === myFullName)
-    ) {
-      registerMatch(s);
+  // Pass 0: explicit link stored on D1 users.linked_student_ids_json
+  if (explicitLinkedIds.size > 0) {
+    for (const s of parsedStudents) {
+      const numId = Number(s.data.id ?? s.recordId);
+      if (Number.isFinite(numId) && explicitLinkedIds.has(numId)) {
+        registerMatch(s);
+      }
+    }
+  }
+
+  // Pass 1: explicit link on Student record by userId, username, exact normalized fullName, or nationalId
+  if (recordIds.size === 0) {
+    for (const s of parsedStudents) {
+      const uid = String(s.data.userId || "").trim();
+      if (uid && uid !== myUserId) continue;
+      const uname = normalizeNameForMatch(s.data.username);
+      const fullName = normalizeNameForMatch(s.data.fullName);
+      const natId = normalizeNameForMatch(s.data.nationalId);
+      if (
+        (uid && uid === myUserId) ||
+        (!!myUsername && uname === myUsername) ||
+        (!!myFullName && fullName === myFullName) ||
+        (!!myUsername && natId === myUsername)
+      ) {
+        registerMatch(s);
+      }
     }
   }
 
@@ -895,11 +1162,11 @@ async function computeSchoolSyncVersion(db: D1Database, schoolId: string): Promi
   const row = await db
     .prepare(
       `SELECT MAX(u) AS version FROM (
-         SELECT MAX(updated_at) AS u FROM cloud_sync_records WHERE school_id = ?
+         SELECT MAX(updated_at) AS u FROM cloud_sync_records WHERE LOWER(school_id) = LOWER(?)
          UNION ALL
-         SELECT MAX(updated_at) AS u FROM assignments WHERE school_id = ?
+         SELECT MAX(updated_at) AS u FROM assignments WHERE LOWER(school_id) = LOWER(?)
          UNION ALL
-         SELECT MAX(updated_at) AS u FROM assignment_submissions WHERE school_id = ?
+         SELECT MAX(updated_at) AS u FROM assignment_submissions WHERE LOWER(school_id) = LOWER(?)
        )`
     )
     .bind(schoolId, schoolId, schoolId)
@@ -1180,7 +1447,7 @@ export default {
 
         const userRow = await env.DB.prepare(
           `SELECT u.id, u.username, u.full_name, u.email, u.phone, u.password_hash,
-                  u.must_change_password, u.is_platform_owner, u.status,
+                  u.must_change_password, u.is_platform_owner, u.linked_student_ids_json, u.status,
                   m.school_id, m.role
            FROM users u
            LEFT JOIN user_school_memberships m
@@ -1301,6 +1568,7 @@ export default {
               role,
               mustChangePin: userRow.must_change_password === 1,
               isPlatformOwner: userRow.is_platform_owner === 1,
+              linkedStudentIds: parseLinkedStudentIds(userRow.linked_student_ids_json),
             },
             school: schoolRow ? sanitizeSchoolRow(schoolRow) : null,
           },
@@ -1344,6 +1612,7 @@ export default {
             fullName: session.full_name,
             role: session.role,
             isPlatformOwner: session.is_platform_owner === 1,
+            linkedStudentIds: parseLinkedStudentIds(session.linked_student_ids_json),
           },
         });
       }
@@ -1469,7 +1738,7 @@ export default {
           session.role === "PlatformOwner"
             ? env.DB.prepare(
                 `SELECT u.id, u.username, u.full_name, u.email, u.phone,
-                        u.must_change_password, u.is_platform_owner, u.status,
+                        u.must_change_password, u.is_platform_owner, u.linked_student_ids_json, u.status,
                         m.school_id, m.role
                  FROM users u
                  LEFT JOIN user_school_memberships m
@@ -1480,11 +1749,11 @@ export default {
               )
             : env.DB.prepare(
                 `SELECT u.id, u.username, u.full_name, u.email, u.phone,
-                        u.must_change_password, u.is_platform_owner, u.status,
+                        u.must_change_password, u.is_platform_owner, u.linked_student_ids_json, u.status,
                         m.school_id, m.role
                  FROM users u
                  INNER JOIN user_school_memberships m
-                   ON m.user_id = u.id AND m.school_id = ? AND m.is_active = 1 AND m.deleted_at IS NULL
+                   ON m.user_id = u.id AND LOWER(m.school_id) = LOWER(?) AND m.is_active = 1 AND m.deleted_at IS NULL
                  WHERE u.deleted_at IS NULL
                  ORDER BY u.created_at DESC
                  LIMIT 300`
@@ -1501,6 +1770,7 @@ export default {
             phone: r.phone || undefined,
             role: r.is_platform_owner === 1 ? "PlatformOwner" : r.role,
             mustChangePin: r.must_change_password === 1,
+            linkedStudentIds: parseLinkedStudentIds(r.linked_student_ids_json),
           })),
         });
       }
@@ -1521,12 +1791,14 @@ export default {
           email?: string;
           phone?: string;
           tempPin?: string;
+          linkedStudentIds?: number[];
         }>(request);
 
         const fullName = (body?.fullName || "").trim();
         const username = normalizeUsername(body?.username || "");
         const role = body?.role || "Teacher";
         const tempPin = body?.tempPin || "";
+        const linkedStudentIds = parseLinkedStudentIds(body?.linkedStudentIds);
 
         if (!fullName || username.length < 3) {
           return Response.json({ error: "Full name and username (3+ characters) are required." }, { status: 400 });
@@ -1563,8 +1835,8 @@ export default {
         const ts = nowIso();
 
         await env.DB.prepare(
-          `INSERT INTO users (id, username, full_name, email, phone, password_hash, must_change_password, is_platform_owner, status, created_at, updated_at, version)
-           VALUES (?, ?, ?, ?, ?, ?, 1, 0, 'Active', ?, ?, 1)`
+          `INSERT INTO users (id, username, full_name, email, phone, password_hash, must_change_password, is_platform_owner, linked_student_ids_json, status, created_at, updated_at, version)
+           VALUES (?, ?, ?, ?, ?, ?, 1, 0, ?, 'Active', ?, ?, 1)`
         )
           .bind(
             userId,
@@ -1573,6 +1845,7 @@ export default {
             body?.email?.trim() || null,
             body?.phone?.trim() || null,
             passwordHash,
+            linkedStudentIds ? JSON.stringify(linkedStudentIds) : null,
             ts,
             ts
           )
@@ -1607,10 +1880,43 @@ export default {
               phone: body?.phone?.trim() || undefined,
               role,
               mustChangePin: true,
+              linkedStudentIds,
             },
           },
           { status: 201 }
         );
+      }
+
+      const linkStudentsMatch = url.pathname.match(/^\/api\/users\/([^/]+)\/links$/);
+      if (linkStudentsMatch && request.method === "PATCH") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session) return Response.json({ error: "Unauthorized" }, { status: 401 });
+        if (!USER_MANAGER_ROLES.has(session.role)) {
+          return Response.json({ error: "Forbidden" }, { status: 403 });
+        }
+
+        const targetUserId = decodeURIComponent(linkStudentsMatch[1]);
+        const body = await readJson<{ linkedStudentIds?: number[] }>(request);
+        const linkedStudentIds = parseLinkedStudentIds(body?.linkedStudentIds);
+
+        if (session.role !== "PlatformOwner") {
+          const belongs = await env.DB.prepare(
+            `SELECT id FROM user_school_memberships
+             WHERE user_id = ? AND LOWER(school_id) = LOWER(?) AND is_active = 1 AND deleted_at IS NULL LIMIT 1`
+          )
+            .bind(targetUserId, session.active_school_id)
+            .first();
+          if (!belongs) return Response.json({ error: "User not found in your school." }, { status: 404 });
+        }
+
+        const ts = nowIso();
+        await env.DB.prepare(
+          `UPDATE users SET linked_student_ids_json = ?, updated_at = ?, version = version + 1 WHERE id = ? AND deleted_at IS NULL`
+        )
+          .bind(linkedStudentIds ? JSON.stringify(linkedStudentIds) : null, ts, targetUserId)
+          .run();
+
+        return Response.json({ ok: true, id: targetUserId, linkedStudentIds: linkedStudentIds || [] });
       }
 
       const resetPinMatch = url.pathname.match(/^\/api\/users\/([^/]+)\/reset-pin$/);
@@ -1887,7 +2193,7 @@ export default {
         const since = url.searchParams.get("since") || "";
         const serverTime = nowIso();
 
-        const conditions: string[] = ["school_id = ?"];
+        const conditions: string[] = ["LOWER(school_id) = LOWER(?)"];
         const bindings: unknown[] = [schoolId];
 
         if (classIdParam && /^\d+$/.test(classIdParam)) {
@@ -2058,7 +2364,7 @@ export default {
         const since = url.searchParams.get("since") || "";
         const serverTime = nowIso();
 
-        const conditions: string[] = ["school_id = ?"];
+        const conditions: string[] = ["LOWER(school_id) = LOWER(?)"];
         const bindings: unknown[] = [schoolId];
 
         if (session.role === "Student") {
@@ -2448,12 +2754,12 @@ export default {
         const sql = sinceWithOverlap
           ? `SELECT table_name, record_id, payload, updated_at, deleted_at, updated_by
              FROM cloud_sync_records
-             WHERE school_id = ? AND updated_at > ?
+             WHERE LOWER(school_id) = LOWER(?) AND updated_at > ?
              ORDER BY updated_at ASC
              LIMIT 2500`
           : `SELECT table_name, record_id, payload, updated_at, deleted_at, updated_by
              FROM cloud_sync_records
-             WHERE school_id = ?
+             WHERE LOWER(school_id) = LOWER(?)
              ORDER BY updated_at ASC
              LIMIT 5000`;
 

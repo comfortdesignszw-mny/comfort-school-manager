@@ -94,6 +94,7 @@ export async function cacheUserFromServer(
     mustChangePin?: boolean;
     email?: string;
     phone?: string;
+    linkedStudentIds?: number[];
   },
   plainSecretForOfflineCache?: string
 ): Promise<void> {
@@ -112,7 +113,9 @@ export async function cacheUserFromServer(
     email: serverUser.email,
     phone: serverUser.phone,
     pinHash,
-    linkedStudentIds: existing?.linkedStudentIds,
+    linkedStudentIds: serverUser.linkedStudentIds?.length
+      ? serverUser.linkedStudentIds
+      : existing?.linkedStudentIds,
     assignedClassIds: existing?.assignedClassIds,
   });
 }

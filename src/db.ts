@@ -492,10 +492,13 @@ export async function autoLinkStudentAccounts(schoolId?: string): Promise<number
       );
     };
 
+    const sameSchool = (a?: string, b?: string) =>
+      !a || !b || a.trim().toLowerCase() === b.trim().toLowerCase();
+
     // Track already validly claimed student IDs across Student-role users
     const claimedStudentIds = new Set<number>();
     const studentUsers = allUsers.filter(
-      (u) => u.role === 'Student' && (!schoolId || !u.schoolId || u.schoolId === schoolId)
+      (u) => u.role === 'Student' && sameSchool(u.schoolId, schoolId)
     );
 
     // First pass: keep existing valid links synchronized bidirectionally
@@ -524,7 +527,7 @@ export async function autoLinkStudentAccounts(schoolId?: string): Promise<number
 
       const userSchoolId = user.schoolId || schoolId || 'comfort-academy';
       const schoolStudents = allStudents.filter(
-        (s) => s.id !== undefined && (!s.schoolId || s.schoolId === userSchoolId)
+        (s) => s.id !== undefined && sameSchool(s.schoolId, userSchoolId)
       );
       if (schoolStudents.length === 0) continue;
 
