@@ -5,7 +5,9 @@ import {
   apiFetch,
   ensureCloudSession,
   getApiHealthStatus,
+  getLastServerContactAt,
   onApiNetworkFailure,
+  onApiServerContact,
   restoreOnlineSession,
 } from './apiClient';
 import { flushFileOutboxForUser } from './r2FileService';
@@ -68,16 +70,105 @@ let syncTimer: ReturnType<typeof setInterval> | null = null;
 let started = false;
 let onOnlineSyncTick: ((forceFull: boolean) => Promise<void>) | null = null;
 
+// Consecutive failure hysteresis so active Wi-Fi/mobile connections NEVER blink offline on a blip
+let consecutiveOfflineConfirmations = 0;
+let lastConfirmedOnlineAt = Date.now();
+const OFFLINE_CONFIRM_THRESHOLD_ONLINE = 3; // 3 consecutive failed health checks when browser reports connected
+const OFFLINE_CONFIRM_THRESHOLD_RADIO_OFF = 2; // 2 fast failed checks when browser reports radio off / Airplane mode
+const RECENT_CONTACT_GRACE_MS = 8000;
+
 export function registerOnlineSyncHandler(handler: ((forceFull: boolean) => Promise<void>) | null): void {
   onOnlineSyncTick = handler;
 }
 
+export function reportOnlineConfirmed(patch?: Partial<SyncStatusState>): void {
+  consecutiveOfflineConfirmations = 0;
+  lastConfirmedOnlineAt = Date.now();
+  emit({
+    state: 'online',
+    source: 'cloud',
+    noBackend: false,
+    ...(patch || {}),
+  });
+}
+
+/**
+ * Gate any offline transition behind consecutive failed health checks + recent server contact grace.
+ * Returns true only when the app has genuinely confirmed it cannot reach the server.
+ */
+export function confirmOfflineTransition(noBackend = false): boolean {
+  if (noBackend) {
+    consecutiveOfflineConfirmations = 0;
+    emit({
+      state: 'online',
+      source: 'local',
+      noBackend: true,
+      lastError: null,
+    });
+    return true;
+  }
+
+  // Already confirmed offline — stay offline quietly until recovery succeeds
+  if (currentState.state === 'offline') {
+    return true;
+  }
+
+  const lastContact = Math.max(lastConfirmedOnlineAt, getLastServerContactAt());
+  const radioReportsOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+  const threshold = radioReportsOffline
+    ? OFFLINE_CONFIRM_THRESHOLD_RADIO_OFF
+    : OFFLINE_CONFIRM_THRESHOLD_ONLINE;
+
+  consecutiveOfflineConfirmations += 1;
+
+  // Stay visibly online during transient blips or right after receiving a real server response
+  if (
+    consecutiveOfflineConfirmations < threshold ||
+    (!radioReportsOffline && Date.now() - lastContact < RECENT_CONTACT_GRACE_MS)
+  ) {
+    return false;
+  }
+
+  emit({
+    state: 'offline',
+    source: 'local',
+    noBackend: false,
+    lastError: null,
+  });
+  return true;
+}
+
 export function setSyncStatusPatch(patch: Partial<SyncStatusState>): void {
+  // Never allow any caller to blink straight to 'offline' without passing hysteresis
+  if (patch.state === 'offline') {
+    confirmOfflineTransition(false);
+    return;
+  }
+  if (patch.state === 'online' && !patch.noBackend) {
+    consecutiveOfflineConfirmations = 0;
+    lastConfirmedOnlineAt = Date.now();
+  }
   emit(patch);
 }
 
 function emit(patch: Partial<SyncStatusState>) {
-  currentState = { ...currentState, ...patch };
+  const next = { ...currentState, ...patch };
+  // Avoid redundant listener churn when nothing meaningfully changed
+  if (
+    next.state === currentState.state &&
+    next.source === currentState.source &&
+    next.pendingCount === currentState.pendingCount &&
+    next.failedCount === currentState.failedCount &&
+    next.conflictCount === currentState.conflictCount &&
+    next.lastSyncedAt === currentState.lastSyncedAt &&
+    next.lastError === currentState.lastError &&
+    next.authRequired === currentState.authRequired &&
+    next.noBackend === currentState.noBackend &&
+    next.accessRevokedWarning === currentState.accessRevokedWarning
+  ) {
+    return;
+  }
+  currentState = next;
   for (const listener of listeners) {
     listener(currentState);
   }
@@ -320,22 +411,14 @@ export async function syncPendingQueue(): Promise<{
     if (health.offline) {
       await refreshPendingCount();
       if (health.noBackend) {
-        emit({
-          state: 'online',
-          source: 'local',
-          noBackend: true,
-          lastError: null,
-        });
+        confirmOfflineTransition(true);
         return { synced: 0, failed: 0, offline: true, noBackend: true, lastError: null };
       }
-      emit({
-        state: 'offline',
-        source: 'local',
-        noBackend: false,
-        lastError: null,
-      });
-      return { synced: 0, failed: 0, offline: true, noBackend: false, lastError: null };
+      const becameOffline = confirmOfflineTransition(false);
+      return { synced: 0, failed: 0, offline: becameOffline, noBackend: false, lastError: null };
     }
+    consecutiveOfflineConfirmations = 0;
+    lastConfirmedOnlineAt = Date.now();
     if (!health.ok) {
       await refreshPendingCount();
       const errMsg = health.detail || 'Cloud database error.';
@@ -549,8 +632,8 @@ export async function syncPendingQueue(): Promise<{
         });
 
         if (res.offline) {
-          emit({ state: res.noBackend ? 'online' : 'offline', source: 'local', noBackend: !!res.noBackend, lastError: null });
-          return { synced, failed, offline: true, noBackend: !!res.noBackend, lastError: null };
+          const becameOffline = confirmOfflineTransition(!!res.noBackend);
+          return { synced, failed, offline: becameOffline, noBackend: !!res.noBackend, lastError: null };
         }
         if (res.authFailure) {
           emit({
@@ -701,36 +784,54 @@ export function startAutoSync(): () => void {
   };
 
   let recoveryTimer: ReturnType<typeof setInterval> | null = null;
+  let confirmingInFlight = false;
 
   const confirmAndHandleConnectivity = async (forceFull = false) => {
-    const health = await getApiHealthStatus();
-    if (health.offline) {
-      emit({
-        state: health.noBackend ? 'online' : 'offline',
-        source: 'local',
-        noBackend: !!health.noBackend,
-      });
-      return;
-    }
-    // Server IS reachable — stay online and sync immediately if we had drifted offline
-    if (currentState.state === 'offline' || forceFull) {
-      await runSyncCycle(true);
-    } else if (!currentState.authRequired) {
-      emit({
-        state: 'online',
-        source: 'cloud',
-        noBackend: false,
-        lastError: health.ok ? currentState.accessRevokedWarning || null : health.detail || null,
-      });
+    if (confirmingInFlight) return;
+    confirmingInFlight = true;
+    try {
+      const health = await getApiHealthStatus();
+      if (health.offline) {
+        confirmOfflineTransition(!!health.noBackend);
+        return;
+      }
+      // Server IS reachable — reset failure counter immediately and stay rock-solid online
+      const wasOffline = currentState.state === 'offline';
+      consecutiveOfflineConfirmations = 0;
+      lastConfirmedOnlineAt = Date.now();
+      if (wasOffline || forceFull) {
+        await runSyncCycle(true);
+      } else if (!currentState.authRequired) {
+        emit({
+          state: 'online',
+          source: 'cloud',
+          noBackend: false,
+          lastError: health.ok ? currentState.accessRevokedWarning || null : health.detail || null,
+        });
+      }
+    } finally {
+      confirmingInFlight = false;
     }
   };
 
+  // Any real HTTP response from ANY endpoint instantly cancels pending offline counts & restores online
+  const unsubServerContact = onApiServerContact(() => {
+    const wasOffline = currentState.state === 'offline';
+    consecutiveOfflineConfirmations = 0;
+    lastConfirmedOnlineAt = Date.now();
+    if (wasOffline) {
+      emit({ state: 'online', source: 'cloud', noBackend: false, lastError: null });
+      void runSyncCycle(true);
+    }
+  });
+
   const handleOnline = () => {
+    consecutiveOfflineConfirmations = 0;
     void runSyncCycle(true);
   };
   const handleOffline = () => {
     // Do NOT trust navigator.onLine / browser 'offline' events alone (frequent false positives
-    // during Wi-Fi <-> mobile data handoffs). Confirm against GET /api/health first.
+    // during Wi-Fi <-> mobile data handoffs). Confirm against GET /api/health with hysteresis.
     void confirmAndHandleConnectivity(false);
   };
   const handleVisibility = () => {
@@ -769,13 +870,13 @@ export function startAutoSync(): () => void {
     }
   }, 20000);
 
-  // Fast reconnect watchdog: ONLY active while state is 'offline' so any restored
-  // Wi-Fi or mobile data connection snaps immediately back to live D1 mode.
+  // Fast confirmation/recovery watchdog: active only when offline OR verifying a blip
+  // so false blips resolve quietly and genuine reconnects snap back to D1 Live right away.
   recoveryTimer = setInterval(() => {
-    if (currentState.state !== 'offline') return;
+    if (currentState.state !== 'offline' && consecutiveOfflineConfirmations === 0) return;
     if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
-    void confirmAndHandleConnectivity(true);
-  }, 4000);
+    void confirmAndHandleConnectivity(currentState.state === 'offline');
+  }, 3000);
 
   return () => {
     window.removeEventListener('online', handleOnline);
@@ -784,6 +885,7 @@ export function startAutoSync(): () => void {
     window.removeEventListener('pageshow', handlePageShow);
     document.removeEventListener('visibilitychange', handleVisibility);
     unsubNetFail();
+    unsubServerContact();
     if (syncTimer) clearInterval(syncTimer);
     if (recoveryTimer) clearInterval(recoveryTimer);
     syncTimer = null;

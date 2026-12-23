@@ -58,7 +58,7 @@ export default function ParentPortal() {
     authRequired?: boolean;
     error?: string;
   }>({
-    online: typeof navigator !== 'undefined' ? navigator.onLine : true,
+    online: getSyncStatus().state !== 'offline',
     syncing: true,
     lastSyncedAt: null,
   });
@@ -69,15 +69,20 @@ export default function ParentPortal() {
     setSyncStatus((prev) => ({ ...prev, syncing: true }));
     void pullCloudTruth({ schoolId: activeSchoolId, forceFull: true }).then((res) => {
       if (cancelled) return;
-      setSyncStatus({
-        online: res.online,
-        offline: res.offline,
-        noBackend: res.noBackend,
-        syncing: false,
-        lastSyncedAt: res.syncedAt,
-        authRequired: res.authRequired,
-        error: res.error,
-      });
+      const globalOffline = getSyncStatus().state === 'offline';
+      setSyncStatus((prev) =>
+        res.offline && !globalOffline
+          ? { ...prev, syncing: false }
+          : {
+              online: res.online,
+              offline: res.offline,
+              noBackend: res.noBackend,
+              syncing: false,
+              lastSyncedAt: res.syncedAt,
+              authRequired: res.authRequired,
+              error: res.error,
+            }
+      );
     });
     return () => {
       cancelled = true;

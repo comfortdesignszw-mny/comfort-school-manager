@@ -157,7 +157,7 @@ export default function StudentPortal() {
     error?: string;
     authRequired?: boolean;
   }>({
-    online: typeof navigator !== 'undefined' ? navigator.onLine : true,
+    online: getSyncStatus().state !== 'offline',
     syncing: true,
     lastSyncedAt: null,
   });
@@ -171,15 +171,20 @@ export default function StudentPortal() {
     setSyncStatus((prev) => ({ ...prev, syncing: true }));
     void pullCloudTruth({ schoolId: activeSchoolId, forceFull: true }).then((res) => {
       if (cancelled) return;
-      setSyncStatus({
-        online: res.online,
-        offline: res.offline,
-        noBackend: res.noBackend,
-        syncing: false,
-        lastSyncedAt: res.syncedAt,
-        error: res.error,
-        authRequired: res.authRequired,
-      });
+      const globalOffline = getSyncStatus().state === 'offline';
+      setSyncStatus((prev) =>
+        res.offline && !globalOffline
+          ? { ...prev, syncing: false }
+          : {
+              online: res.online,
+              offline: res.offline,
+              noBackend: res.noBackend,
+              syncing: false,
+              lastSyncedAt: res.syncedAt,
+              error: res.error,
+              authRequired: res.authRequired,
+            }
+      );
     });
     return () => {
       cancelled = true;

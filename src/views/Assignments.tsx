@@ -156,7 +156,7 @@ export default function Assignments() {
     syncing: boolean;
     lastSyncedAt: string | null;
   }>({
-    online: typeof navigator !== 'undefined' ? navigator.onLine : true,
+    online: getSyncStatus().state !== 'offline',
     syncing: false,
     lastSyncedAt: null,
   });

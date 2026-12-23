@@ -8,6 +8,29 @@ const ENV_CLOUD_API_URL =
 
 type NetworkFailureListener = (status: number) => void;
 const networkFailureListeners = new Set<NetworkFailureListener>();
+type ServerContactListener = () => void;
+const serverContactListeners = new Set<ServerContactListener>();
+let lastServerContactAt = 0;
+
+export function getLastServerContactAt(): number {
+  return lastServerContactAt;
+}
+
+export function onApiServerContact(cb: ServerContactListener): () => void {
+  serverContactListeners.add(cb);
+  return () => serverContactListeners.delete(cb);
+}
+
+function recordServerContact(): void {
+  lastServerContactAt = Date.now();
+  serverContactListeners.forEach((cb) => {
+    try {
+      cb();
+    } catch {
+      // ignore listener errors
+    }
+  });
+}
 
 export function onApiNetworkFailure(cb: NetworkFailureListener): () => void {
   networkFailureListeners.add(cb);
@@ -177,7 +200,7 @@ export interface ApiResult<T = Record<string, unknown>> {
   error?: string;
 }
 
-const REQUEST_TIMEOUT_MS = 10000;
+const REQUEST_TIMEOUT_MS = 15000;
 
 export async function apiFetch<T = Record<string, unknown>>(
   path: string,
@@ -214,6 +237,11 @@ export async function apiFetch<T = Record<string, unknown>>(
       credentials: 'include',
       cache: 'no-store',
     });
+
+    // Any real HTTP response proves the network path to the server is alive.
+    if (response.status > 0) {
+      recordServerContact();
+    }
 
     const contentType = (response.headers.get('content-type') || '').toLowerCase();
 
@@ -301,9 +329,11 @@ export async function apiFetch<T = Record<string, unknown>>(
       status: response.status,
       data: payload,
     };
-  } catch {
+  } catch (err) {
+    // Only notify network failure for actual fetch/timeout errors (not intentional aborts during unmount)
+    const isAbort = err instanceof DOMException && err.name === 'AbortError';
     if (!path.startsWith('/api/health')) {
-      notifyNetworkFailure(0);
+      notifyNetworkFailure(isAbort ? -1 : 0);
     }
     return {
       ok: false,
@@ -389,12 +419,12 @@ export function getApiHealthStatus(): Promise<ApiHealthStatus> {
 
   inFlightHealthPromise = (async (): Promise<ApiHealthStatus> => {
     try {
-      const first = await runSingleHealthProbe(5000);
+      const first = await runSingleHealthProbe(6000);
       if (!first.offline || first.noBackend) {
         return first;
       }
-      // Transient timeout / Wi-Fi-to-mobile handoff check: retry once before declaring offline
-      await new Promise((resolve) => setTimeout(resolve, 400));
+      // Transient timeout / Wi-Fi-to-mobile handoff check: retry once with backoff before reporting offline
+      await new Promise((resolve) => setTimeout(resolve, 800));
       return await runSingleHealthProbe(8000);
     } finally {
       inFlightHealthPromise = null;

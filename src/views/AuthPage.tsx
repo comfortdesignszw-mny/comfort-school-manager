@@ -117,25 +117,54 @@ export default function AuthPage({
 
   useEffect(() => {
     let active = true;
+    let consecutiveOffline = 0;
+    let currentState: 'checking' | 'online' | 'no-backend' | 'offline' = 'checking';
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const scheduleNext = () => {
+      if (!active) return;
+      if (timer) clearTimeout(timer);
+      const delay = currentState === 'offline' || consecutiveOffline > 0 ? 4000 : 20000;
+      timer = setTimeout(() => {
+        if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+          probe();
+        } else {
+          scheduleNext();
+        }
+      }, delay);
+    };
+
     const probe = () => {
       void getApiHealthStatus().then((health) => {
         if (!active) return;
-        if (health.ok) {
-          setConnectionState('online');
-          void syncPendingQueue();
-        } else if (health.noBackend) {
+        if (health.noBackend) {
+          consecutiveOffline = 0;
+          currentState = 'no-backend';
           setConnectionState('no-backend');
         } else if (health.offline) {
-          setConnectionState('offline');
+          const radioOff = typeof navigator !== 'undefined' && navigator.onLine === false;
+          const threshold = radioOff ? 2 : 3;
+          consecutiveOffline += 1;
+          if (currentState === 'offline' || consecutiveOffline >= threshold) {
+            currentState = 'offline';
+            setConnectionState('offline');
+          }
         } else {
+          consecutiveOffline = 0;
+          currentState = 'online';
           setConnectionState('online');
+          if (health.ok) void syncPendingQueue();
         }
+        scheduleNext();
       });
     };
+
     probe();
-    const timer = setInterval(probe, 5000);
     const onFocus = () => probe();
-    const onOnline = () => probe();
+    const onOnline = () => {
+      consecutiveOffline = 0;
+      probe();
+    };
     const onOffline = () => probe();
     const onVis = () => {
       if (document.visibilityState === 'visible') probe();
@@ -146,7 +175,7 @@ export default function AuthPage({
     document.addEventListener('visibilitychange', onVis);
     return () => {
       active = false;
-      clearInterval(timer);
+      if (timer) clearTimeout(timer);
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
       window.removeEventListener('focus', onFocus);

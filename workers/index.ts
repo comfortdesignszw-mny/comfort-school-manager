@@ -1659,7 +1659,15 @@ async function findDuplicatePaymentWarning(
   return undefined;
 }
 
+const schoolVersionCache = new Map<string, { version: string; at: number }>();
+const SCHOOL_VERSION_CACHE_MS = 2500;
+
 async function computeSchoolSyncVersion(db: D1Database, schoolId: string): Promise<string> {
+  const key = schoolId.toLowerCase();
+  const cached = schoolVersionCache.get(key);
+  if (cached && Date.now() - cached.at < SCHOOL_VERSION_CACHE_MS) {
+    return cached.version;
+  }
   const row = await db
     .prepare(
       `SELECT MAX(u) AS version FROM (
@@ -1681,7 +1689,9 @@ async function computeSchoolSyncVersion(db: D1Database, schoolId: string): Promi
     )
     .bind(schoolId, schoolId, schoolId, schoolId, schoolId, schoolId)
     .first<{ version: string | null }>();
-  return row?.version || "0";
+  const version = row?.version || "0";
+  schoolVersionCache.set(key, { version, at: Date.now() });
+  return version;
 }
 
 function subtractMsIso(iso: string, ms: number): string {
@@ -3799,7 +3809,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
               closed = true;
             });
 
-            safeEnqueue("retry: 1200\n\n");
+            safeEnqueue("retry: 5000\n\n");
 
             try {
               let lastVersion = await computeSchoolSyncVersion(env.DB, schoolId);
@@ -3807,8 +3817,9 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
                 return;
               }
 
-              for (let i = 0; i < 32 && !closed && !signal.aborted; i++) {
-                await new Promise((resolve) => setTimeout(resolve, 750));
+              // Keep connection gently open (~40s) without hammering D1 or browser connection limits
+              for (let i = 0; i < 10 && !closed && !signal.aborted; i++) {
+                await new Promise((resolve) => setTimeout(resolve, 4000));
                 if (closed || signal.aborted) break;
 
                 const currentVersion = await computeSchoolSyncVersion(env.DB, schoolId);
@@ -3821,7 +3832,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
                   ) {
                     break;
                   }
-                } else if (i % 8 === 7) {
+                } else if (i % 3 === 2) {
                   if (!safeEnqueue(": keepalive\n\n")) break;
                 }
               }
