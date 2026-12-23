@@ -200,6 +200,7 @@ export default function Settings({ onSignOut }: SettingsProps) {
         });
       }
       localStorage.setItem(`school_setup_done_${activeSchoolId}`, 'true');
+      window.dispatchEvent(new CustomEvent('comfort:school-setup-done', { detail: { schoolId: activeSchoolId } }));
       setNeedsOnboarding(false);
       setSchoolSaveStatus('School details & your personal profile have been saved successfully.');
       setTimeout(() => setSchoolSaveStatus(''), 4000);

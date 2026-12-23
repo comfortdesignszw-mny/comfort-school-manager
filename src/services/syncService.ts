@@ -136,7 +136,9 @@ export async function syncPendingQueue(): Promise<{ synced: number; failed: numb
 
     const items = await db.syncQueue.orderBy('createdAt').toArray();
     if (items.length === 0) {
-      emit({ state: 'online', pendingCount: 0, lastError: null, lastSyncedAt: new Date().toISOString() });
+      if (!currentState.authRequired) {
+        emit({ pendingCount: 0 });
+      }
       return { synced: 0, failed: 0, offline: false };
     }
 
@@ -425,10 +427,14 @@ export function startAutoSync(): () => void {
   const handleFocus = () => {
     void runSyncCycle(false);
   };
+  const handlePageShow = () => {
+    void runSyncCycle(true);
+  };
 
   window.addEventListener('online', handleOnline);
   window.addEventListener('offline', handleOffline);
   window.addEventListener('focus', handleFocus);
+  window.addEventListener('pageshow', handlePageShow);
   document.addEventListener('visibilitychange', handleVisibility);
 
   // Cloud-first startup refresh immediately when app opens
@@ -436,17 +442,18 @@ export function startAutoSync(): () => void {
     void runSyncCycle(true);
   });
 
-  // Fast 4-second background sync & reconnect loop while tab is visible
+  // Fast 2.5-second background sync & reconnect loop while tab is visible (complements real-time SSE stream)
   syncTimer = setInterval(() => {
     if (typeof document === 'undefined' || document.visibilityState === 'visible') {
       void runSyncCycle(false);
     }
-  }, 4000);
+  }, 2500);
 
   return () => {
     window.removeEventListener('online', handleOnline);
     window.removeEventListener('offline', handleOffline);
     window.removeEventListener('focus', handleFocus);
+    window.removeEventListener('pageshow', handlePageShow);
     document.removeEventListener('visibilitychange', handleVisibility);
     if (syncTimer) clearInterval(syncTimer);
     syncTimer = null;

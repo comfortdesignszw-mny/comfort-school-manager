@@ -31,8 +31,8 @@ import {
   generateSyncId,
   pushSubmissionToCloud,
   startLiveAssignmentSync,
-  syncAssignmentsDelta,
 } from '../services/assignmentSyncService';
+import { pullCloudTruth } from '../services/cloudSyncService';
 
 export default function StudentPortal() {
   const session = getCurrentSession();
@@ -140,43 +140,70 @@ export default function StudentPortal() {
   const [uploadError, setUploadError] = useState('');
   const [saving, setSaving] = useState(false);
   const [submitToast, setSubmitToast] = useState('');
-  const [syncStatus, setSyncStatus] = useState<{ online: boolean; syncing: boolean; lastSyncedAt: string | null }>({
+  const [syncStatus, setSyncStatus] = useState<{
+    online: boolean;
+    syncing: boolean;
+    lastSyncedAt: string | null;
+    error?: string;
+    authRequired?: boolean;
+  }>({
     online: typeof navigator !== 'undefined' ? navigator.onLine : true,
-    syncing: false,
+    syncing: true,
     lastSyncedAt: null,
   });
 
+  // Always pull authoritative student profile, class, marks, fees, attendance & assignments immediately on mount
   useEffect(() => {
-    if (!activeSchoolId || !student?.id) return;
+    if (!activeSchoolId) return;
+    let cancelled = false;
+    setSyncStatus((prev) => ({ ...prev, syncing: true }));
+    void pullCloudTruth({ schoolId: activeSchoolId, forceFull: true }).then((res) => {
+      if (cancelled) return;
+      setSyncStatus({
+        online: res.online,
+        syncing: false,
+        lastSyncedAt: res.syncedAt,
+        error: res.error,
+        authRequired: res.authRequired,
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSchoolId, session?.userId]);
+
+  useEffect(() => {
+    if (!activeSchoolId) return;
     const stop = startLiveAssignmentSync({
       schoolId: activeSchoolId,
-      classId: student.schoolData?.classId,
-      studentId: student.id,
-      intervalMs: 4000,
+      classId: student?.schoolData?.classId,
+      studentId: student?.id,
+      intervalMs: 3000,
       onSync: (res) => {
-        setSyncStatus({
+        setSyncStatus((prev) => ({
           online: res.online,
           syncing: false,
-          lastSyncedAt: res.syncedAt,
-        });
+          lastSyncedAt: res.online ? res.syncedAt : prev.lastSyncedAt,
+          error: res.error,
+          authRequired: res.authRequired,
+        }));
       },
     });
     return stop;
   }, [activeSchoolId, student?.schoolData?.classId, student?.id]);
 
   const handleManualRefresh = async () => {
-    if (!student?.id) return;
-    setSyncStatus((prev) => ({ ...prev, syncing: true }));
-    const res = await syncAssignmentsDelta({
+    setSyncStatus((prev) => ({ ...prev, syncing: true, error: undefined }));
+    const res = await pullCloudTruth({
       schoolId: activeSchoolId,
-      classId: student.schoolData?.classId,
-      studentId: student.id,
       forceFull: true,
     });
     setSyncStatus({
       online: res.online,
       syncing: false,
       lastSyncedAt: res.syncedAt,
+      error: res.error,
+      authRequired: res.authRequired,
     });
   };
 
@@ -260,10 +287,31 @@ export default function StudentPortal() {
 
   if (!student) {
     return (
-      <div className="p-8 text-center">
-        <GraduationCap className="w-16 h-16 mx-auto text-gray-400 mb-4" />
-        <h2 className="text-xl font-bold text-gray-800 dark:text-white">Student Record Not Found</h2>
-        <p className="text-sm text-gray-500 mt-2">No student profile is linked to this account yet. Please contact your School Administrator.</p>
+      <div className="p-6 sm:p-10 text-center max-w-lg mx-auto space-y-4">
+        <GraduationCap className="w-16 h-16 mx-auto text-primary/70" />
+        <h2 className="text-xl font-black text-gray-900 dark:text-white">
+          {syncStatus.syncing ? 'Syncing Your Student Portal...' : 'Student Record Not Found Yet'}
+        </h2>
+        <p className="text-sm text-gray-600 dark:text-slate-300">
+          {syncStatus.syncing
+            ? 'Loading your profile, class, marks, fees, and assignments from the cloud database...'
+            : syncStatus.authRequired
+              ? 'Your cloud session expired. Please sign out and sign back in once to sync your student profile on this device.'
+              : syncStatus.error
+                ? `Cloud sync notice: ${syncStatus.error}`
+                : 'No student profile matched this account on the cloud database yet. Ensure your School Administrator has linked your login credentials in the Students section, then tap Sync Now.'}
+        </p>
+        <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
+          <button
+            type="button"
+            onClick={() => void handleManualRefresh()}
+            disabled={syncStatus.syncing}
+            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-primary text-white text-sm font-extrabold cursor-pointer disabled:opacity-60"
+          >
+            <RefreshCw className={`w-4 h-4 ${syncStatus.syncing ? 'animate-spin' : ''}`} />
+            {syncStatus.syncing ? 'Syncing...' : 'Sync Now from Cloud'}
+          </button>
+        </div>
       </div>
     );
   }
@@ -371,14 +419,34 @@ export default function StudentPortal() {
           <div className="flex items-center gap-2">
             <span
               className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-bold ${
-                syncStatus.online
-                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800 dark:bg-emerald-950/30 dark:border-emerald-800 dark:text-emerald-300'
-                  : 'bg-amber-50 border-amber-200 text-amber-800 dark:bg-amber-950/30 dark:border-amber-800 dark:text-amber-300'
+                syncStatus.authRequired || syncStatus.error
+                  ? 'bg-rose-50 border-rose-200 text-rose-800 dark:bg-rose-950/30 dark:border-rose-800 dark:text-rose-300'
+                  : syncStatus.online
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800 dark:bg-emerald-950/30 dark:border-emerald-800 dark:text-emerald-300'
+                    : 'bg-amber-50 border-amber-200 text-amber-800 dark:bg-amber-950/30 dark:border-amber-800 dark:text-amber-300'
               }`}
-              title={syncStatus.lastSyncedAt ? `Last synced ${new Date(syncStatus.lastSyncedAt).toLocaleTimeString()}` : undefined}
+              title={
+                syncStatus.authRequired
+                  ? 'Session expired — sign in again to sync.'
+                  : syncStatus.error
+                    ? syncStatus.error
+                    : syncStatus.lastSyncedAt
+                      ? `Last synced ${new Date(syncStatus.lastSyncedAt).toLocaleTimeString()}`
+                      : undefined
+              }
             >
-              {syncStatus.online ? <Wifi className="w-3 h-3" /> : <WifiOff className="w-3 h-3" />}
-              {syncStatus.online ? 'Live Sync' : 'Local Queue'}
+              {syncStatus.online && !syncStatus.authRequired && !syncStatus.error ? (
+                <Wifi className="w-3 h-3" />
+              ) : (
+                <WifiOff className="w-3 h-3" />
+              )}
+              {syncStatus.authRequired
+                ? 'Re-login'
+                : syncStatus.error
+                  ? 'Sync Error'
+                  : syncStatus.online
+                    ? 'Live Sync'
+                    : 'Local Queue'}
             </span>
             <button
               type="button"

@@ -51,8 +51,11 @@ let flushTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingMutations: CloudMutation[] = [];
 let channel: BroadcastChannel | null = null;
 let pullInFlight = false;
+let queuedFollowUpPull: { schoolId: string; forceFull: boolean } | null = null;
 let lastCloudCursorBySchool = new Map<string, string>();
+let lastCloudVersionBySchool = new Map<string, string>();
 let lastOnlineTruthAt: string | null = null;
+let realtimeSource: EventSource | null = null;
 
 function getCursor(schoolId: string): string {
   const mem = lastCloudCursorBySchool.get(schoolId);
@@ -86,6 +89,20 @@ function broadcastChange(table: string, schoolId: string): void {
     getChannel()?.postMessage({ table, schoolId, at: new Date().toISOString() });
   } catch {
     // ignore restricted webviews
+  }
+}
+
+/**
+ * Execute local IndexedDB cleanup (e.g., wiping demo seed rows) without echoing
+ * delete mutations up to Cloudflare D1.
+ */
+export async function runWithoutCloudSyncEcho<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = isApplyingCloudPull;
+  isApplyingCloudPull = true;
+  try {
+    return await fn();
+  } finally {
+    isApplyingCloudPull = prev;
   }
 }
 
@@ -412,41 +429,129 @@ async function backfillMissingLocalRecords(
 }
 
 /**
+ * Remove stale/deleted/demo records from local IndexedDB for Student/Parent devices
+ * after an authoritative forceFull cloud pull, guaranteeing phones mirror D1 100%.
+ */
+async function reconcileRestrictedLocalCache(
+  schoolId: string,
+  role: string | undefined,
+  serverKeys: Set<string>,
+  dirtyKeys: Set<string>
+): Promise<number> {
+  if (role !== 'Student' && role !== 'Parent') return 0;
+  let removed = 0;
+
+  isApplyingCloudPull = true;
+  try {
+    for (const tableName of SYNCED_DEXIE_TABLES) {
+      if (role === 'Student' && tableName === 'staff') {
+        const allStaff = await db.staff.toArray();
+        const ids = allStaff.map((s) => s.id).filter((id): id is number => id !== undefined);
+        if (ids.length > 0) {
+          await db.staff.bulkDelete(ids);
+          removed += ids.length;
+        }
+        continue;
+      }
+
+      const table = db.table(tableName);
+      const localRows = await table.toArray();
+      const staleIds: Array<number | string> = [];
+
+      for (const row of localRows) {
+        const rec = row as Record<string, unknown>;
+        const id = rec.id as number | string | undefined;
+        if (id === undefined || id === null) continue;
+        const recSchool = typeof rec.schoolId === 'string' ? rec.schoolId : '';
+        // Remove any row from another school (e.g. demo seed) OR missing from authoritative D1 snapshot
+        if (recSchool && recSchool !== schoolId) {
+          staleIds.push(id);
+          continue;
+        }
+        const key = `${tableName}:${String(id)}`;
+        if (dirtyKeys.has(key)) continue;
+        if (!serverKeys.has(key)) {
+          staleIds.push(id);
+        }
+      }
+
+      if (staleIds.length > 0) {
+        await table.bulkDelete(staleIds);
+        removed += staleIds.length;
+      }
+    }
+  } finally {
+    isApplyingCloudPull = false;
+  }
+
+  return removed;
+}
+
+export interface PullCloudTruthResult {
+  online: boolean;
+  updatedCount: number;
+  syncedAt: string;
+  fullRefresh: boolean;
+  authRequired?: boolean;
+  error?: string;
+}
+
+/**
  * Pull authoritative cloud data from Cloudflare D1 into local IndexedDB.
  * - On startup / reconnect (`forceFull: true`), cloud is the source of truth and refreshes local cache,
- *   then safely backfills any legacy local rows that do not exist in D1 yet.
+ *   reconciling stale/demo rows for Student/Parent devices and backfilling legacy rows for staff/admins.
  * - On background ticks (`forceFull: false`), performs ultra-fast delta sync (`?since=<cursor>`).
- * - If offline or unreachable, returns `{ online: false }` cleanly and leaves local IndexedDB intact.
+ * - Never reports `online: true` when the Worker returns an error (500/403/400).
  */
 export async function pullCloudTruth(options?: {
   schoolId?: string;
   forceFull?: boolean;
-}): Promise<{ online: boolean; updatedCount: number; syncedAt: string; fullRefresh: boolean; authRequired?: boolean }> {
+}): Promise<PullCloudTruthResult> {
   const syncedAt = new Date().toISOString();
   const session = getCurrentSession();
   const schoolId = options?.schoolId || session?.schoolId || 'comfort-academy';
+  const forceFull = !!options?.forceFull;
 
   if (pullInFlight) {
+    // Queue a follow-up pull so forceFull or SSE updates arriving mid-flight are NEVER dropped
+    if (forceFull || !queuedFollowUpPull) {
+      queuedFollowUpPull = {
+        schoolId,
+        forceFull: forceFull || !!queuedFollowUpPull?.forceFull,
+      };
+    }
     return { online: canCallCloudApi(), updatedCount: 0, syncedAt, fullRefresh: false };
   }
 
   if (!canCallCloudApi()) {
     const healthy = await checkApiHealth();
-    return { online: healthy, updatedCount: 0, syncedAt, fullRefresh: false, authRequired: healthy && !!session && session.authMode === 'online' };
+    return {
+      online: false,
+      updatedCount: 0,
+      syncedAt,
+      fullRefresh: false,
+      authRequired: healthy && !!session && session.authMode === 'online',
+      error: !healthy ? 'Cloud API unreachable — using local cache.' : undefined,
+    };
   }
 
   pullInFlight = true;
   try {
-    const forceFull = !!options?.forceFull;
     const since = forceFull ? '' : getCursor(schoolId);
     const params = new URLSearchParams();
     if (since) params.set('since', since);
     if (schoolId) params.set('schoolId', schoolId);
 
     const [pullRes, assignmentsRes, metaUpdated] = await Promise.all([
-      apiFetch<{ serverTime: string; schoolId: string; fullRefresh: boolean; records: CloudPullRecord[] }>(
+      apiFetch<{
+        serverTime: string;
+        version?: string;
+        schoolId: string;
+        fullRefresh: boolean;
+        records: CloudPullRecord[];
+      }>(
         `/api/sync/pull?${params.toString()}`,
-        { timeoutMs: forceFull ? 10000 : 5000 }
+        { timeoutMs: forceFull ? 12000 : 6000 }
       ),
       syncAssignmentsDelta({
         schoolId,
@@ -460,76 +565,104 @@ export async function pullCloudTruth(options?: {
     }
 
     if (pullRes.offline) {
-      return { online: false, updatedCount: 0, syncedAt, fullRefresh: forceFull };
+      return {
+        online: false,
+        updatedCount: 0,
+        syncedAt,
+        fullRefresh: forceFull,
+        error: pullRes.error || 'Offline — showing local cache.',
+      };
+    }
+
+    if (!pullRes.ok || !pullRes.data) {
+      return {
+        online: false,
+        updatedCount: 0,
+        syncedAt,
+        fullRefresh: forceFull,
+        error: pullRes.error || `Cloud sync failed (${pullRes.status}).`,
+      };
     }
 
     let updatedCount = metaUpdated + assignmentsRes.updatedCount;
+    const dirtyKeys = await getDirtyRecordKeys();
+    const records = pullRes.data.records || [];
+    const serverKeys = new Set<string>(records.map((r) => `${r.table}:${r.recordId}`));
 
-    if (pullRes.ok && pullRes.data) {
-      const dirtyKeys = await getDirtyRecordKeys();
-      const records = pullRes.data.records || [];
-      const serverKeys = new Set<string>(records.map((r) => `${r.table}:${r.recordId}`));
+    if (records.length > 0) {
+      isApplyingCloudPull = true;
+      try {
+        for (const rec of records) {
+          const key = `${rec.table}:${rec.recordId}`;
+          if (dirtyKeys.has(key)) continue; // keep unsynced local edit until queue flushes
 
-      if (records.length > 0) {
-        isApplyingCloudPull = true;
-        try {
-          for (const rec of records) {
-            const key = `${rec.table}:${rec.recordId}`;
-            if (dirtyKeys.has(key)) continue; // keep unsynced local edit until queue flushes
-
-            if (rec.table === 'settings') {
-              if (rec.data && !rec.deletedAt) {
-                const targetId = rec.recordId || schoolId;
-                localStorage.setItem(
-                  `school_settings_${targetId}`,
-                  JSON.stringify({ ...rec.data, schoolId: targetId })
-                );
-                if (typeof rec.data.themeColor === 'string') {
-                  applyTheme(rec.data.themeColor);
-                }
-                updatedCount += 1;
+          if (rec.table === 'settings') {
+            if (rec.data && !rec.deletedAt) {
+              const targetId = rec.recordId || schoolId;
+              localStorage.setItem(
+                `school_settings_${targetId}`,
+                JSON.stringify({ ...rec.data, schoolId: targetId })
+              );
+              if (typeof rec.data.themeColor === 'string') {
+                applyTheme(rec.data.themeColor);
               }
-              continue;
-            }
-
-            const table = db.table(rec.table);
-            const numericId = /^\d+$/.test(rec.recordId) ? Number(rec.recordId) : rec.recordId;
-
-            if (rec.deletedAt) {
-              await table.delete(numericId);
-              updatedCount += 1;
-            } else if (rec.data) {
-              await table.put({
-                ...rec.data,
-                id: numericId,
-                schoolId: (rec.data.schoolId as string) || schoolId,
-              });
               updatedCount += 1;
             }
+            continue;
           }
-        } finally {
-          isApplyingCloudPull = false;
+
+          const table = db.table(rec.table);
+          const numericId = /^\d+$/.test(rec.recordId) ? Number(rec.recordId) : rec.recordId;
+
+          if (rec.deletedAt) {
+            await table.delete(numericId);
+            updatedCount += 1;
+          } else if (rec.data) {
+            await table.put({
+              ...rec.data,
+              id: numericId,
+              schoolId: (rec.data.schoolId as string) || schoolId,
+            });
+            updatedCount += 1;
+          }
         }
+      } finally {
+        isApplyingCloudPull = false;
       }
+    }
 
-      if (pullRes.data.serverTime) {
-        setCursor(schoolId, pullRes.data.serverTime);
-        lastOnlineTruthAt = pullRes.data.serverTime;
-      }
+    if (pullRes.data.serverTime) {
+      setCursor(schoolId, pullRes.data.serverTime);
+      lastOnlineTruthAt = pullRes.data.serverTime;
+    }
+    if (pullRes.data.version) {
+      lastCloudVersionBySchool.set(schoolId, pullRes.data.version);
+    }
 
-      // Safely backfill any legacy local records absent from D1 on full refresh
-      if (forceFull) {
+    if (forceFull) {
+      if (session?.role === 'Student' || session?.role === 'Parent') {
+        updatedCount += await reconcileRestrictedLocalCache(schoolId, session.role, serverKeys, dirtyKeys);
+      } else {
+        // Safely backfill any legacy local records absent from D1 on full refresh
         updatedCount += await backfillMissingLocalRecords(schoolId, session?.role, serverKeys);
       }
+    }
 
-      // Ensure student links remain accurate whenever cloud data refreshes
-      if (forceFull || records.some((r) => r.table === 'students' || r.table === 'classes')) {
+    // Ensure student links remain accurate whenever cloud data refreshes
+    if (forceFull || records.some((r) => r.table === 'students' || r.table === 'classes')) {
+      const prevPullState = isApplyingCloudPull;
+      if (session?.role === 'Student' || session?.role === 'Parent') {
+        isApplyingCloudPull = true;
+      }
+      try {
         await autoLinkStudentAccounts(schoolId);
+      } finally {
+        isApplyingCloudPull = prevPullState;
       }
+    }
 
-      if (updatedCount > 0) {
-        broadcastChange('all', schoolId);
-      }
+    if (updatedCount > 0) {
+      broadcastChange('all', schoolId);
     }
 
     await refreshPendingCount();
@@ -538,9 +671,121 @@ export async function pullCloudTruth(options?: {
       updatedCount,
       syncedAt: lastOnlineTruthAt || syncedAt,
       fullRefresh: forceFull,
+      error: !assignmentsRes.online && assignmentsRes.error ? assignmentsRes.error : undefined,
     };
   } finally {
     pullInFlight = false;
+    if (queuedFollowUpPull) {
+      const next = queuedFollowUpPull;
+      queuedFollowUpPull = null;
+      void pullCloudTruth(next);
+    }
+  }
+}
+
+/**
+ * Lightweight version-stamp check for fast fallback polling on phones when SSE is suspended.
+ */
+export async function checkCloudVersionAndPull(schoolId: string): Promise<PullCloudTruthResult | null> {
+  if (!canCallCloudApi()) return null;
+  const res = await apiFetch<{ version: string; serverTime: string; schoolId: string }>(
+    `/api/sync/version?schoolId=${encodeURIComponent(schoolId)}`,
+    { timeoutMs: 4000 }
+  );
+  if (res.status === 401) {
+    return {
+      online: false,
+      updatedCount: 0,
+      syncedAt: new Date().toISOString(),
+      fullRefresh: false,
+      authRequired: true,
+    };
+  }
+  if (!res.ok || !res.data) {
+    if (res.offline) return { online: false, updatedCount: 0, syncedAt: new Date().toISOString(), fullRefresh: false, error: res.error };
+    return { online: false, updatedCount: 0, syncedAt: new Date().toISOString(), fullRefresh: false, error: res.error };
+  }
+  const prevVersion = lastCloudVersionBySchool.get(schoolId);
+  if (!prevVersion || prevVersion !== res.data.version) {
+    return pullCloudTruth({ schoolId, forceFull: !prevVersion });
+  }
+  return {
+    online: true,
+    updatedCount: 0,
+    syncedAt: res.data.serverTime,
+    fullRefresh: false,
+  };
+}
+
+/**
+ * Open a real-time Server-Sent Events (SSE) push stream scoped by schoolId so
+ * every connected device (desktop, tablet, phone) receives live updates within ~1 second.
+ */
+export function startCloudRealtimeStream(
+  schoolId: string,
+  onSyncResult: (res: PullCloudTruthResult) => void
+): () => void {
+  if (typeof window === 'undefined' || typeof EventSource === 'undefined') {
+    return () => {};
+  }
+
+  stopCloudRealtimeStream();
+
+  let stopped = false;
+  const url = `/api/sync/stream?schoolId=${encodeURIComponent(schoolId)}`;
+
+  try {
+    const es = new EventSource(url, { withCredentials: true });
+    realtimeSource = es;
+
+    const handleVersion = (raw: string) => {
+      if (stopped) return;
+      try {
+        const parsed = JSON.parse(raw) as { version?: string };
+        const incoming = parsed?.version;
+        const prev = lastCloudVersionBySchool.get(schoolId);
+        if (incoming && incoming !== prev) {
+          void pullCloudTruth({ schoolId, forceFull: !prev }).then((result) => {
+            if (!stopped) onSyncResult(result);
+          });
+        }
+      } catch {
+        void pullCloudTruth({ schoolId, forceFull: false }).then((result) => {
+          if (!stopped) onSyncResult(result);
+        });
+      }
+    };
+
+    es.addEventListener('ready', (evt) => {
+      handleVersion((evt as MessageEvent).data);
+    });
+
+    es.addEventListener('update', (evt) => {
+      handleVersion((evt as MessageEvent).data);
+    });
+
+    es.onerror = () => {
+      // EventSource automatically reconnects using server's `retry: 1200` directive;
+      // fallback version polling in syncService covers restricted networks.
+    };
+  } catch {
+    return () => {};
+  }
+
+  return () => {
+    stopped = true;
+    stopCloudRealtimeStream();
+  };
+}
+
+export function stopCloudRealtimeStream(): void {
+  if (realtimeSource) {
+    try {
+      realtimeSource.close();
+    } catch {
+      // ignore
+    }
+    realtimeSource = null;
   }
 }
 

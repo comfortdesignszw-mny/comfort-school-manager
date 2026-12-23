@@ -576,13 +576,14 @@ export async function backfillLocalAssignmentsAndSubmissions(
 /**
  * Fast delta sync pull — fetches ONLY assignments & submissions updated since last cursor.
  * Uses a unified school-scoped cursor (except Parents, who stay scoped to their linked studentId).
+ * Never reports online: true when either API endpoint returns an error.
  */
 export async function syncAssignmentsDelta(options: {
   schoolId: string;
   classId?: number | null;
   studentId?: number | null;
   forceFull?: boolean;
-}): Promise<{ online: boolean; updatedCount: number; syncedAt: string; authRequired?: boolean }> {
+}): Promise<{ online: boolean; updatedCount: number; syncedAt: string; authRequired?: boolean; error?: string }> {
   const syncedAt = new Date().toISOString();
   if (!canCallCloudApi()) {
     return { online: false, updatedCount: 0, syncedAt };
@@ -590,6 +591,7 @@ export async function syncAssignmentsDelta(options: {
 
   const session = getCurrentSession();
   const isParent = session?.role === 'Parent';
+  const isRestricted = session?.role === 'Student' || isParent;
   // Unified cursor by school so switching classes or devices never skips rows
   const scope = isParent && options.studentId
     ? `${options.schoolId}_parent_${options.studentId}`
@@ -608,11 +610,11 @@ export async function syncAssignmentsDelta(options: {
   const [asgRes, subRes] = await Promise.all([
     apiFetch<{ serverTime: string; assignments: ServerAssignmentPayload[] }>(
       `/api/assignments?${asgParams.toString()}`,
-      { timeoutMs: options.forceFull ? 8000 : 5000 }
+      { timeoutMs: options.forceFull ? 10000 : 5000 }
     ),
     apiFetch<{ serverTime: string; submissions: ServerSubmissionPayload[] }>(
       `/api/assignment-submissions?${subParams.toString()}`,
-      { timeoutMs: options.forceFull ? 8000 : 5000 }
+      { timeoutMs: options.forceFull ? 10000 : 5000 }
     ),
   ]);
 
@@ -621,7 +623,16 @@ export async function syncAssignmentsDelta(options: {
   }
 
   if (asgRes.offline || subRes.offline) {
-    return { online: false, updatedCount: 0, syncedAt };
+    return { online: false, updatedCount: 0, syncedAt, error: asgRes.error || subRes.error };
+  }
+
+  if (!asgRes.ok || !subRes.ok) {
+    return {
+      online: false,
+      updatedCount: 0,
+      syncedAt,
+      error: asgRes.error || subRes.error || 'Failed to sync assignments from cloud.',
+    };
   }
 
   let updatedCount = 0;
@@ -629,14 +640,14 @@ export async function syncAssignmentsDelta(options: {
   let serverSubIds: Set<string> | undefined;
 
   // Always merge assignments FIRST so submissions can resolve their local parent assignment.id
-  if (asgRes.ok && asgRes.data) {
+  if (asgRes.data) {
     const serverAssignments = asgRes.data.assignments || [];
     serverAsgIds = new Set(serverAssignments.map((a) => a.syncId));
     updatedCount += await mergeAssignmentsFromServer(serverAssignments);
     if (asgRes.data.serverTime) writeCursor('asg', scope, asgRes.data.serverTime);
   }
 
-  if (subRes.ok && subRes.data) {
+  if (subRes.data) {
     const serverSubmissions = subRes.data.submissions || [];
     serverSubIds = new Set(serverSubmissions.map((s) => s.syncId));
     const merged = await mergeSubmissionsFromServer(serverSubmissions);
@@ -647,14 +658,34 @@ export async function syncAssignmentsDelta(options: {
     }
   }
 
-  // On full sync, backfill any pre-existing local assignments/submissions missing from D1
-  if (options.forceFull && asgRes.ok && subRes.ok && serverAsgIds && serverSubIds) {
-    const backfilled = await backfillLocalAssignmentsAndSubmissions(
-      options.schoolId,
-      serverAsgIds,
-      serverSubIds
-    );
-    updatedCount += backfilled;
+  // On full sync, Student/Parent reconcile strictly against D1; staff/admins backfill missing legacy rows
+  if (options.forceFull && serverAsgIds && serverSubIds) {
+    if (isRestricted) {
+      const localAsgs = await db.assignments.toArray();
+      const staleAsgIds = localAsgs
+        .filter((a) => a.id !== undefined && (!a.schoolId || a.schoolId === options.schoolId) && (!a.syncId || !serverAsgIds!.has(a.syncId)))
+        .map((a) => a.id!);
+      if (staleAsgIds.length > 0) {
+        await db.assignments.bulkDelete(staleAsgIds);
+        updatedCount += staleAsgIds.length;
+      }
+
+      const localSubs = await db.assignmentSubmissions.toArray();
+      const staleSubIds = localSubs
+        .filter((s) => s.id !== undefined && (!s.schoolId || s.schoolId === options.schoolId) && (!s.syncId || !serverSubIds!.has(s.syncId)))
+        .map((s) => s.id!);
+      if (staleSubIds.length > 0) {
+        await db.assignmentSubmissions.bulkDelete(staleSubIds);
+        updatedCount += staleSubIds.length;
+      }
+    } else {
+      const backfilled = await backfillLocalAssignmentsAndSubmissions(
+        options.schoolId,
+        serverAsgIds,
+        serverSubIds
+      );
+      updatedCount += backfilled;
+    }
   }
 
   if (updatedCount > 0) {
@@ -665,14 +696,14 @@ export async function syncAssignmentsDelta(options: {
 }
 
 /**
- * Subscribe to live assignment sync: instant BroadcastChannel + fast 4s delta polling while visible.
+ * Subscribe to live assignment sync: instant BroadcastChannel + fast 3s delta polling while visible.
  */
 export function startLiveAssignmentSync(options: {
   schoolId: string;
   classId?: number | null;
   studentId?: number | null;
   intervalMs?: number;
-  onSync?: (status: { online: boolean; updatedCount: number; syncedAt: string; authRequired?: boolean }) => void;
+  onSync?: (status: { online: boolean; updatedCount: number; syncedAt: string; authRequired?: boolean; error?: string }) => void;
 }): () => void {
   let stopped = false;
   let running = false;
@@ -693,22 +724,24 @@ export function startLiveAssignmentSync(options: {
     }
   };
 
-  void runPull(false);
+  void runPull(true);
 
   const timer = setInterval(() => {
     if (typeof document === 'undefined' || document.visibilityState === 'visible') {
       void runPull(false);
     }
-  }, options.intervalMs ?? 4000);
+  }, options.intervalMs ?? 3000);
 
   const handleFocus = () => void runPull(false);
   const handleOnline = () => void runPull(true);
+  const handlePageShow = () => void runPull(true);
   const handleVisibility = () => {
     if (document.visibilityState === 'visible') void runPull(false);
   };
 
   window.addEventListener('focus', handleFocus);
   window.addEventListener('online', handleOnline);
+  window.addEventListener('pageshow', handlePageShow);
   document.addEventListener('visibilitychange', handleVisibility);
 
   const unsubEvents = subscribeAssignmentEvents((evt) => {
@@ -722,6 +755,7 @@ export function startLiveAssignmentSync(options: {
     clearInterval(timer);
     window.removeEventListener('focus', handleFocus);
     window.removeEventListener('online', handleOnline);
+    window.removeEventListener('pageshow', handlePageShow);
     document.removeEventListener('visibilitychange', handleVisibility);
     unsubEvents();
   };

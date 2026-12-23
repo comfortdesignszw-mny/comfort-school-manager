@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { Menu, ArrowLeft, Cloud, CloudOff, RefreshCw } from 'lucide-react';
+import { Menu, ArrowLeft, Cloud, CloudOff, RefreshCw, Settings as SettingsIcon, X } from 'lucide-react';
 import Sidebar, { type ViewType } from './components/Sidebar';
 import Dashboard from './views/Dashboard';
 import Students from './views/Students';
@@ -18,7 +18,13 @@ import SchoolWebsite from './views/SchoolWebsite';
 import AuthPage from './views/AuthPage';
 import LockScreen from './components/LockScreen';
 import GlobalSearch from './components/GlobalSearch';
-import { seedInitialData, autoLinkStudentAccounts, getCurrentSession, setCurrentSession } from './db';
+import {
+  seedInitialData,
+  autoLinkStudentAccounts,
+  getCurrentSession,
+  setCurrentSession,
+  wipeOtherSchoolsLocalData,
+} from './db';
 import type { UserSession } from './types';
 import LegalModal from './components/LegalModal';
 import { apiFetch, canCallCloudApi, restoreOnlineSession, setOnlineToken } from './services/apiClient';
@@ -32,8 +38,11 @@ import {
   type SyncStatusState,
 } from './services/syncService';
 import {
+  checkCloudVersionAndPull,
   installCloudSyncHooks,
   pullCloudTruth,
+  runWithoutCloudSyncEcho,
+  startCloudRealtimeStream,
 } from './services/cloudSyncService';
 
 const STUDENT_ALLOWED_VIEWS = new Set<ViewType>([
@@ -73,15 +82,7 @@ const BURSAR_ALLOWED_VIEWS = new Set<ViewType>([
   'settings',
 ]);
 
-function getDefaultViewForRole(role?: UserSession['role'], schoolId?: string): ViewType {
-  // Redirect newly registered school admins once to finish setting up school & personal profile
-  if (
-    schoolId &&
-    (role === 'TenantAdmin' || role === 'PlatformOwner') &&
-    localStorage.getItem(`school_setup_done_${schoolId}`) !== 'true'
-  ) {
-    return 'settings';
-  }
+function getDefaultViewForRole(role?: UserSession['role']): ViewType {
   switch (role) {
     case 'PlatformOwner':
       return 'super-admin';
@@ -112,7 +113,7 @@ export default function App() {
 
   const [currentView, setCurrentView] = useState<ViewType>(() => {
     const s = getCurrentSession();
-    return getDefaultViewForRole(s?.role, s?.schoolId);
+    return getDefaultViewForRole(s?.role);
   });
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [isDark, setIsDark] = useState(() => {
@@ -120,6 +121,9 @@ export default function App() {
   });
 
   const [syncStatus, setSyncStatus] = useState<SyncStatusState>(() => getSyncStatus());
+  const [cloudSessionReady, setCloudSessionReady] = useState<boolean>(() => canCallCloudApi());
+  const [setupPromptDismissed, setSetupPromptDismissed] = useState(false);
+  const [setupDoneVersion, setSetupDoneVersion] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -127,44 +131,51 @@ export default function App() {
     registerOnlineSyncHandler(async (forceFull) => {
       const current = getCurrentSession();
       if (!current) return;
-      const result = await pullCloudTruth({
-        schoolId: current.schoolId,
-        forceFull,
-      });
-      if (cancelled) return;
+      const result = forceFull
+        ? await pullCloudTruth({ schoolId: current.schoolId, forceFull: true })
+        : await checkCloudVersionAndPull(current.schoolId);
+      if (cancelled || !result) return;
       if (result.authRequired) {
         setSyncStatusPatch({
           state: 'offline',
           source: 'local',
           authRequired: true,
+          lastError: 'Session expired — sign in again to resume real-time sync.',
         });
       } else if (result.online) {
         setSyncStatusPatch({
           state: 'online',
           source: 'cloud',
           authRequired: false,
+          lastError: result.error || null,
           lastSyncedAt: result.syncedAt,
         });
       } else {
         setSyncStatusPatch({
           state: 'offline',
           source: 'local',
+          lastError: result.error || null,
         });
       }
     });
 
-    seedInitialData()
-      .then(() => autoLinkStudentAccounts(getCurrentSession()?.schoolId))
-      .catch(console.error);
+    // Only seed offline demo data when not already authenticated online
+    const existingSession = getCurrentSession();
+    if (!existingSession || existingSession.authMode !== 'online') {
+      seedInitialData()
+        .then(() => autoLinkStudentAccounts(getCurrentSession()?.schoolId))
+        .catch(console.error);
+    }
 
     // Restore persistent HttpOnly cookie session on refresh / phone reopen and pull cloud truth immediately
-    const existingSession = getCurrentSession();
     if (existingSession) {
       void (async () => {
         const restored = await restoreOnlineSession();
         if (cancelled) return;
         if (restored.status === 'authenticated') {
-          setSyncStatusPatch({ state: 'syncing', source: 'cloud', authRequired: false });
+          localStorage.setItem('skip_demo_seed', 'true');
+          setCloudSessionReady(true);
+          setSyncStatusPatch({ state: 'syncing', source: 'cloud', authRequired: false, lastError: null });
           await syncPendingQueue();
           const pulled = await pullCloudTruth({
             schoolId: restored.user?.schoolId || existingSession.schoolId,
@@ -172,19 +183,36 @@ export default function App() {
           });
           if (cancelled) return;
           if (pulled.authRequired) {
-            setSyncStatusPatch({ state: 'offline', source: 'local', authRequired: true });
+            setCloudSessionReady(false);
+            setSyncStatusPatch({
+              state: 'offline',
+              source: 'local',
+              authRequired: true,
+              lastError: 'Session expired — sign in again to resume real-time sync.',
+            });
           } else if (pulled.online) {
             setSyncStatusPatch({
               state: 'online',
               source: 'cloud',
               authRequired: false,
+              lastError: pulled.error || null,
               lastSyncedAt: pulled.syncedAt,
             });
           } else {
-            setSyncStatusPatch({ state: 'offline', source: 'local' });
+            setSyncStatusPatch({
+              state: 'offline',
+              source: 'local',
+              lastError: pulled.error || null,
+            });
           }
         } else if (restored.status === 'unauthenticated' && existingSession.authMode === 'online') {
-          setSyncStatusPatch({ state: 'offline', source: 'local', authRequired: true });
+          setCloudSessionReady(false);
+          setSyncStatusPatch({
+            state: 'offline',
+            source: 'local',
+            authRequired: true,
+            lastError: 'Session expired — sign in again to resume real-time sync.',
+          });
         } else if (restored.status === 'offline') {
           setSyncStatusPatch({ state: 'offline', source: 'local' });
         }
@@ -200,6 +228,36 @@ export default function App() {
       registerOnlineSyncHandler(null);
     };
   }, []);
+
+  // Open real-time Server-Sent Events (SSE) push stream for the active school so all devices update together
+  useEffect(() => {
+    if (!session?.schoolId || session.authMode !== 'online' || !cloudSessionReady || !canCallCloudApi()) return;
+    return startCloudRealtimeStream(session.schoolId, (res) => {
+      if (res.authRequired) {
+        setCloudSessionReady(false);
+        setSyncStatusPatch({
+          state: 'offline',
+          source: 'local',
+          authRequired: true,
+          lastError: 'Session expired — sign in again to resume real-time sync.',
+        });
+      } else if (res.online) {
+        setSyncStatusPatch({
+          state: 'online',
+          source: 'cloud',
+          authRequired: false,
+          lastError: res.error || null,
+          lastSyncedAt: res.syncedAt,
+        });
+      } else if (res.error) {
+        setSyncStatusPatch({
+          state: 'offline',
+          source: 'local',
+          lastError: res.error,
+        });
+      }
+    });
+  }, [session?.schoolId, session?.userId, session?.authMode, cloudSessionReady]);
 
   const [isAppLocked, setIsAppLocked] = useState(() => {
     return localStorage.getItem('app_lock_enabled') === 'true';
@@ -226,23 +284,36 @@ export default function App() {
 
   const handleAuthSuccess = (newSession: UserSession) => {
     setSession(newSession);
-    setCurrentView(getDefaultViewForRole(newSession.role, newSession.schoolId));
+    setCurrentView(getDefaultViewForRole(newSession.role));
+    setSetupPromptDismissed(false);
+    setSetupDoneVersion((v) => v + 1);
     setUnauthPage('landing');
     if (newSession.authMode === 'online') {
-      // Cloud is the source of truth on active connection: flush any queued writes, then pull full fresh state
-      setSyncStatusPatch({ state: 'syncing', source: 'cloud' });
+      setCloudSessionReady(true);
+      // Prevent demo seed rows from polluting real cloud schools on phones & fresh browsers
+      localStorage.setItem('skip_demo_seed', 'true');
+      setSyncStatusPatch({ state: 'syncing', source: 'cloud', authRequired: false, lastError: null });
       void (async () => {
+        if (newSession.role !== 'PlatformOwner') {
+          await runWithoutCloudSyncEcho(() =>
+            wipeOtherSchoolsLocalData(newSession.schoolId, newSession.userId)
+          ).catch(console.error);
+        }
         await syncPendingQueue();
         const pulled = await pullCloudTruth({
           schoolId: newSession.schoolId,
           forceFull: true,
         });
         setSyncStatusPatch(
-          pulled.online
-            ? { state: 'online', source: 'cloud', lastSyncedAt: pulled.syncedAt }
-            : { state: 'offline', source: 'local' }
+          pulled.authRequired
+            ? { state: 'offline', source: 'local', authRequired: true, lastError: 'Session expired — please sign in again.' }
+            : pulled.online
+              ? { state: 'online', source: 'cloud', authRequired: false, lastError: pulled.error || null, lastSyncedAt: pulled.syncedAt }
+              : { state: 'offline', source: 'local', lastError: pulled.error || null }
         );
       })();
+    } else {
+      setCloudSessionReady(false);
     }
   };
 
@@ -250,12 +321,19 @@ export default function App() {
     if (canCallCloudApi()) {
       void apiFetch('/api/auth/logout', { method: 'POST' });
     }
+    setCloudSessionReady(false);
     setOnlineToken(null);
     setCurrentSession(null);
     setSession(null);
     setIsSidebarOpen(false);
     setUnauthPage('landing');
   };
+
+  useEffect(() => {
+    const onSetupDone = () => setSetupDoneVersion((v) => v + 1);
+    window.addEventListener('comfort:school-setup-done', onSetupDone);
+    return () => window.removeEventListener('comfort:school-setup-done', onSetupDone);
+  }, []);
 
   if (!session) {
     if (unauthPage === 'auth') {
@@ -282,10 +360,24 @@ export default function App() {
 
   const isStudent = session.role === 'Student';
   const isParent = session.role === 'Parent';
-  const defaultView = getDefaultViewForRole(session.role, session.schoolId);
+  const defaultView = getDefaultViewForRole(session.role);
   const effectiveView: ViewType = isViewAllowedForRole(currentView, session.role)
     ? currentView
     : defaultView;
+
+  const isAdminOrSuperAdmin =
+    session.role === 'PlatformOwner' ||
+    session.role === 'TenantAdmin' ||
+    session.role === 'HeadTeacher';
+  void setupDoneVersion;
+  const isSchoolSetupDone =
+    !!session.schoolId &&
+    localStorage.getItem(`school_setup_done_${session.schoolId}`) === 'true';
+  const showAdminSetupPrompt =
+    isAdminOrSuperAdmin &&
+    effectiveView !== 'settings' &&
+    !isSchoolSetupDone &&
+    !setupPromptDismissed;
 
   const navigateView = (view: ViewType) => {
     setCurrentView(isViewAllowedForRole(view, session.role) ? view : defaultView);
@@ -387,10 +479,10 @@ export default function App() {
                     const pulled = await pullCloudTruth({ schoolId: current.schoolId, forceFull: true });
                     setSyncStatusPatch(
                       pulled.authRequired
-                        ? { state: 'offline', source: 'local', authRequired: true }
+                        ? { state: 'offline', source: 'local', authRequired: true, lastError: 'Session expired — please sign in again.' }
                         : pulled.online
-                          ? { state: 'online', source: 'cloud', authRequired: false, lastSyncedAt: pulled.syncedAt }
-                          : { state: 'offline', source: 'local' }
+                          ? { state: 'online', source: 'cloud', authRequired: false, lastError: pulled.error || null, lastSyncedAt: pulled.syncedAt }
+                          : { state: 'offline', source: 'local', lastError: pulled.error || null }
                     );
                   }
                 })();
@@ -401,14 +493,16 @@ export default function App() {
                   ? 'Syncing with cloud database...'
                   : syncStatus.authRequired
                     ? 'Cloud session expired — sign out and sign back in once to resume multi-device sync'
-                    : syncStatus.pendingCount > 0
-                      ? `${syncStatus.pendingCount} pending change(s) queued — tap to sync now`
-                      : syncStatus.state === 'offline'
-                        ? 'Offline (showing local cache) — retrying automatically every 4s'
-                        : `Cloud database live${syncStatus.lastSyncedAt ? ` (last synced ${new Date(syncStatus.lastSyncedAt).toLocaleTimeString()})` : ''} — tap to refresh now`
+                    : syncStatus.lastError
+                      ? `${syncStatus.lastError} — tap to retry`
+                      : syncStatus.pendingCount > 0
+                        ? `${syncStatus.pendingCount} pending change(s) queued — tap to sync now`
+                        : syncStatus.state === 'offline'
+                          ? 'Offline (showing local cache) — retrying automatically'
+                          : `Cloud database live (real-time sync active)${syncStatus.lastSyncedAt ? ` — last synced ${new Date(syncStatus.lastSyncedAt).toLocaleTimeString()}` : ''} — tap to refresh now`
               }
               className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs font-bold border transition-colors cursor-pointer shrink-0 ${
-                syncStatus.authRequired
+                syncStatus.authRequired || (syncStatus.state === 'offline' && !!syncStatus.lastError)
                   ? 'bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-500/30 hover:bg-rose-100'
                   : syncStatus.state === 'offline'
                     ? 'bg-amber-50 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-500/30 hover:bg-amber-100'
@@ -430,7 +524,7 @@ export default function App() {
               ) : syncStatus.state === 'offline' ? (
                 <>
                   <CloudOff className="w-3.5 h-3.5" />
-                  <span>{syncStatus.pendingCount > 0 ? `Offline (${syncStatus.pendingCount})` : 'Local Cache'}</span>
+                  <span>{syncStatus.pendingCount > 0 ? `Offline (${syncStatus.pendingCount})` : syncStatus.lastError ? 'Sync Error' : 'Local Cache'}</span>
                 </>
               ) : syncStatus.pendingCount > 0 ? (
                 <>
@@ -456,6 +550,42 @@ export default function App() {
         <div className="flex-1 overflow-auto p-4 md:p-6 lg:p-8 flex flex-col bg-white dark:bg-slate-950">
           <div className="max-w-7xl mx-auto w-full flex-1 flex flex-col justify-between">
             <div className="w-full flex-1 relative">
+              {showAdminSetupPrompt && (
+                <div className="mb-5 p-3.5 sm:p-4 rounded-2xl border border-primary/30 bg-blue-50/90 dark:bg-cyan-950/30 dark:border-cyan-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-3 print:hidden">
+                  <div className="flex items-start gap-3">
+                    <div className="w-9 h-9 rounded-xl bg-primary/10 dark:bg-cyan-500/20 text-primary dark:text-cyan-300 flex items-center justify-center shrink-0 mt-0.5">
+                      <SettingsIcon className="w-4 h-4" />
+                    </div>
+                    <div className="space-y-0.5">
+                      <p className="text-sm font-extrabold text-[#111111] dark:text-white">
+                        Finish setting up your School &amp; Admin Profile
+                      </p>
+                      <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
+                        Visit <strong>Settings</strong> to complete your school profile (logo, contacts, address, school fees, billing terms &amp; start time) and your personal Admin profile (profile photo &amp; contact details).
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+                    <button
+                      type="button"
+                      onClick={() => navigateView('settings')}
+                      className="px-3.5 py-2 rounded-xl bg-primary text-white text-xs font-extrabold hover:opacity-95 transition-opacity cursor-pointer"
+                    >
+                      Go to Settings
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSetupPromptDismissed(true)}
+                      className="p-2 rounded-xl text-slate-500 hover:bg-white/70 dark:hover:bg-slate-800 cursor-pointer"
+                      aria-label="Dismiss setup reminder"
+                      title="Dismiss reminder"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div key={effectiveView} className="animate-view-enter h-full">
                 {renderView()}
               </div>
