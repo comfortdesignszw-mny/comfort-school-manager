@@ -13,6 +13,7 @@ interface AvailableTeacher {
   fullName: string;
   title: string;
   userId?: string;
+  username?: string;
   source: 'account' | 'staff' | 'both';
   assignedClassIds: number[];
 }
@@ -124,6 +125,7 @@ export default function Classes() {
           fullName: u.fullName || u.username,
           title: 'Teacher Account',
           userId: u.id,
+          username: u.username,
           source: 'account',
           assignedClassIds: [...(u.assignedClassIds || [])],
         });
@@ -205,6 +207,63 @@ export default function Classes() {
     setTimeout(() => setAssignToast(''), 5000);
   };
 
+  const handleQuickAssignSubjectTeacher = async (cls: Class, subjectName: string, nextTeacherName: string) => {
+    if (!cls.id || isTeacher) return;
+    const trimmed = nextTeacherName.trim();
+    const prevNames = collectClassTeacherNames(cls);
+    const matched = availableTeachers.find(
+      (t) => t.fullName.trim().toLowerCase() === trimmed.toLowerCase()
+    );
+    const nextSubjectTeachers = (cls.subjectTeachers || []).map((st) =>
+      st.subject === subjectName
+        ? {
+            ...st,
+            teacherName: trimmed,
+            teacherId: matched?.userId,
+            teacherUsername: matched?.username,
+            periodLabel: st.periodLabel || `${cls.name} • ${subjectName} Period`,
+          }
+        : st
+    );
+    const updatedClass: Class = { ...cls, subjectTeachers: nextSubjectTeachers };
+    await db.classes.put(updatedClass);
+    await syncTeacherClassAssignments({
+      classId: cls.id,
+      className: cls.name,
+      schoolId: activeSchoolId,
+      newTeacherNames: collectClassTeacherNames(updatedClass),
+      previousTeacherNames: prevNames,
+      actorId: session?.userId || 'system',
+      actorName: session?.fullName || 'Admin',
+    });
+    setAssignToast(
+      trimmed
+        ? `${trimmed} assigned to teach ${subjectName} in ${cls.name}.`
+        : `${subjectName} teacher cleared in ${cls.name}.`
+    );
+    setTimeout(() => setAssignToast(''), 4500);
+  };
+
+  const handleSyncSubjectsToClassStudents = async (cls: Class) => {
+    if (!cls.id || isTeacher) return;
+    const classSubjects = (cls.subjectTeachers || []).map((st) => st.subject).filter(Boolean);
+    if (classSubjects.length === 0) return;
+    const targetStudents = students.filter((s) => s.schoolData?.classId === cls.id && s.id !== undefined);
+    const now = new Date().toISOString();
+    await db.transaction('rw', [db.students], async () => {
+      for (const s of targetStudents) {
+        const merged = Array.from(new Set([...(s.schoolData?.assignedSubjects || []), ...classSubjects]));
+        await db.students.update(s.id!, {
+          schoolId: s.schoolId || activeSchoolId,
+          schoolData: { ...(s.schoolData || {}), assignedSubjects: merged },
+          updatedAt: now,
+        });
+      }
+    });
+    setAssignToast(`Synced ${classSubjects.length} subject(s) to all ${targetStudents.length} students in ${cls.name}.`);
+    setTimeout(() => setAssignToast(''), 5000);
+  };
+
   const getSubjectsForClass = (cls: Class, mode: string) => {
     if (mode === 'Primary') {
       return ['Mathematics', 'English', 'Science', 'Social Studies', 'Arts'];
@@ -229,13 +288,20 @@ export default function Classes() {
   const getSubjectStudentStats = (clsObj: Class) => {
     const clsSts = students.filter(s => s.schoolData?.classId === clsObj.id);
     const stats: { [subject: string]: number } = {};
+    const classSubjDefaults = (clsObj.subjectTeachers || []).map((st) => st.subject).filter(Boolean);
+    // Ensure every configured subject on the class appears in the list even before students pick subjects
+    classSubjDefaults.forEach((sub) => {
+      if (stats[sub] === undefined) stats[sub] = 0;
+    });
     
     clsSts.forEach(student => {
       let subjs: string[] = [];
       if (settings.systemMode === 'Primary') {
         subjs = ['Mathematics', 'English', 'Science', 'Social Studies', 'Arts'];
-      } else if (settings.systemMode === 'Secondary') {
-        subjs = student.schoolData?.assignedSubjects || [];
+      } else if (settings.systemMode === 'Secondary' || settings.systemMode === 'Combined') {
+        subjs = student.schoolData?.assignedSubjects && student.schoolData.assignedSubjects.length > 0
+          ? student.schoolData.assignedSubjects
+          : classSubjDefaults;
       } else { // Tertiary
         subjs = student.schoolData?.assignedSubjects || [];
         if (subjs.length === 0 && clsObj.courses) {
@@ -266,6 +332,7 @@ export default function Classes() {
         }
         
         await db.students.add({
+          schoolId: activeSchoolId,
           fullName: demoNames[i],
           dob: '2012-05-15',
           gender: i === 1 ? 'Male' : 'Female',
@@ -274,7 +341,7 @@ export default function Classes() {
           guardianData: [{ name: `Guardian of ${firstNames[i]}`, relation: 'Parent', contact: '+15550199', address: '123 School Rd' }],
           schoolData: {
             classId: activeClassId,
-            assignedSubjects: settings.systemMode === 'Secondary' ? subjects : [],
+            assignedSubjects: settings.systemMode === 'Secondary' || settings.systemMode === 'Combined' ? subjects : [],
             marks
           }
         });
@@ -719,6 +786,74 @@ export default function Classes() {
             </div>
           )}
 
+          {/* Arranged Subject Periods & Teachers */}
+          {(settings.systemMode === 'Secondary' || settings.systemMode === 'Combined') && (
+            <div className="pt-4 border-t border-gray-200 dark:border-slate-800 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h4 className="text-sm font-bold text-gray-900 dark:text-white flex items-center gap-2">
+                  <BookOpen className="w-4 h-4 text-primary" />
+                  Subject Periods &amp; Assigned Teachers ({selectedClassObj.name})
+                </h4>
+                {!isTeacher && (selectedClassObj.subjectTeachers || []).length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void handleSyncSubjectsToClassStudents(selectedClassObj)}
+                    className="px-3 py-1.5 rounded-lg bg-primary/10 hover:bg-primary/20 text-primary dark:text-cyan-300 text-xs font-bold cursor-pointer"
+                  >
+                    Sync Class Subjects to All {classStudents.length} Students
+                  </button>
+                )}
+              </div>
+              {(selectedClassObj.subjectTeachers || []).length === 0 ? (
+                <p className="text-xs text-gray-400 italic">
+                  No subject teachers assigned yet. Click Edit Details to add Mathematics, Geography, Shona, Ndebele, English Literature, Biology, Business Studies, etc.
+                </p>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                  {(selectedClassObj.subjectTeachers || []).map((st) => {
+                    const stats = getSubjectStudentStats(selectedClassObj);
+                    const enrolledCount = stats[st.subject] || 0;
+                    return (
+                      <div key={st.subject} className="p-3 rounded-xl bg-gray-50 dark:bg-slate-800/50 border border-gray-200 dark:border-slate-700 space-y-2 text-xs">
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <div className="font-bold text-gray-900 dark:text-white">
+                              {st.periodLabel || `${selectedClassObj.name} • ${st.subject} Period`}
+                            </div>
+                            <span className="text-[10px] font-extrabold text-primary dark:text-cyan-400">
+                              {enrolledCount} {enrolledCount === 1 ? 'student' : 'students'} studying
+                            </span>
+                          </div>
+                        </div>
+                        {!isTeacher ? (
+                          <select
+                            value={st.teacherName || ''}
+                            onChange={(e) => void handleQuickAssignSubjectTeacher(selectedClassObj, st.subject, e.target.value)}
+                            className="w-full rounded-lg border border-gray-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1.5 text-xs font-bold text-gray-900 dark:text-white cursor-pointer"
+                          >
+                            <option value="">-- Assign Teacher --</option>
+                            {availableTeachers.map((t) => (
+                              <option key={t.key} value={t.fullName}>
+                                {t.fullName}
+                              </option>
+                            ))}
+                            {st.teacherName && !availableTeachers.some((t) => t.fullName.toLowerCase() === st.teacherName.toLowerCase()) && (
+                              <option value={st.teacherName}>{st.teacherName}</option>
+                            )}
+                          </select>
+                        ) : (
+                          <div className="text-[11px] font-semibold text-gray-600 dark:text-slate-300">
+                            Teacher: {st.teacherName || 'Unassigned'}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Class Timetable / Roster Display */}
           <div className="pt-4 border-t border-gray-200 dark:border-slate-800 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -823,26 +958,43 @@ interface ClassModalProps {
 }
 
 const SECONDARY_SUBJECT_OPTIONS = [
-  'English',
-  'Geography',
   'Mathematics',
-  'Physics',
-  'Combined Science',
-  'Commerce',
-  'Business Studies',
-  'Accounting',
-  'Ndebele',
+  'English Language',
+  'English Literature',
+  'Geography',
   'Shona',
-  'History',
-  'Chemistry',
-  'Agriculture',
+  'Ndebele',
   'Biology',
+  'Business Studies',
+  'Combined Science',
+  'Physics',
+  'Chemistry',
+  'Commerce',
+  'Accounting',
+  'Economics',
+  'History',
+  'Heritage Studies',
+  'Agriculture',
+  'Computer Science',
   'Food and Nutrition',
   'Religious Studies',
   'Sociology',
-  'Computer Science',
+  'Visual Arts',
+  'English',
   'Literature',
-  'Visual Arts'
+];
+
+const STANDARD_SECONDARY_PRESET = [
+  'Mathematics',
+  'English Language',
+  'English Literature',
+  'Shona',
+  'Ndebele',
+  'Geography',
+  'Biology',
+  'Business Studies',
+  'Combined Science',
+  'History',
 ];
 
 function ClassModal({ classToEdit, onClose, systemMode, availableTeachers }: ClassModalProps) {
@@ -853,7 +1005,7 @@ function ClassModal({ classToEdit, onClose, systemMode, availableTeachers }: Cla
   const [teacher, setTeacher] = useState(classToEdit?.assignedTeacherName || '');
 
   // Secondary Subject-Teachers State
-  const [subjectTeachers, setSubjectTeachers] = useState<{ subject: string; teacherName: string }[]>(classToEdit?.subjectTeachers || []);
+  const [subjectTeachers, setSubjectTeachers] = useState<NonNullable<Class['subjectTeachers']>>(classToEdit?.subjectTeachers || []);
   const [newSubject, setNewSubject] = useState(SECONDARY_SUBJECT_OPTIONS[0]);
   const [newSubjTeacher, setNewSubjTeacher] = useState('');
 
@@ -893,8 +1045,32 @@ function ClassModal({ classToEdit, onClose, systemMode, availableTeachers }: Cla
       setFormError(`Subject "${newSubject}" is already assigned in this class. Remove the previous entry first.`);
       return;
     }
-    setSubjectTeachers([...subjectTeachers, { subject: newSubject, teacherName: newSubjTeacher.trim() }]);
+    const matched = availableTeachers.find(
+      (t) => t.fullName.trim().toLowerCase() === newSubjTeacher.trim().toLowerCase()
+    );
+    setSubjectTeachers([
+      ...subjectTeachers,
+      {
+        subject: newSubject,
+        teacherName: newSubjTeacher.trim(),
+        teacherId: matched?.userId,
+        teacherUsername: matched?.username,
+        periodLabel: `${name.trim() || 'Class'} • ${newSubject} Period`,
+      },
+    ]);
     setNewSubjTeacher('');
+  };
+
+  const addStandardSecondarySubjects = () => {
+    const existing = new Set(subjectTeachers.map((st) => st.subject.toLowerCase()));
+    const additions = STANDARD_SECONDARY_PRESET.filter((s) => !existing.has(s.toLowerCase())).map((subj) => ({
+      subject: subj,
+      teacherName: '',
+      periodLabel: `${name.trim() || 'Class'} • ${subj} Period`,
+    }));
+    if (additions.length > 0) {
+      setSubjectTeachers([...subjectTeachers, ...additions]);
+    }
   };
 
   const removeSubjectTeacher = (idx: number) => {
@@ -1029,19 +1205,57 @@ function ClassModal({ classToEdit, onClose, systemMode, availableTeachers }: Cla
           {(systemMode === 'Secondary' || systemMode === 'Combined') && (
             <div className="space-y-4 border-t pt-4 border-gray-100">
               <div>
-                <span className="block text-sm font-semibold text-gray-800 mb-2">Subject - Teacher Assignments</span>
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                  <span className="block text-sm font-semibold text-gray-800">Subject - Teacher Assignments</span>
+                  <button
+                    type="button"
+                    onClick={addStandardSecondarySubjects}
+                    className="text-[11px] font-bold text-primary hover:underline cursor-pointer"
+                  >
+                    + Add Standard Secondary Subjects
+                  </button>
+                </div>
                 
                 {subjectTeachers.length === 0 ? (
                   <p className="text-xs text-gray-400 italic bg-gray-50 p-2 rounded">No subject-teacher assignments added yet.</p>
                 ) : (
-                  <div className="space-y-1.5 max-h-36 overflow-y-auto mb-3">
+                  <div className="space-y-1.5 max-h-48 overflow-y-auto mb-3">
                     {subjectTeachers.map((st, i) => (
-                      <div key={i} className="flex justify-between items-center bg-gray-50 border p-2 rounded-lg text-xs">
-                        <div>
+                      <div key={i} className="flex justify-between items-center gap-2 bg-gray-50 border p-2 rounded-lg text-xs">
+                        <div className="min-w-0 flex-1">
                           <span className="font-bold text-gray-900">{st.subject}</span>
-                          <span className="text-gray-400 mx-1">&bull;</span>
-                          <span className="text-gray-600 font-medium">{st.teacherName}</span>
+                          <span className="block text-[10px] text-gray-400">{st.periodLabel || `${name.trim() || 'Class'} • ${st.subject} Period`}</span>
                         </div>
+                        <select
+                          value={st.teacherName}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            const matched = availableTeachers.find(
+                              (t) => t.fullName.trim().toLowerCase() === val.trim().toLowerCase()
+                            );
+                            setSubjectTeachers(
+                              subjectTeachers.map((item, idx) =>
+                                idx === i
+                                  ? {
+                                      ...item,
+                                      teacherName: val,
+                                      teacherId: matched?.userId,
+                                      teacherUsername: matched?.username,
+                                    }
+                                  : item
+                              )
+                            );
+                          }}
+                          className="rounded border border-gray-200 bg-white px-2 py-1 text-[11px] font-semibold max-w-[165px]"
+                        >
+                          <option value="">Assign Teacher...</option>
+                          {availableTeachers.map((t) => (
+                            <option key={t.key} value={t.fullName}>{t.fullName}</option>
+                          ))}
+                          {st.teacherName && !availableTeachers.some((t) => t.fullName.toLowerCase() === st.teacherName.toLowerCase()) && (
+                            <option value={st.teacherName}>{st.teacherName}</option>
+                          )}
+                        </select>
                         <button type="button" onClick={() => removeSubjectTeacher(i)} className="text-red-500 hover:text-red-700 hover:bg-red-50 p-1 rounded-md">
                           <Trash2 className="w-3.5 h-3.5"/>
                         </button>

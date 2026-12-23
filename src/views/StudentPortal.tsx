@@ -130,11 +130,17 @@ export default function StudentPortal() {
     return db.attendance.where('studentId').equals(student.id).toArray();
   }, [student?.id]) || [];
 
-  // Assignments for this student's class ONLY
+  // Assignments for this student's class AND enrolled subjects ONLY
   const assignments = useLiveQuery(async () => {
     if (!student?.schoolData?.classId) return [];
-    return db.assignments.where('classId').equals(student.schoolData.classId).reverse().sortBy('createdAt');
-  }, [student?.schoolData?.classId]) || [];
+    const list = await db.assignments.where('classId').equals(student.schoolData.classId).reverse().sortBy('createdAt');
+    const enrolledSubjects = (student.schoolData?.assignedSubjects || [])
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    if (enrolledSubjects.length === 0) return list;
+    const allowedSet = new Set(enrolledSubjects);
+    return list.filter((a) => !a.subject || allowedSet.has(a.subject.trim().toLowerCase()));
+  }, [student?.schoolData?.classId, (student?.schoolData?.assignedSubjects || []).join('|')]) || [];
 
   // Strictly THIS student's submissions ONLY — never another student's answers or grades
   const mySubmissions = useLiveQuery(async () => {
@@ -171,6 +177,7 @@ export default function StudentPortal() {
     setSyncStatus((prev) => ({ ...prev, syncing: true }));
     void pullCloudTruth({ schoolId: activeSchoolId, forceFull: true }).then((res) => {
       if (cancelled) return;
+      void autoLinkStudentAccounts(activeSchoolId);
       const globalOffline = getSyncStatus().state === 'offline';
       setSyncStatus((prev) =>
         res.offline && !globalOffline
@@ -538,6 +545,57 @@ export default function StudentPortal() {
         </div>
       </div>
 
+      {/* My Subjects & Assigned Teachers (Class Periods) */}
+      {(() => {
+        const classSubjectTeachers = studentClass?.subjectTeachers || [];
+        const enrolledList = student.schoolData?.assignedSubjects || [];
+        const subjectNames =
+          enrolledList.length > 0
+            ? enrolledList
+            : classSubjectTeachers.map((st) => st.subject).filter(Boolean);
+        if (subjectNames.length === 0) return null;
+        return (
+          <div className="bg-white dark:bg-slate-900 border border-gray-200 dark:border-cyan-900/30 p-6 rounded-2xl shadow-sm space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="font-bold text-lg text-gray-900 dark:text-white flex items-center gap-2">
+                <BookOpen className="w-5 h-5 text-emerald-600" /> My Subjects &amp; Assigned Teachers
+              </h3>
+              {studentClass && (
+                <span className="text-xs font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 px-3 py-1 rounded-full">
+                  {studentClass.name} &bull; {subjectNames.length} Subject{subjectNames.length === 1 ? '' : 's'}
+                </span>
+              )}
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              {subjectNames.map((subjName) => {
+                const match = classSubjectTeachers.find(
+                  (st) => st.subject.trim().toLowerCase() === subjName.trim().toLowerCase()
+                );
+                const teacherLabel =
+                  match?.teacherName || studentClass?.assignedTeacherName || 'Assigned Teacher';
+                const periodTitle =
+                  match?.periodLabel ||
+                  (studentClass ? `${studentClass.name} • ${subjName} Period` : `${subjName} Period`);
+                return (
+                  <div
+                    key={subjName}
+                    className="p-3.5 rounded-xl bg-emerald-50/50 dark:bg-slate-800/70 border border-emerald-100 dark:border-slate-700 space-y-1"
+                  >
+                    <div className="text-[11px] font-bold uppercase tracking-wide text-emerald-700 dark:text-emerald-400">
+                      {periodTitle}
+                    </div>
+                    <div className="font-black text-sm text-gray-900 dark:text-white">{subjName}</div>
+                    <div className="text-xs text-slate-600 dark:text-slate-300">
+                      Teacher: <strong>{teacherLabel}</strong>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Private Subject Results & Grades */}
       <div className="bg-white dark:bg-slate-900 border border-gray-200 dark:border-cyan-900/30 p-6 rounded-2xl shadow-sm">
         <h3 className="font-bold text-lg text-gray-900 dark:text-white mb-4 flex items-center gap-2">
@@ -676,7 +734,9 @@ export default function StudentPortal() {
                         )}
                       </div>
                       <h4 className="font-black text-base text-[#111111] dark:text-white">{a.title}</h4>
-                      <p className="text-xs text-slate-500">By {a.teacherName} &bull; Due {a.dueDate} &bull; Out of {a.maxScore}</p>
+                      <p className="text-xs text-slate-500">
+                        {a.subject} Teacher: <strong className="text-slate-700 dark:text-slate-300">{a.teacherName}</strong> &bull; Due {a.dueDate} &bull; Out of {a.maxScore}
+                      </p>
                     </div>
                     <button
                       type="button"

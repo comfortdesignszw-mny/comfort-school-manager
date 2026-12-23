@@ -66,30 +66,81 @@ export default function Assignments() {
     [session?.userId]
   );
 
-  // Determine which classes this teacher has WRITE access to
-  const writableClassIds = useMemo(() => {
-    if (isAdmin) return new Set(classes.map((c) => c.id!).filter(Boolean));
-    const ids = new Set<number>();
-    if (currentUserRecord?.assignedClassIds) {
-      currentUserRecord.assignedClassIds.forEach((id) => ids.add(id));
-    }
-    const myName = (session?.fullName || '').trim().toLowerCase();
-    if (myName) {
+  const normalizeTeacherName = (name?: string) =>
+    (name || '')
+      .trim()
+      .toLowerCase()
+      .replace(/^(mr|mrs|ms|miss|dr|prof|madam|sir)\.?\s+/i, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  // Compute homeroom classes, subject-only classes, and exact subject permissions for this user
+  const { writableClassIds, homeroomClassIds, teacherSubjectsByClass } = useMemo(() => {
+    const writable = new Set<number>();
+    const homeroom = new Set<number>();
+    const subjectsMap = new Map<number, Set<string>>();
+
+    if (isAdmin) {
       classes.forEach((c) => {
         if (!c.id) return;
-        if (c.assignedTeacherName && c.assignedTeacherName.trim().toLowerCase() === myName) {
-          ids.add(c.id);
+        writable.add(c.id);
+        homeroom.add(c.id);
+      });
+      return { writableClassIds: writable, homeroomClassIds: homeroom, teacherSubjectsByClass: subjectsMap };
+    }
+
+    const myId = (session?.userId || '').trim();
+    const myUsername = (session?.username || '').trim().toLowerCase();
+    const myExactName = (session?.fullName || '').trim().toLowerCase();
+    const myNormName = normalizeTeacherName(session?.fullName);
+
+    const matchesTeacher = (candidateName?: string, candidateId?: string, candidateUsername?: string) => {
+      if (myId && candidateId && candidateId === myId) return true;
+      if (myUsername && candidateUsername && candidateUsername.trim().toLowerCase() === myUsername) return true;
+      const cExact = (candidateName || '').trim().toLowerCase();
+      if (myExactName && cExact && cExact === myExactName) return true;
+      const cNorm = normalizeTeacherName(candidateName);
+      if (myNormName && cNorm && cNorm === myNormName) return true;
+      return false;
+    };
+
+    classes.forEach((c) => {
+      if (!c.id) return;
+      if (matchesTeacher(c.assignedTeacherName)) {
+        writable.add(c.id);
+        homeroom.add(c.id);
+      }
+      (c.subjectTeachers || []).forEach((st) => {
+        if (matchesTeacher(st.teacherName, st.teacherId, st.teacherUsername)) {
+          writable.add(c.id!);
+          const set = subjectsMap.get(c.id!) || new Set<string>();
+          if (st.subject?.trim()) set.add(st.subject.trim().toLowerCase());
+          subjectsMap.set(c.id!, set);
         }
-        if (c.subjectTeachers?.some((st) => st.teacherName.trim().toLowerCase() === myName)) {
-          ids.add(c.id);
+      });
+      (c.courses || []).forEach((co) => {
+        if (matchesTeacher(co.lecturer)) {
+          writable.add(c.id!);
+          const set = subjectsMap.get(c.id!) || new Set<string>();
+          if (co.code?.trim()) set.add(co.code.trim().toLowerCase());
+          if (co.title?.trim()) set.add(co.title.trim().toLowerCase());
+          subjectsMap.set(c.id!, set);
         }
-        if (c.courses?.some((co) => co.lecturer?.trim().toLowerCase() === myName)) {
-          ids.add(c.id);
+      });
+    });
+
+    // Fallback for explicit assignedClassIds if no explicit subject/homeroom matched yet
+    if (currentUserRecord?.assignedClassIds) {
+      currentUserRecord.assignedClassIds.forEach((id) => {
+        if (!writable.has(id)) {
+          writable.add(id);
+          homeroom.add(id);
         }
       });
     }
-    return ids;
-  }, [isAdmin, classes, currentUserRecord?.assignedClassIds, session?.fullName]);
+
+    return { writableClassIds: writable, homeroomClassIds: homeroom, teacherSubjectsByClass: subjectsMap };
+  }, [isAdmin, classes, currentUserRecord?.assignedClassIds, session?.userId, session?.username, session?.fullName]);
 
   const [selectedClassId, setSelectedClassId] = useState<number | null>(null);
   const firstWritableClass = useMemo(
@@ -100,8 +151,35 @@ export default function Assignments() {
     selectedClassId ?? (isTeacher ? firstWritableClass?.id : undefined) ?? classes[0]?.id ?? null;
   const activeClass = classes.find((c) => c.id === activeClassId);
   const canWriteActiveClass = Boolean(activeClassId && writableClassIds.has(activeClassId));
-  // Strict privacy: only the assigned teacher or school administrators can view private student answers & marks
+  const isHomeroomOrAdmin = Boolean(isAdmin || (activeClassId && homeroomClassIds.has(activeClassId)));
+  const myActiveSubjectSet = useMemo(
+    () => (activeClassId ? teacherSubjectsByClass.get(activeClassId) : undefined),
+    [activeClassId, teacherSubjectsByClass]
+  );
+  // Strict privacy: only the assigned teacher (for their subject or homeroom) or school administrators can view private student answers & marks
   const canViewPrivateSubmissions = isAdmin || canWriteActiveClass;
+
+  const canManageAssignment = (asg?: Assignment | null) => {
+    if (!asg) return false;
+    if (isHomeroomOrAdmin) return true;
+    if (!canWriteActiveClass || !myActiveSubjectSet) return false;
+    return myActiveSubjectSet.has((asg.subject || '').trim().toLowerCase());
+  };
+
+  const availableSubjectsForActiveClass = useMemo(() => {
+    const classSubjs = (activeClass?.subjectTeachers || []).map((st) => st.subject).filter(Boolean);
+    const courseSubjs = (activeClass?.courses || []).map((c) => c.code).filter(Boolean);
+    const allClassSubjs = Array.from(new Set([...classSubjs, ...courseSubjs]));
+    if (isHomeroomOrAdmin) {
+      return allClassSubjs.length > 0
+        ? allClassSubjs
+        : ['Mathematics', 'English Language', 'English Literature', 'Geography', 'Shona', 'Ndebele', 'Biology', 'Business Studies', 'Combined Science', 'History'];
+    }
+    if (myActiveSubjectSet && myActiveSubjectSet.size > 0) {
+      return allClassSubjs.filter((s) => myActiveSubjectSet.has(s.trim().toLowerCase()));
+    }
+    return allClassSubjs;
+  }, [activeClass, isHomeroomOrAdmin, myActiveSubjectSet]);
 
   const students = useLiveQuery(
     async () => {
@@ -112,7 +190,7 @@ export default function Assignments() {
     [activeClassId]
   ) || [];
 
-  const assignments = useLiveQuery(
+  const rawAssignments = useLiveQuery(
     async () => {
       if (!activeClassId) return [];
       return db.assignments.where('classId').equals(activeClassId).reverse().sortBy('createdAt');
@@ -120,13 +198,33 @@ export default function Assignments() {
     [activeClassId]
   ) || [];
 
-  const submissions = useLiveQuery(
+  const assignments = useMemo(() => {
+    if (isHomeroomOrAdmin || !canWriteActiveClass || !myActiveSubjectSet || myActiveSubjectSet.size === 0) {
+      return rawAssignments;
+    }
+    // Subject-only teacher sees their own subject assignments first; hide others' private subject workflows
+    return rawAssignments.filter((a) => myActiveSubjectSet.has((a.subject || '').trim().toLowerCase()));
+  }, [rawAssignments, isHomeroomOrAdmin, canWriteActiveClass, myActiveSubjectSet]);
+
+  const rawSubmissions = useLiveQuery(
     async () => {
       if (!activeClassId) return [];
       return db.assignmentSubmissions.where('classId').equals(activeClassId).toArray();
     },
     [activeClassId]
   ) || [];
+
+  const submissions = useMemo(() => {
+    if (isHomeroomOrAdmin) return rawSubmissions;
+    if (!canWriteActiveClass || !myActiveSubjectSet || myActiveSubjectSet.size === 0) return [];
+    const allowedAssignmentIds = new Set(assignments.map((a) => a.id).filter(Boolean));
+    const allowedSyncIds = new Set(assignments.map((a) => a.syncId).filter(Boolean));
+    return rawSubmissions.filter(
+      (s) =>
+        (s.assignmentId !== undefined && allowedAssignmentIds.has(s.assignmentId)) ||
+        (!!s.assignmentSyncId && allowedSyncIds.has(s.assignmentSyncId))
+    );
+  }, [rawSubmissions, isHomeroomOrAdmin, canWriteActiveClass, myActiveSubjectSet, assignments]);
 
   const allFees = useLiveQuery(
     async () => {
@@ -219,6 +317,24 @@ export default function Assignments() {
   const [attachments, setAttachments] = useState<AssignmentAttachment[]>([]);
   const [uploadError, setUploadError] = useState('');
 
+  // Keep selected subject synced to the teacher's allowed subject(s) for the active class
+  useEffect(() => {
+    if (availableSubjectsForActiveClass.length === 0) return;
+    if (!availableSubjectsForActiveClass.some((s) => s.toLowerCase() === subject.trim().toLowerCase())) {
+      setSubject(availableSubjectsForActiveClass[0]);
+    }
+  }, [availableSubjectsForActiveClass, activeClassId]);
+
+  const countStudentsStudyingSubject = (subjName: string) => {
+    const target = subjName.trim().toLowerCase();
+    if (!target) return students.length;
+    return students.filter((st) => {
+      const list = st.schoolData?.assignedSubjects || [];
+      if (list.length === 0) return true; // default: enrolled in all class subjects
+      return list.some((item) => item.trim().toLowerCase() === target);
+    }).length;
+  };
+
   const gradingMode =
     gradingModeOverride === 'auto'
       ? detectClassGradingMode(activeClass?.name || '')
@@ -309,7 +425,9 @@ export default function Assignments() {
       details: `Published batch assignment "${title.trim()}" (${subject.trim()}) to ${activeClass?.name || activeClassId}.`,
     });
 
+    const recipientCount = countStudentsStudyingSubject(subject);
     const publishedTitle = title.trim();
+    const publishedSubject = subject.trim();
     setTitle('');
     setInstructions('');
     setAttachments([]);
@@ -317,9 +435,9 @@ export default function Assignments() {
     setShowCreateModal(false);
     setSelectedAssignmentId(newId);
     setPublishToast(
-      `Assignment "${publishedTitle}" sent live to all ${students.length} student${students.length === 1 ? '' : 's'} in ${activeClass?.name || 'this class'}.`
+      `Batch ${publishedSubject} assignment "${publishedTitle}" sent privately to all ${recipientCount} student${recipientCount === 1 ? '' : 's'} studying ${publishedSubject} in ${activeClass?.name || 'this class'}.`
     );
-    setTimeout(() => setPublishToast(''), 5000);
+    setTimeout(() => setPublishToast(''), 5500);
   };
 
   const handleDeleteAssignment = (assignment: Assignment) => {
@@ -535,13 +653,18 @@ export default function Assignments() {
       </div>
 
       {activeClass && (
-        <div className="text-xs font-bold text-slate-600 dark:text-slate-300 flex flex-wrap items-center gap-2">
+        <div className="text-xs font-bold text-slate-600 dark:text-slate-300 flex flex-wrap items-center gap-x-4 gap-y-1">
           <span>
             Class Teacher:{' '}
             <strong className="text-primary dark:text-cyan-400">
               {activeClass.assignedTeacherName || 'Not assigned yet (assign from Classes section)'}
             </strong>
           </span>
+          {!isHomeroomOrAdmin && myActiveSubjectSet && myActiveSubjectSet.size > 0 && (
+            <span className="px-2.5 py-0.5 rounded-full bg-primary/10 text-primary dark:text-cyan-300">
+              Your Assigned Subject(s): {availableSubjectsForActiveClass.join(', ')}
+            </span>
+          )}
         </div>
       )}
 
@@ -649,7 +772,7 @@ export default function Assignments() {
                         </span>
                         <h3 className="font-black text-[#111111] dark:text-white text-base leading-tight">{a.title}</h3>
                       </div>
-                      {canWriteActiveClass && (
+                      {canManageAssignment(a) && (
                         <button
                           type="button"
                           onClick={(e) => {
@@ -1093,6 +1216,19 @@ export default function Assignments() {
               </button>
             </div>
             <form onSubmit={handleCreateAssignment} className="p-5 overflow-y-auto space-y-4">
+              {(() => {
+                const recipientCount = countStudentsStudyingSubject(subject);
+                return (
+                  <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/50 text-xs font-bold text-emerald-900 dark:text-emerald-200 flex items-start gap-2">
+                    <Users className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600 dark:text-emerald-400" />
+                    <span>
+                      Batch send: sending <strong>{subject || 'this subject'}</strong> assignment to{' '}
+                      <strong>{recipientCount}</strong> {activeClass?.name} student{recipientCount === 1 ? '' : 's'} studying{' '}
+                      <strong>{subject || 'this subject'}</strong>. Each student receives it in their portal and submits privately so classmates cannot see each other&apos;s answers.
+                    </span>
+                  </div>
+                );
+              })()}
               <div>
                 <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Assignment Title</label>
                 <input required type="text" value={title} onChange={(e) => setTitle(e.target.value)} className="input-field" placeholder="e.g. Chapter 4 Algebra Worksheet" />
@@ -1100,7 +1236,20 @@ export default function Assignments() {
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Subject</label>
-                  <input required type="text" value={subject} onChange={(e) => setSubject(e.target.value)} className="input-field" placeholder="Mathematics" />
+                  {availableSubjectsForActiveClass.length > 0 ? (
+                    <select
+                      required
+                      value={subject}
+                      onChange={(e) => setSubject(e.target.value)}
+                      className="input-field"
+                    >
+                      {availableSubjectsForActiveClass.map((s) => (
+                        <option key={s} value={s}>{s}</option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input required type="text" value={subject} onChange={(e) => setSubject(e.target.value)} className="input-field" placeholder="Mathematics" />
+                  )}
                 </div>
                 <div>
                   <label className="block text-xs font-bold uppercase text-slate-500 mb-1">Due Date</label>

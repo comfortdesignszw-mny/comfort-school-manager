@@ -29,7 +29,7 @@ import { downloadPDF, downloadElementAsPDF, downloadElementAsImage } from '../ut
 import AttendanceTracker from './AttendanceTracker';
 import StudentIDCard from '../components/StudentIDCard';
 import { apiFetch, ensureCloudSession } from '../services/apiClient';
-import { flushPendingCloudMutations } from '../services/cloudSyncService';
+import { flushPendingCloudMutations, pullCloudTruth } from '../services/cloudSyncService';
 import { hashSecret } from '../utils/authCrypto';
 
 const ALLOWED_ADMIN_ROLES = new Set<UserRole>(['TenantAdmin', 'HeadTeacher', 'PlatformOwner']);
@@ -314,7 +314,14 @@ export default function Students() {
   const [actionError, setActionError] = useState('');
 
   useEffect(() => {
+    let cancelled = false;
     void autoLinkStudentAccounts(activeSchoolId);
+    void pullCloudTruth({ schoolId: activeSchoolId, forceFull: true }).then(() => {
+      if (!cancelled) void autoLinkStudentAccounts(activeSchoolId);
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [activeSchoolId]);
 
   const students = useLiveQuery(
@@ -1045,26 +1052,30 @@ export default function Students() {
 }
 
 const SUBJECT_OPTIONS = [
-  'English',
-  'Geography',
   'Mathematics',
-  'Physics',
-  'Combined Science',
-  'Commerce',
-  'Business Studies',
-  'Accounting',
-  'Ndebele',
+  'English Language',
+  'English Literature',
+  'Geography',
   'Shona',
-  'History',
-  'Chemistry',
-  'Agriculture',
+  'Ndebele',
   'Biology',
+  'Business Studies',
+  'Combined Science',
+  'Physics',
+  'Chemistry',
+  'Commerce',
+  'Accounting',
+  'Economics',
+  'History',
+  'Heritage Studies',
+  'Agriculture',
+  'Computer Science',
   'Food and Nutrition',
   'Religious Studies',
   'Sociology',
-  'Computer Science',
+  'Visual Arts',
+  'English',
   'Literature',
-  'Visual Arts'
 ];
 
 function StudentModal({
@@ -1210,6 +1221,17 @@ function StudentModal({
       const validGuardians = guardians.filter(g => g.name.trim() !== '');
       const now = new Date().toISOString();
 
+      const selectedClassObj = classId
+        ? classes.find((c) => c.id === parseInt(classId, 10))
+        : undefined;
+      const classSubjectList = (selectedClassObj?.subjectTeachers || [])
+        .map((st) => st.subject)
+        .filter(Boolean);
+      const isSecondaryMode = settings.systemMode === 'Secondary' || settings.systemMode === 'Combined';
+      const resolvedSubjects = isSecondaryMode
+        ? (assignedSubjects.length > 0 ? assignedSubjects : classSubjectList)
+        : initialData?.schoolData?.assignedSubjects;
+
       const studentData: Student = {
         ...(initialData || {}),
         schoolId: activeSchoolId,
@@ -1223,7 +1245,7 @@ function StudentModal({
         schoolData: {
           ...(initialData?.schoolData || {}),
           classId: classId ? parseInt(classId, 10) : undefined,
-          assignedSubjects: settings.systemMode === 'Secondary' ? assignedSubjects : initialData?.schoolData?.assignedSubjects,
+          assignedSubjects: resolvedSubjects,
         },
         createdAt: initialData?.createdAt || now,
         updatedAt: now,
@@ -1239,6 +1261,9 @@ function StudentModal({
       } else {
         savedStudentId = await db.students.add(studentData);
       }
+
+      // Flush student record to D1 first so any subsequent user account link resolves against the cloud record
+      await flushPendingCloudMutations();
 
       if (!initialData?.id && canManageLogins && savedStudentId && session) {
         if (loginMode === 'create') {
@@ -1440,34 +1465,64 @@ function StudentModal({
                 )}
               </div>
  
-              {settings.systemMode === 'Secondary' && (
-                <div className="pt-2">
-                  <label className="block text-sm font-semibold text-gray-750 dark:text-cyan-100/90 mb-2">Assign Secondary Subjects</label>
-                  <div className="grid grid-cols-2 md:grid-cols-3 gap-2 max-h-48 overflow-y-auto p-3 border border-gray-200 dark:border-cyan-900/30 rounded-lg bg-gray-50/55 dark:bg-slate-950/20">
-                    {SUBJECT_OPTIONS.map(subj => {
-                      const isChecked = assignedSubjects.includes(subj);
-                      return (
-                        <label key={subj} className="flex items-center gap-2 cursor-pointer p-1.5 hover:bg-gray-150/50 dark:hover:bg-slate-800/50 rounded text-xs select-none">
-                          <input
-                            type="checkbox"
-                            checked={isChecked}
-                            onChange={() => {
-                              if (isChecked) {
-                                setAssignedSubjects(assignedSubjects.filter(s => s !== subj));
-                              } else {
-                                setAssignedSubjects([...assignedSubjects, subj]);
-                              }
-                            }}
-                            className="rounded border-gray-300 dark:border-cyan-900/40 text-primary focus:ring-primary h-4 w-4"
-                          />
-                          <span className="text-gray-700 dark:text-cyan-100/85 font-medium">{subj}</span>
-                        </label>
-                      );
-                    })}
+              {(settings.systemMode === 'Secondary' || settings.systemMode === 'Combined') && (() => {
+                const chosenCls = classId ? classes.find((c) => c.id === parseInt(classId, 10)) : undefined;
+                const classSubjects = (chosenCls?.subjectTeachers || []).map((st) => st.subject);
+                const mergedOptions = Array.from(new Set([...classSubjects, ...SUBJECT_OPTIONS]));
+                return (
+                  <div className="pt-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                      <label className="block text-sm font-semibold text-gray-750 dark:text-cyan-100/90">
+                        Assign Secondary Subjects
+                      </label>
+                      {classSubjects.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setAssignedSubjects(Array.from(new Set([...assignedSubjects, ...classSubjects])))
+                          }
+                          className="text-xs font-bold text-primary hover:underline cursor-pointer"
+                        >
+                          + Select all {chosenCls?.name} subjects ({classSubjects.length})
+                        </button>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-2 md:grid-cols-3 gap-2 max-h-48 overflow-y-auto p-3 border border-gray-200 dark:border-cyan-900/30 rounded-lg bg-gray-50/55 dark:bg-slate-950/20">
+                      {mergedOptions.map(subj => {
+                        const isChecked = assignedSubjects.includes(subj);
+                        const subjTeacher = chosenCls?.subjectTeachers?.find((st) => st.subject === subj)?.teacherName;
+                        return (
+                          <label key={subj} className="flex items-start gap-2 cursor-pointer p-1.5 hover:bg-gray-150/50 dark:hover:bg-slate-800/50 rounded text-xs select-none">
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() => {
+                                if (isChecked) {
+                                  setAssignedSubjects(assignedSubjects.filter(s => s !== subj));
+                                } else {
+                                  setAssignedSubjects([...assignedSubjects, subj]);
+                                }
+                              }}
+                              className="mt-0.5 rounded border-gray-300 dark:border-cyan-900/40 text-primary focus:ring-primary h-4 w-4"
+                            />
+                            <span className="text-gray-700 dark:text-cyan-100/85 font-medium leading-tight">
+                              {subj}
+                              {subjTeacher && (
+                                <span className="block text-[10px] text-slate-400 font-normal">
+                                  {subjTeacher}
+                                </span>
+                              )}
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                    <span className="text-xs text-gray-400 dark:text-cyan-200/40 mt-1 block">
+                      If left empty, the student is automatically enrolled in all subjects assigned to their class.
+                    </span>
                   </div>
-                  <span className="text-xs text-gray-400 dark:text-cyan-200/40 mt-1 block">Checked subjects will be assigned to this secondary student.</span>
-                </div>
-              )}
+                );
+              })()}
             </section>
  
             {/* Guardian Data */}

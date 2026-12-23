@@ -199,7 +199,13 @@ export interface Class {
   name: string;
   teacherId?: number;
   assignedTeacherName?: string;
-  subjectTeachers?: { subject: string; teacherName: string }[];
+  subjectTeachers?: {
+    subject: string;
+    teacherName: string;
+    teacherId?: string;
+    teacherUsername?: string;
+    periodLabel?: string;
+  }[];
   courses?: { code: string; title: string; lecturer: string; credits: number }[];
   timetable?: TimetableSlot[];
   classPerformanceNote?: string;

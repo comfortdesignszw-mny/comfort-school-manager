@@ -1231,6 +1231,19 @@ function normalizeNameForMatch(raw: unknown): string {
     .replace(/\s+/g, " ");
 }
 
+function normalizeTeacherNameForMatch(raw: unknown): string {
+  return normalizeNameForMatch(raw)
+    .replace(/^(mr|mrs|ms|miss|dr|prof|madam|sir)\.?\s+/i, "")
+    .trim();
+}
+
+function normalizeCompactId(raw: unknown): string {
+  return String(raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, "");
+}
+
 function isUpperSixLabel(raw: unknown): boolean {
   const n = normalizeNameForMatch(raw);
   return (
@@ -1333,19 +1346,22 @@ async function resolveStudentIdentityFromCloud(
     }
   }
 
-  // Pass 1: explicit link on Student record by userId, username, exact normalized fullName, or nationalId
+  // Pass 1: explicit link on Student record by userId, username, compact nationalId, or exact normalized fullName
   if (recordIds.size === 0) {
+    const myCompactUser = normalizeCompactId(session.username);
     for (const s of parsedStudents) {
       const uid = String(s.data.userId || "").trim();
       if (uid && uid !== myUserId) continue;
       const uname = normalizeNameForMatch(s.data.username);
       const fullName = normalizeNameForMatch(s.data.fullName);
       const natId = normalizeNameForMatch(s.data.nationalId);
+      const compactNatId = normalizeCompactId(s.data.nationalId);
       if (
         (uid && uid === myUserId) ||
         (!!myUsername && uname === myUsername) ||
         (!!myFullName && fullName === myFullName) ||
-        (!!myUsername && natId === myUsername)
+        (!!myUsername && natId === myUsername) ||
+        (!!myCompactUser && myCompactUser.length >= 3 && compactNatId === myCompactUser)
       ) {
         registerMatch(s);
       }
@@ -1376,6 +1392,22 @@ async function resolveStudentIdentityFromCloud(
       if (upperSixCandidates.length === 1) {
         registerMatch(upperSixCandidates[0]);
       }
+    }
+  }
+
+  // Persist auto-resolved link back onto users.linked_student_ids_json in D1 when missing
+  if (studentIds.size > 0 && explicitLinkedIds.size === 0) {
+    try {
+      const idsArr = Array.from(studentIds);
+      await db
+        .prepare(
+          `UPDATE users SET linked_student_ids_json = ?, updated_at = ?, version = COALESCE(version, 1) + 1
+           WHERE id = ? AND deleted_at IS NULL`
+        )
+        .bind(JSON.stringify(idsArr), nowIso(), myUserId)
+        .run();
+    } catch {
+      // non-fatal best-effort persistence
     }
   }
 
@@ -1492,15 +1524,36 @@ function writeAuditStmt(
 }
 
 /**
- * Resolve assigned class IDs strictly for an authenticated Teacher.
+ * Resolve homeroom classes + subject-teacher classes & subjects strictly for an authenticated Teacher.
  */
-async function resolveTeacherClassIdsFromCloud(
+async function resolveTeacherAccessFromCloud(
   db: D1Database,
   schoolId: string,
   session: SessionRow
-): Promise<Set<number>> {
+): Promise<{
+  classIds: Set<number>;
+  homeroomClassIds: Set<number>;
+  subjectsByClass: Map<number, Set<string>>;
+}> {
   const classIds = new Set<number>(parseLinkedStudentIds(session.assigned_class_ids_json) || []);
+  const homeroomClassIds = new Set<number>(parseLinkedStudentIds(session.assigned_class_ids_json) || []);
+  const subjectsByClass = new Map<number, Set<string>>();
+
+  const myUserId = session.user_id;
+  const myUsername = normalizeNameForMatch(session.username);
   const myName = normalizeNameForMatch(session.full_name);
+  const myNameBare = normalizeTeacherNameForMatch(session.full_name);
+
+  const teacherMatches = (entry: { teacherId?: unknown; teacherUsername?: unknown; teacherName?: unknown }): boolean => {
+    if (entry.teacherId && String(entry.teacherId).trim() === myUserId) return true;
+    const uname = normalizeNameForMatch(entry.teacherUsername);
+    if (myUsername && uname && uname === myUsername) return true;
+    const tName = normalizeNameForMatch(entry.teacherName);
+    if (myName && tName && tName === myName) return true;
+    const tBare = normalizeTeacherNameForMatch(entry.teacherName);
+    if (myNameBare && tBare && tBare === myNameBare) return true;
+    return false;
+  };
 
   const classRows = await db
     .prepare(
@@ -1517,33 +1570,59 @@ async function resolveTeacherClassIdsFromCloud(
       const cid = Number(data.id ?? row.record_id);
       if (!Number.isFinite(cid) || cid <= 0) continue;
 
-      if (String(data.teacherId || "") === session.user_id) {
+      if (teacherMatches({ teacherId: data.teacherId, teacherName: data.assignedTeacherName })) {
         classIds.add(cid);
-        continue;
+        homeroomClassIds.add(cid);
       }
-      if (myName && normalizeNameForMatch(data.assignedTeacherName) === myName) {
-        classIds.add(cid);
-        continue;
-      }
+
       const subjectTeachers = Array.isArray(data.subjectTeachers)
         ? (data.subjectTeachers as Array<Record<string, unknown>>)
         : [];
-      if (myName && subjectTeachers.some((st) => normalizeNameForMatch(st.teacherName) === myName)) {
-        classIds.add(cid);
-        continue;
+      for (const st of subjectTeachers) {
+        if (
+          teacherMatches({
+            teacherId: st.teacherId,
+            teacherUsername: st.teacherUsername,
+            teacherName: st.teacherName,
+          })
+        ) {
+          classIds.add(cid);
+          const subj = normalizeNameForMatch(st.subject);
+          if (subj) {
+            if (!subjectsByClass.has(cid)) subjectsByClass.set(cid, new Set<string>());
+            subjectsByClass.get(cid)!.add(subj);
+          }
+        }
       }
+
       const courses = Array.isArray(data.courses)
         ? (data.courses as Array<Record<string, unknown>>)
         : [];
-      if (myName && courses.some((co) => normalizeNameForMatch(co.lecturer) === myName)) {
-        classIds.add(cid);
+      for (const co of courses) {
+        if (teacherMatches({ teacherId: co.lecturerId, teacherName: co.lecturer })) {
+          classIds.add(cid);
+          const code = normalizeNameForMatch(co.code || co.title);
+          if (code) {
+            if (!subjectsByClass.has(cid)) subjectsByClass.set(cid, new Set<string>());
+            subjectsByClass.get(cid)!.add(code);
+          }
+        }
       }
     } catch {
       // ignore invalid class JSON
     }
   }
 
-  return classIds;
+  return { classIds, homeroomClassIds, subjectsByClass };
+}
+
+async function resolveTeacherClassIdsFromCloud(
+  db: D1Database,
+  schoolId: string,
+  session: SessionRow
+): Promise<Set<number>> {
+  const access = await resolveTeacherAccessFromCloud(db, schoolId, session);
+  return access.classIds;
 }
 
 function noticeVisibleToUser(
@@ -2075,6 +2154,25 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         const maxAgeSeconds = Math.max(60, Math.floor((expiresAt - Date.now()) / 1000));
         const sessionCookie = buildSessionCookie(token, maxAgeSeconds, request, url);
 
+        let linkedStudentIds = parseLinkedStudentIds(userRow.linked_student_ids_json);
+        if (role === "Student" && resolvedSchoolId && (!linkedStudentIds || linkedStudentIds.length === 0)) {
+          const idt = await resolveStudentIdentityFromCloud(env.DB, resolvedSchoolId, {
+            id: "",
+            user_id: userRow.id,
+            active_school_id: resolvedSchoolId,
+            role,
+            is_platform_owner: userRow.is_platform_owner,
+            username: userRow.username,
+            full_name: userRow.full_name,
+            linked_student_ids_json: userRow.linked_student_ids_json,
+            expires_at: new Date(expiresAt).toISOString(),
+            mfa_verified: 0,
+          });
+          if (idt.studentIds.size > 0) {
+            linkedStudentIds = Array.from(idt.studentIds);
+          }
+        }
+
         return noStoreJson(
           {
             token,
@@ -2089,7 +2187,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
               role,
               mustChangePin: userRow.must_change_password === 1,
               isPlatformOwner: userRow.is_platform_owner === 1,
-              linkedStudentIds: parseLinkedStudentIds(userRow.linked_student_ids_json),
+              linkedStudentIds,
             },
             school: schoolRow ? sanitizeSchoolRow(schoolRow) : null,
           },
@@ -2124,6 +2222,13 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         if (!session) {
           return noStoreJson({ error: "Unauthorized" }, 401);
         }
+        let linkedStudentIds = parseLinkedStudentIds(session.linked_student_ids_json);
+        if (session.role === "Student" && session.active_school_id && (!linkedStudentIds || linkedStudentIds.length === 0)) {
+          const idt = await resolveStudentIdentityFromCloud(env.DB, session.active_school_id, session);
+          if (idt.studentIds.size > 0) {
+            linkedStudentIds = Array.from(idt.studentIds);
+          }
+        }
         return noStoreJson({
           user: {
             id: session.user_id,
@@ -2134,7 +2239,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
             isPlatformOwner: session.is_platform_owner === 1,
             mfaVerified: session.mfa_verified === 1,
             expiresAt: Date.parse(session.expires_at),
-            linkedStudentIds: parseLinkedStudentIds(session.linked_student_ids_json),
+            linkedStudentIds,
             assignedClassIds: parseLinkedStudentIds(session.assigned_class_ids_json),
           },
         });
@@ -3015,31 +3120,103 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
       }
 
       // -------------------------------------------------------------
-      // STUDENTS (Authenticated, tenant-isolated)
+      // STUDENTS (Authenticated, tenant-isolated, reads authoritative cloud_sync_records with full RLS)
       // -------------------------------------------------------------
       if (url.pathname === "/api/students" && request.method === "GET") {
         const session = await getAuthenticatedSession(request, env);
-        if (!session || !session.active_school_id) {
-          return Response.json({ error: "Unauthorized" }, { status: 401 });
+        if (!session) {
+          return noStoreJson({ error: "Unauthorized" }, 401);
+        }
+        const schoolId = resolveSchoolIdForSession(session, url.searchParams.get("schoolId"));
+        if (!schoolId) {
+          return noStoreJson({ error: "No active school bound to this session." }, 400);
         }
 
-        if (!STUDENT_LIST_ROLES.has(session.role)) {
-          return Response.json({ error: "Forbidden" }, { status: 403 });
+        const isAdminOrStaffList = STUDENT_LIST_ROLES.has(session.role);
+        if (!isAdminOrStaffList && session.role !== "Student" && session.role !== "Parent") {
+          return noStoreJson({ error: "Forbidden" }, 403);
         }
 
-        const { results } = await env.DB.prepare(
-          `SELECT id, school_id, class_id, admission_number, full_name, dob, gender,
-                  national_id, physical_address, profile_photo_file_id, status,
-                  created_at, updated_at, version
-           FROM students
-           WHERE school_id = ? AND deleted_at IS NULL
-           ORDER BY full_name ASC
-           LIMIT 100`
+        const { results: syncRows } = await env.DB.prepare(
+          `SELECT record_id, payload, version, updated_at
+           FROM cloud_sync_records
+           WHERE LOWER(school_id) = LOWER(?) AND table_name = 'students' AND deleted_at IS NULL
+           ORDER BY updated_at DESC
+           LIMIT 500`
         )
-          .bind(session.active_school_id)
-          .all();
+          .bind(schoolId)
+          .all<{ record_id: string; payload: string; version: number | null; updated_at: string }>();
 
-        return Response.json({ students: results });
+        let parsed: Array<Record<string, unknown>> = [];
+        for (const row of syncRows || []) {
+          try {
+            const p = JSON.parse(row.payload) as Record<string, unknown>;
+            if (!p || typeof p !== "object") continue;
+            const numericId = /^\d+$/.test(row.record_id) ? Number(row.record_id) : row.record_id;
+            parsed.push({
+              ...p,
+              id: p.id ?? numericId,
+              schoolId: (p.schoolId as string) || schoolId,
+              version: Number(row.version || p.version || 1),
+              updatedAt: row.updated_at,
+            });
+          } catch {
+            // ignore corrupt row
+          }
+        }
+
+        // Fallback to legacy SQL students table only if cloud_sync_records has none
+        if (parsed.length === 0) {
+          const { results: legacyRows } = await env.DB.prepare(
+            `SELECT id, school_id, class_id, admission_number, full_name, dob, gender,
+                    national_id, physical_address, profile_photo_file_id, status,
+                    created_at, updated_at, version
+             FROM students
+             WHERE LOWER(school_id) = LOWER(?) AND deleted_at IS NULL
+             ORDER BY full_name ASC
+             LIMIT 500`
+          )
+            .bind(schoolId)
+            .all<Record<string, unknown>>();
+          parsed = (legacyRows || []).map((r) => ({
+            id: Number(r.id) || r.id,
+            schoolId: r.school_id,
+            fullName: r.full_name,
+            dob: r.dob || "",
+            gender: r.gender || "Other",
+            nationalId: r.national_id || r.admission_number || "",
+            physicalAddress: r.physical_address || "",
+            guardianData: [],
+            schoolData: { classId: r.class_id ? Number(r.class_id) : undefined },
+            version: Number(r.version || 1),
+            createdAt: r.created_at,
+            updatedAt: r.updated_at,
+          }));
+        }
+
+        if (session.role === "Student") {
+          const idt = await resolveStudentIdentityFromCloud(env.DB, schoolId, session);
+          parsed = parsed.filter(
+            (s) =>
+              idt.studentIds.has(Number(s.id)) ||
+              idt.recordIds.has(String(s.id)) ||
+              String(s.userId || "") === session.user_id
+          );
+        } else if (session.role === "Parent") {
+          const idt = await resolveParentStudentIdsFromCloud(env.DB, schoolId, session);
+          parsed = parsed.filter(
+            (s) => idt.studentIds.has(Number(s.id)) || idt.recordIds.has(String(s.id))
+          );
+        } else if (session.role === "Teacher") {
+          const teacherClassIds = await resolveTeacherClassIdsFromCloud(env.DB, schoolId, session);
+          parsed = parsed.filter((s) => {
+            const sd = s.schoolData as Record<string, unknown> | undefined;
+            const cid = Number(sd?.classId ?? s.classId);
+            return Number.isFinite(cid) && teacherClassIds.has(cid);
+          });
+        }
+
+        return noStoreJson({ students: parsed });
       }
 
       // -------------------------------------------------------------
@@ -3225,9 +3402,21 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         }
 
         if (session.role === "Teacher") {
-          const teacherClassIds = await resolveTeacherClassIdsFromCloud(env.DB, schoolId, session);
-          if (!teacherClassIds.has(Number(body.classId))) {
-            return noStoreJson({ error: "You can only publish assignments for your assigned classes." }, 403);
+          const access = await resolveTeacherAccessFromCloud(env.DB, schoolId, session);
+          const targetCid = Number(body.classId);
+          if (!access.classIds.has(targetCid)) {
+            return noStoreJson({ error: "You can only publish assignments for your assigned classes or subjects." }, 403);
+          }
+          // Subject-only teachers (not homeroom class teacher) can publish for their assigned subject(s)
+          if (!access.homeroomClassIds.has(targetCid)) {
+            const allowedSubjects = access.subjectsByClass.get(targetCid);
+            const reqSubject = normalizeNameForMatch(body.subject);
+            if (allowedSubjects && allowedSubjects.size > 0 && !allowedSubjects.has(reqSubject)) {
+              return noStoreJson(
+                { error: `You are not assigned to teach "${body.subject.trim()}" in this class.` },
+                403
+              );
+            }
           }
         }
 
@@ -3366,7 +3555,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
 
         const conditions: string[] = ["LOWER(school_id) = LOWER(?)"];
         const bindings: unknown[] = [schoolId];
-        let teacherClassIds: Set<number> | null = null;
+        let teacherAccess: Awaited<ReturnType<typeof resolveTeacherAccessFromCloud>> | null = null;
 
         if (session.role === "Student") {
           const identity = await resolveStudentIdentityFromCloud(env.DB, schoolId, session);
@@ -3409,7 +3598,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           return noStoreJson({ error: "Forbidden" }, 403);
         } else {
           if (session.role === "Teacher") {
-            teacherClassIds = await resolveTeacherClassIdsFromCloud(env.DB, schoolId, session);
+            teacherAccess = await resolveTeacherAccessFromCloud(env.DB, schoolId, session);
           }
           if (studentIdParam && /^\d+$/.test(studentIdParam)) {
             conditions.push("student_id = ?");
@@ -3419,7 +3608,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
 
         if (classIdParam && /^\d+$/.test(classIdParam)) {
           const requestedCid = Number(classIdParam);
-          if (teacherClassIds && !teacherClassIds.has(requestedCid)) {
+          if (teacherAccess && !teacherAccess.classIds.has(requestedCid)) {
             return noStoreJson({ serverTime, submissions: [] });
           }
           conditions.push("class_id = ?");
@@ -3449,10 +3638,40 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           .bind(...bindings)
           .all<Record<string, unknown>>();
 
+        // For subject-only teachers, load assignment subjects so they only receive submissions for their assigned subject(s)
+        const assignmentSubjectMap = new Map<string, string>();
+        if (teacherAccess && (results || []).length > 0) {
+          const uniqueAsgIds = Array.from(
+            new Set(
+              (results || [])
+                .filter((r) => !r.deleted_at && !teacherAccess!.homeroomClassIds.has(Number(r.class_id)))
+                .map((r) => String(r.assignment_sync_id || ""))
+                .filter(Boolean)
+            )
+          );
+          if (uniqueAsgIds.length > 0) {
+            const { results: asgRows } = await env.DB.prepare(
+              `SELECT id, subject FROM assignments
+               WHERE LOWER(school_id) = LOWER(?) AND id IN (${uniqueAsgIds.map(() => "?").join(",")})`
+            )
+              .bind(schoolId, ...uniqueAsgIds)
+              .all<{ id: string; subject: string }>();
+            for (const row of asgRows || []) {
+              assignmentSubjectMap.set(String(row.id), String(row.subject || "").trim().toLowerCase());
+            }
+          }
+        }
+
         const filteredSubs = (results || []).filter((r) => {
           if (r.deleted_at) return true;
-          if (!teacherClassIds) return true;
-          return teacherClassIds.has(Number(r.class_id));
+          if (!teacherAccess) return true;
+          const cid = Number(r.class_id);
+          if (!teacherAccess.classIds.has(cid)) return false;
+          if (teacherAccess.homeroomClassIds.has(cid)) return true;
+          const allowedSubjects = teacherAccess.subjectsByClass.get(cid);
+          if (!allowedSubjects || allowedSubjects.size === 0) return false;
+          const asgSubject = assignmentSubjectMap.get(String(r.assignment_sync_id || "")) || "";
+          return !!asgSubject && allowedSubjects.has(asgSubject);
         });
 
         return noStoreJson({
@@ -3658,7 +3877,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         }
 
         const existingSub = await env.DB.prepare(
-          `SELECT id, class_id, score, max_score, grade, feedback, graded_by, version
+          `SELECT id, class_id, assignment_sync_id, score, max_score, grade, feedback, graded_by, version
            FROM assignment_submissions
            WHERE id = ? AND LOWER(school_id) = LOWER(?) AND deleted_at IS NULL LIMIT 1`
         )
@@ -3670,9 +3889,25 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         }
 
         if (session.role === "Teacher") {
-          const teacherClassIds = await resolveTeacherClassIdsFromCloud(env.DB, schoolId, session);
-          if (!teacherClassIds.has(Number(existingSub.class_id))) {
+          const access = await resolveTeacherAccessFromCloud(env.DB, schoolId, session);
+          const cid = Number(existingSub.class_id);
+          if (!access.classIds.has(cid)) {
             return noStoreJson({ error: "You can only grade submissions in your assigned classes." }, 403);
+          }
+          if (!access.homeroomClassIds.has(cid)) {
+            const asgRow = await env.DB.prepare(
+              `SELECT subject FROM assignments WHERE id = ? AND LOWER(school_id) = LOWER(?) LIMIT 1`
+            )
+              .bind(String(existingSub.assignment_sync_id || ""), schoolId)
+              .first<{ subject: string }>();
+            const allowedSubjects = access.subjectsByClass.get(cid);
+            const asgSubject = String(asgRow?.subject || "").trim().toLowerCase();
+            if (!allowedSubjects || !asgSubject || !allowedSubjects.has(asgSubject)) {
+              return noStoreJson(
+                { error: "You can only grade submissions for your assigned subject(s) in this class." },
+                403
+              );
+            }
           }
         }
 

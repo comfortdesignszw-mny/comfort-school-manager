@@ -64,6 +64,7 @@ const BROADCAST_CHANNEL_NAME = 'comfort_cloud_sync_live';
 
 let hooksInstalled = false;
 let isApplyingCloudPull = false;
+const pendingLocalWriteKeys = new Set<string>();
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
 let channel: BroadcastChannel | null = null;
 let pullInFlight = false;
@@ -166,6 +167,8 @@ export function installCloudSyncHooks(): void {
         if (isApplyingCloudPull) return;
         const resolvedId = assignedKey ?? primKey;
         if (resolvedId === undefined || resolvedId === null) return;
+        const dirtyKey = `${tableName}:${String(resolvedId)}`;
+        pendingLocalWriteKeys.add(dirtyKey);
         void enqueueSyncAction(
           tableName as SyncActionType,
           { ...rawObj, id: resolvedId, schoolId },
@@ -176,9 +179,13 @@ export function installCloudSyncHooks(): void {
             operation: 'upsert',
             baseVersion,
           }
-        ).then(() => {
-          scheduleOutboxFlush();
-        });
+        )
+          .then(() => {
+            scheduleOutboxFlush();
+          })
+          .finally(() => {
+            pendingLocalWriteKeys.delete(dirtyKey);
+          });
       };
     });
 
@@ -203,6 +210,8 @@ export function installCloudSyncHooks(): void {
 
       this.onsuccess = () => {
         if (isApplyingCloudPull) return;
+        const dirtyKey = `${tableName}:${String(primKey)}`;
+        pendingLocalWriteKeys.add(dirtyKey);
         void enqueueSyncAction(
           tableName as SyncActionType,
           { ...merged, schoolId },
@@ -213,9 +222,13 @@ export function installCloudSyncHooks(): void {
             operation: 'upsert',
             baseVersion,
           }
-        ).then(() => {
-          scheduleOutboxFlush();
-        });
+        )
+          .then(() => {
+            scheduleOutboxFlush();
+          })
+          .finally(() => {
+            pendingLocalWriteKeys.delete(dirtyKey);
+          });
       };
     });
 
@@ -227,6 +240,8 @@ export function installCloudSyncHooks(): void {
 
       this.onsuccess = () => {
         if (isApplyingCloudPull) return;
+        const dirtyKey = `${tableName}:${String(primKey)}`;
+        pendingLocalWriteKeys.add(dirtyKey);
         void enqueueSyncAction(
           tableName as SyncActionType,
           obj ? { id: primKey, schoolId } : { schoolId },
@@ -237,9 +252,13 @@ export function installCloudSyncHooks(): void {
             operation: 'delete',
             baseVersion,
           }
-        ).then(() => {
-          scheduleOutboxFlush();
-        });
+        )
+          .then(() => {
+            scheduleOutboxFlush();
+          })
+          .finally(() => {
+            pendingLocalWriteKeys.delete(dirtyKey);
+          });
       };
     });
   }
@@ -258,7 +277,7 @@ export function installCloudSyncHooks(): void {
  * Collect record keys currently unsynced in IndexedDB outbox so pulls never clobber pending local edits.
  */
 async function getDirtyRecordKeys(): Promise<Set<string>> {
-  const dirty = new Set<string>();
+  const dirty = new Set<string>(pendingLocalWriteKeys);
   try {
     const queued = await db.syncQueue.where('status').anyOf(['Pending', 'Failed', 'Conflict']).toArray();
     for (const item of queued) {
