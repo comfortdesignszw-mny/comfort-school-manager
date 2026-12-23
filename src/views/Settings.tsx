@@ -7,7 +7,7 @@ import type { AppSettings } from '../types';
 import Papa from 'papaparse';
 import { db } from '../db';
 import Tooltip from '../components/Tooltip';
-import { apiFetch, getOnlineToken } from '../services/apiClient';
+import { apiFetch, canCallCloudApi } from '../services/apiClient';
 import UserManagement from './UserManagement';
 
 interface SettingsProps {
@@ -184,7 +184,7 @@ export default function Settings({ onSignOut }: SettingsProps) {
         });
         setCurrentSession({ ...session, fullName: profileFullName.trim() || session.fullName });
       }
-      if (getOnlineToken()) {
+      if (canCallCloudApi()) {
         await apiFetch(`/api/schools/${encodeURIComponent(activeSchoolId)}`, {
           method: 'PATCH',
           body: {

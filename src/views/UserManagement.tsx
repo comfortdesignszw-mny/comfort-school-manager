@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import { db, getCurrentSession } from '../db';
 import type { UserAccount, UserRole } from '../types';
-import { apiFetch, getOnlineToken } from '../services/apiClient';
+import { apiFetch, canCallCloudApi } from '../services/apiClient';
 import { cacheUserFromServer, enqueueSyncAction } from '../services/syncService';
 import { hashSecret } from '../utils/authCrypto';
 
@@ -114,7 +114,7 @@ export default function UserManagement() {
   const [userToDelete, setUserToDelete] = useState<UserAccount | null>(null);
 
   useEffect(() => {
-    if (!canManageUsers || !getOnlineToken()) return;
+    if (!canManageUsers || !canCallCloudApi()) return;
     let cancelled = false;
     void apiFetch<{
       users: Array<{
@@ -231,7 +231,7 @@ export default function UserManagement() {
     try {
       let offlineSaved = false;
 
-      if (getOnlineToken()) {
+      if (canCallCloudApi()) {
         const res = await apiFetch<{
           user: {
             id: string;
@@ -312,7 +312,7 @@ export default function UserManagement() {
     const newPin = generateSixDigitPin();
     let offlineSaved = false;
 
-    if (getOnlineToken()) {
+    if (canCallCloudApi()) {
       const res = await apiFetch(`/api/users/${encodeURIComponent(user.id)}/reset-pin`, {
         method: 'POST',
         body: { newPin },
@@ -367,7 +367,7 @@ export default function UserManagement() {
     setSyncNotice(null);
     let offlineSaved = false;
 
-    if (getOnlineToken()) {
+    if (canCallCloudApi()) {
       const res = await apiFetch(`/api/users/${encodeURIComponent(userToDelete.id)}`, {
         method: 'DELETE',
       });
@@ -448,7 +448,7 @@ export default function UserManagement() {
     const promote = user.role !== 'PlatformOwner';
     const nextRole: UserRole = promote ? 'PlatformOwner' : 'TenantAdmin';
 
-    if (getOnlineToken()) {
+    if (canCallCloudApi()) {
       const res = await apiFetch(`/api/users/${encodeURIComponent(user.id)}/platform-owner`, {
         method: 'PATCH',
         body: { isPlatformOwner: promote },

@@ -16,7 +16,7 @@ import {
   AlertTriangle,
   Trash2,
 } from 'lucide-react';
-import { apiFetch, getOnlineToken } from '../services/apiClient';
+import { apiFetch, canCallCloudApi } from '../services/apiClient';
 import { cacheSchoolFromServer, cacheUserFromServer, enqueueSyncAction } from '../services/syncService';
 
 export default function SuperAdminPortal() {
@@ -38,7 +38,7 @@ export default function SuperAdminPortal() {
   const [cleanBusy, setCleanBusy] = useState(false);
 
   useEffect(() => {
-    if (!getOnlineToken()) return;
+    if (!canCallCloudApi()) return;
     let cancelled = false;
     void apiFetch<{ schools: School[] }>('/api/schools').then(async (res) => {
       if (cancelled || !res.ok || !res.data?.schools) return;
@@ -78,7 +78,7 @@ export default function SuperAdminPortal() {
     setBusyId(id);
     try {
       let offlineSaved = false;
-      if (getOnlineToken()) {
+      if (canCallCloudApi()) {
         const res = await apiFetch(`/api/schools/${encodeURIComponent(id)}/status`, {
           method: 'PATCH',
           body: { status },
@@ -116,7 +116,7 @@ export default function SuperAdminPortal() {
     setNotice(null);
     setBusyId(user.id);
     try {
-      if (getOnlineToken()) {
+      if (canCallCloudApi()) {
         const res = await apiFetch(`/api/users/${encodeURIComponent(user.id)}/platform-owner`, {
           method: 'PATCH',
           body: { isPlatformOwner: promote },

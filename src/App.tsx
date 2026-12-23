@@ -21,7 +21,7 @@ import GlobalSearch from './components/GlobalSearch';
 import { seedInitialData, autoLinkStudentAccounts, getCurrentSession, setCurrentSession } from './db';
 import type { UserSession } from './types';
 import LegalModal from './components/LegalModal';
-import { apiFetch, getOnlineToken, setOnlineToken } from './services/apiClient';
+import { apiFetch, canCallCloudApi, restoreOnlineSession, setOnlineToken } from './services/apiClient';
 import {
   getSyncStatus,
   registerOnlineSyncHandler,
@@ -122,6 +122,7 @@ export default function App() {
   const [syncStatus, setSyncStatus] = useState<SyncStatusState>(() => getSyncStatus());
 
   useEffect(() => {
+    let cancelled = false;
     installCloudSyncHooks();
     registerOnlineSyncHandler(async (forceFull) => {
       const current = getCurrentSession();
@@ -130,10 +131,18 @@ export default function App() {
         schoolId: current.schoolId,
         forceFull,
       });
-      if (result.online) {
+      if (cancelled) return;
+      if (result.authRequired) {
+        setSyncStatusPatch({
+          state: 'offline',
+          source: 'local',
+          authRequired: true,
+        });
+      } else if (result.online) {
         setSyncStatusPatch({
           state: 'online',
           source: 'cloud',
+          authRequired: false,
           lastSyncedAt: result.syncedAt,
         });
       } else {
@@ -143,12 +152,49 @@ export default function App() {
         });
       }
     });
+
     seedInitialData()
       .then(() => autoLinkStudentAccounts(getCurrentSession()?.schoolId))
       .catch(console.error);
+
+    // Restore persistent HttpOnly cookie session on refresh / phone reopen and pull cloud truth immediately
+    const existingSession = getCurrentSession();
+    if (existingSession) {
+      void (async () => {
+        const restored = await restoreOnlineSession();
+        if (cancelled) return;
+        if (restored.status === 'authenticated') {
+          setSyncStatusPatch({ state: 'syncing', source: 'cloud', authRequired: false });
+          await syncPendingQueue();
+          const pulled = await pullCloudTruth({
+            schoolId: restored.user?.schoolId || existingSession.schoolId,
+            forceFull: true,
+          });
+          if (cancelled) return;
+          if (pulled.authRequired) {
+            setSyncStatusPatch({ state: 'offline', source: 'local', authRequired: true });
+          } else if (pulled.online) {
+            setSyncStatusPatch({
+              state: 'online',
+              source: 'cloud',
+              authRequired: false,
+              lastSyncedAt: pulled.syncedAt,
+            });
+          } else {
+            setSyncStatusPatch({ state: 'offline', source: 'local' });
+          }
+        } else if (restored.status === 'unauthenticated' && existingSession.authMode === 'online') {
+          setSyncStatusPatch({ state: 'offline', source: 'local', authRequired: true });
+        } else if (restored.status === 'offline') {
+          setSyncStatusPatch({ state: 'offline', source: 'local' });
+        }
+      })();
+    }
+
     const stopSync = startAutoSync();
     const unsubscribe = subscribeSyncStatus(setSyncStatus);
     return () => {
+      cancelled = true;
       unsubscribe();
       stopSync();
       registerOnlineSyncHandler(null);
@@ -201,7 +247,7 @@ export default function App() {
   };
 
   const handleSignOut = () => {
-    if (getOnlineToken()) {
+    if (canCallCloudApi()) {
       void apiFetch('/api/auth/logout', { method: 'POST' });
     }
     setOnlineToken(null);
@@ -322,20 +368,29 @@ export default function App() {
             )}
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2 sm:gap-3">
             <button
               type="button"
               onClick={() => {
                 setSyncStatusPatch({ state: 'syncing' });
                 void (async () => {
-                  const res = await syncPendingQueue();
                   const current = getCurrentSession();
+                  if (!canCallCloudApi() && current) {
+                    const restored = await restoreOnlineSession();
+                    if (restored.status === 'unauthenticated' && current.authMode === 'online') {
+                      setSyncStatusPatch({ state: 'offline', source: 'local', authRequired: true });
+                      return;
+                    }
+                  }
+                  const res = await syncPendingQueue();
                   if (!res.offline && current) {
                     const pulled = await pullCloudTruth({ schoolId: current.schoolId, forceFull: true });
                     setSyncStatusPatch(
-                      pulled.online
-                        ? { state: 'online', source: 'cloud', lastSyncedAt: pulled.syncedAt }
-                        : { state: 'offline', source: 'local' }
+                      pulled.authRequired
+                        ? { state: 'offline', source: 'local', authRequired: true }
+                        : pulled.online
+                          ? { state: 'online', source: 'cloud', authRequired: false, lastSyncedAt: pulled.syncedAt }
+                          : { state: 'offline', source: 'local' }
                     );
                   }
                 })();
@@ -344,24 +399,33 @@ export default function App() {
               title={
                 syncStatus.state === 'syncing'
                   ? 'Syncing with cloud database...'
-                  : syncStatus.pendingCount > 0
-                    ? `${syncStatus.pendingCount} pending change(s) queued — tap to sync now`
-                    : syncStatus.state === 'offline'
-                      ? 'Offline (showing local cache) — retrying automatically every 5s'
-                      : `Cloud database live${syncStatus.lastSyncedAt ? ` (last synced ${new Date(syncStatus.lastSyncedAt).toLocaleTimeString()})` : ''} — tap to refresh now`
+                  : syncStatus.authRequired
+                    ? 'Cloud session expired — sign out and sign back in once to resume multi-device sync'
+                    : syncStatus.pendingCount > 0
+                      ? `${syncStatus.pendingCount} pending change(s) queued — tap to sync now`
+                      : syncStatus.state === 'offline'
+                        ? 'Offline (showing local cache) — retrying automatically every 4s'
+                        : `Cloud database live${syncStatus.lastSyncedAt ? ` (last synced ${new Date(syncStatus.lastSyncedAt).toLocaleTimeString()})` : ''} — tap to refresh now`
               }
-              className={`hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors cursor-pointer ${
-                syncStatus.state === 'offline'
-                  ? 'bg-amber-50 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-500/30 hover:bg-amber-100'
-                  : syncStatus.pendingCount > 0
-                    ? 'bg-blue-50 dark:bg-cyan-500/15 text-blue-800 dark:text-cyan-300 border-blue-200 dark:border-cyan-500/30 hover:bg-blue-100'
-                    : 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-500/25 hover:bg-emerald-100'
+              className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs font-bold border transition-colors cursor-pointer shrink-0 ${
+                syncStatus.authRequired
+                  ? 'bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-500/30 hover:bg-rose-100'
+                  : syncStatus.state === 'offline'
+                    ? 'bg-amber-50 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-500/30 hover:bg-amber-100'
+                    : syncStatus.pendingCount > 0
+                      ? 'bg-blue-50 dark:bg-cyan-500/15 text-blue-800 dark:text-cyan-300 border-blue-200 dark:border-cyan-500/30 hover:bg-blue-100'
+                      : 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-500/25 hover:bg-emerald-100'
               }`}
             >
               {syncStatus.state === 'syncing' ? (
                 <>
                   <RefreshCw className="w-3.5 h-3.5 animate-spin" />
                   <span>Syncing...</span>
+                </>
+              ) : syncStatus.authRequired ? (
+                <>
+                  <CloudOff className="w-3.5 h-3.5" />
+                  <span>Re-login</span>
                 </>
               ) : syncStatus.state === 'offline' ? (
                 <>

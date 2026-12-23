@@ -1119,23 +1119,35 @@ export default {
 
         const { token, expiresAt } = await createSession(env, userRow.id, sessionSchoolId, request);
         const role = effectiveRole(userRow);
+        const maxAgeSeconds = Math.max(60, Math.floor((expiresAt - Date.now()) / 1000));
+        const secureAttr = url.protocol === "https:" ? "; Secure" : "";
+        const sessionCookie = `session_token=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}${secureAttr}`;
 
-        return Response.json({
-          token,
-          expiresAt,
-          user: {
-            id: userRow.id,
-            schoolId: resolvedSchoolId,
-            username: userRow.username,
-            fullName: userRow.full_name,
-            email: userRow.email || undefined,
-            phone: userRow.phone || undefined,
-            role,
-            mustChangePin: userRow.must_change_password === 1,
-            isPlatformOwner: userRow.is_platform_owner === 1,
-          },
-          school: schoolRow ? sanitizeSchoolRow(schoolRow) : null,
-        });
+        return new Response(
+          JSON.stringify({
+            token,
+            expiresAt,
+            user: {
+              id: userRow.id,
+              schoolId: resolvedSchoolId,
+              username: userRow.username,
+              fullName: userRow.full_name,
+              email: userRow.email || undefined,
+              phone: userRow.phone || undefined,
+              role,
+              mustChangePin: userRow.must_change_password === 1,
+              isPlatformOwner: userRow.is_platform_owner === 1,
+            },
+            school: schoolRow ? sanitizeSchoolRow(schoolRow) : null,
+          }),
+          {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json",
+              "Set-Cookie": sessionCookie,
+            },
+          }
+        );
       }
 
       // -------------------------------------------------------------
@@ -1151,7 +1163,14 @@ export default {
             .bind(nowIso(), tokenHash)
             .run();
         }
-        return Response.json({ ok: true });
+        const secureAttr = url.protocol === "https:" ? "; Secure" : "";
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            "Set-Cookie": `session_token=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureAttr}`,
+          },
+        });
       }
 
       // -------------------------------------------------------------
@@ -1889,8 +1908,8 @@ export default {
 
         if (session.role === "Student") {
           // Strict privacy: a student can ONLY ever read their own private submissions
-          conditions.push("student_user_id = ?");
-          bindings.push(session.user_id);
+          conditions.push("(student_user_id = ? OR (student_user_id IS NULL AND lower(student_name) = lower(?)))");
+          bindings.push(session.user_id, session.full_name);
         } else if (session.role === "Parent") {
           // Parents must specify their linked studentId (never fetch whole class)
           if (!studentIdParam || !/^\d+$/.test(studentIdParam)) {
@@ -2129,14 +2148,18 @@ export default {
 
       // GET /api/sync/pull?since=<ISO>&schoolId=<optional for PlatformOwner>
       if (url.pathname === "/api/sync/pull" && request.method === "GET") {
-        const session = await getSession(request, env);
+        const session = await getAuthenticatedSession(request, env);
         if (!session) return Response.json({ error: "Authentication required." }, { status: 401 });
 
+        const isOwner = session.is_platform_owner === 1 || session.role === "PlatformOwner";
         const requestedSchool = url.searchParams.get("schoolId")?.trim();
         const schoolId =
-          isPlatformOwnerRole(session.role, session.is_platform_owner) && requestedSchool
+          isOwner && requestedSchool
             ? requestedSchool
             : session.active_school_id;
+        if (!schoolId) {
+          return Response.json({ error: "No active school bound to this session." }, { status: 400 });
+        }
         const since = url.searchParams.get("since")?.trim() || "";
         const serverTime = nowIso();
 
@@ -2261,7 +2284,7 @@ export default {
 
       // POST /api/sync/push
       if (url.pathname === "/api/sync/push" && request.method === "POST") {
-        const session = await getSession(request, env);
+        const session = await getAuthenticatedSession(request, env);
         if (!session) return Response.json({ error: "Authentication required." }, { status: 401 });
 
         const body = await readJson<{
@@ -2283,15 +2306,19 @@ export default {
           return Response.json({ error: "Too many mutations in one batch (max 250)." }, { status: 400 });
         }
 
+        const isOwner = session.is_platform_owner === 1 || session.role === "PlatformOwner";
         const requestedSchool = body?.schoolId?.trim();
         const schoolId =
-          isPlatformOwnerRole(session.role, session.is_platform_owner) && requestedSchool
+          isOwner && requestedSchool
             ? requestedSchool
             : session.active_school_id;
+        if (!schoolId) {
+          return Response.json({ error: "No active school bound to this session." }, { status: 400 });
+        }
         const serverTime = nowIso();
 
         const isAdminRole =
-          isPlatformOwnerRole(session.role, session.is_platform_owner) ||
+          isOwner ||
           session.role === "TenantAdmin" ||
           session.role === "HeadTeacher";
 

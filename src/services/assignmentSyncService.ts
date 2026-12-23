@@ -1,6 +1,6 @@
-import { db } from '../db';
+import { db, getCurrentSession } from '../db';
 import type { Assignment, AssignmentSubmission } from '../types';
-import { apiFetch, getOnlineToken } from './apiClient';
+import { apiFetch, canCallCloudApi } from './apiClient';
 import { enqueueSyncAction } from './syncService';
 
 const BROADCAST_CHANNEL_NAME = 'comfort_assignments_live';
@@ -155,7 +155,7 @@ export async function pushAssignmentToCloud(assignment: Assignment): Promise<boo
     createdAt: assignment.createdAt,
   };
 
-  if (getOnlineToken()) {
+  if (canCallCloudApi()) {
     const res = await apiFetch('/api/assignments', {
       method: 'POST',
       body: payload,
@@ -177,7 +177,7 @@ export async function pushAssignmentToCloud(assignment: Assignment): Promise<boo
 }
 
 export async function pushDeleteAssignmentToCloud(syncId: string, classId: number, schoolId?: string): Promise<boolean> {
-  if (getOnlineToken()) {
+  if (canCallCloudApi()) {
     const res = await apiFetch(`/api/assignments/${encodeURIComponent(syncId)}`, {
       method: 'DELETE',
     });
@@ -216,7 +216,7 @@ export async function pushSubmissionToCloud(
     submittedAt: submission.submittedAt,
   };
 
-  if (getOnlineToken()) {
+  if (canCallCloudApi()) {
     const res = await apiFetch('/api/assignment-submissions', {
       method: 'POST',
       body: payload,
@@ -271,7 +271,7 @@ export async function pushGradeToCloud(params: {
     gradedAt: params.gradedAt,
   };
 
-  if (getOnlineToken()) {
+  if (canCallCloudApi()) {
     const res = await apiFetch(`/api/assignment-submissions/${encodeURIComponent(params.syncId)}/grade`, {
       method: 'PATCH',
       body: payload,
@@ -343,11 +343,14 @@ async function mergeAssignmentsFromServer(items: ServerAssignmentPayload[]): Pro
   return changed;
 }
 
-async function mergeSubmissionsFromServer(items: ServerSubmissionPayload[]): Promise<number> {
+async function mergeSubmissionsFromServer(
+  items: ServerSubmissionPayload[]
+): Promise<{ changed: number; unmatched: number }> {
   let changed = 0;
+  let unmatched = 0;
   for (const item of items) {
     // Resolve local assignment numeric id by syncId
-    let assignment = await db.assignments.where('syncId').equals(item.assignmentSyncId).first();
+    const assignment = await db.assignments.where('syncId').equals(item.assignmentSyncId).first();
     const existingBySync = await db.assignmentSubmissions.where('syncId').equals(item.syncId).first();
     const existing =
       existingBySync ||
@@ -366,7 +369,10 @@ async function mergeSubmissionsFromServer(items: ServerSubmissionPayload[]): Pro
       continue;
     }
 
-    if (!assignment?.id) continue;
+    if (!assignment?.id) {
+      unmatched += 1;
+      continue;
+    }
 
     const record: AssignmentSubmission = {
       ...(existing || {}),
@@ -419,59 +425,236 @@ async function mergeSubmissionsFromServer(items: ServerSubmissionPayload[]): Pro
 
     changed += 1;
   }
-  return changed;
+  return { changed, unmatched };
+}
+
+const ASSIGNMENT_PUSH_ROLES = new Set(['PlatformOwner', 'TenantAdmin', 'HeadTeacher', 'Teacher']);
+
+/**
+ * Safely backfill any pre-existing local assignments & submissions (including legacy rows
+ * created before cloud sync hooks existed) that are completely absent from D1.
+ * Never overwrites existing cloud records.
+ */
+export async function backfillLocalAssignmentsAndSubmissions(
+  schoolId: string,
+  knownServerAsgIds?: Set<string>,
+  knownServerSubIds?: Set<string>
+): Promise<number> {
+  const session = getCurrentSession();
+  if (!session || !canCallCloudApi()) return 0;
+
+  let serverAsgIds = knownServerAsgIds;
+  let serverSubIds = knownServerSubIds;
+
+  if (!serverAsgIds || !serverSubIds) {
+    const [asgRes, subRes] = await Promise.all([
+      apiFetch<{ assignments: ServerAssignmentPayload[] }>('/api/assignments', { timeoutMs: 6000 }),
+      session.role === 'Parent'
+        ? Promise.resolve({ ok: true, offline: false, status: 200, data: { submissions: [] } })
+        : apiFetch<{ submissions: ServerSubmissionPayload[] }>('/api/assignment-submissions', { timeoutMs: 6000 }),
+    ]);
+    if (!asgRes.ok || !subRes.ok) return 0;
+    serverAsgIds = new Set((asgRes.data?.assignments || []).map((a) => a.syncId));
+    serverSubIds = new Set((subRes.data?.submissions || []).map((s) => s.syncId));
+  }
+
+  let pushed = 0;
+  const canWriteAssignments = ASSIGNMENT_PUSH_ROLES.has(session.role);
+  const canBackfillOwnSubmissions = session.role === 'Student' || canWriteAssignments;
+
+  const localAssignments = (await db.assignments.toArray()).filter(
+    (a) => !a.schoolId || a.schoolId === schoolId
+  );
+
+  // Map local numeric assignment.id -> syncId so submissions always reference the right server assignment
+  const asgSyncByLocalId = new Map<number, string>();
+
+  for (const a of localAssignments) {
+    const resolvedSyncId = a.syncId || generateSyncId('asg');
+    if (!a.syncId && a.id) {
+      await db.assignments.update(a.id, { syncId: resolvedSyncId, schoolId: a.schoolId || schoolId });
+    }
+    if (a.id) {
+      asgSyncByLocalId.set(a.id, resolvedSyncId);
+    }
+
+    if (canWriteAssignments && !serverAsgIds.has(resolvedSyncId)) {
+      const res = await apiFetch('/api/assignments', {
+        method: 'POST',
+        body: {
+          syncId: resolvedSyncId,
+          schoolId: a.schoolId || schoolId,
+          classId: a.classId,
+          subject: a.subject,
+          title: a.title,
+          instructions: a.instructions,
+          dueDate: a.dueDate,
+          maxScore: a.maxScore,
+          teacherName: a.teacherName,
+          attachments: a.attachments || [],
+          createdAt: a.createdAt,
+        },
+        timeoutMs: 8000,
+      });
+      if (res.ok) {
+        serverAsgIds.add(resolvedSyncId);
+        pushed += 1;
+      }
+    }
+  }
+
+  if (canBackfillOwnSubmissions) {
+    const localSubs = (await db.assignmentSubmissions.toArray()).filter(
+      (s) => !s.schoolId || s.schoolId === schoolId
+    );
+    const myNameLower = (session.fullName || '').trim().toLowerCase();
+
+    for (const s of localSubs) {
+      // Students may only backfill their own submission
+      if (session.role === 'Student') {
+        const matchesUser =
+          (s.studentUserId && s.studentUserId === session.userId) ||
+          (!s.studentUserId && !!myNameLower && (s.studentName || '').trim().toLowerCase() === myNameLower);
+        if (!matchesUser) continue;
+      }
+
+      const assignmentSyncId = s.assignmentSyncId || asgSyncByLocalId.get(s.assignmentId);
+      if (!assignmentSyncId || !serverAsgIds.has(assignmentSyncId)) continue;
+
+      const resolvedSyncId = s.syncId || generateSyncId('sub');
+      if ((!s.syncId || !s.assignmentSyncId) && s.id) {
+        await db.assignmentSubmissions.update(s.id, {
+          syncId: resolvedSyncId,
+          assignmentSyncId,
+          schoolId: s.schoolId || schoolId,
+        });
+      }
+
+      if (!serverSubIds.has(resolvedSyncId)) {
+        const res = await apiFetch<{ ok: boolean; syncId?: string }>('/api/assignment-submissions', {
+          method: 'POST',
+          body: {
+            syncId: resolvedSyncId,
+            assignmentSyncId,
+            classId: s.classId,
+            studentId: s.studentId,
+            studentName: s.studentName,
+            answerText: s.answerText,
+            attachments: s.attachments || [],
+            maxScore: s.maxScore,
+            submittedAt: s.submittedAt,
+          },
+          timeoutMs: 10000,
+        });
+        if (res.ok) {
+          const finalId = res.data?.syncId || resolvedSyncId;
+          serverSubIds.add(finalId);
+          pushed += 1;
+
+          // If this legacy submission was already graded locally, preserve the grade in D1 too
+          if (canWriteAssignments && s.score !== undefined) {
+            await apiFetch(`/api/assignment-submissions/${encodeURIComponent(finalId)}/grade`, {
+              method: 'PATCH',
+              body: {
+                score: s.score,
+                maxScore: s.maxScore || 100,
+                feedback: s.feedback || '',
+                gradedBy: s.gradedBy || session.fullName,
+                gradedAt: s.gradedAt || s.updatedAt || new Date().toISOString(),
+              },
+              timeoutMs: 6000,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  return pushed;
 }
 
 /**
  * Fast delta sync pull — fetches ONLY assignments & submissions updated since last cursor.
+ * Uses a unified school-scoped cursor (except Parents, who stay scoped to their linked studentId).
  */
 export async function syncAssignmentsDelta(options: {
   schoolId: string;
   classId?: number | null;
   studentId?: number | null;
   forceFull?: boolean;
-}): Promise<{ online: boolean; updatedCount: number; syncedAt: string }> {
+}): Promise<{ online: boolean; updatedCount: number; syncedAt: string; authRequired?: boolean }> {
   const syncedAt = new Date().toISOString();
-  if (!getOnlineToken()) {
+  if (!canCallCloudApi()) {
     return { online: false, updatedCount: 0, syncedAt };
   }
 
-  const scope = `${options.schoolId}_${options.classId || 'all'}_${options.studentId || 'all'}`;
+  const session = getCurrentSession();
+  const isParent = session?.role === 'Parent';
+  // Unified cursor by school so switching classes or devices never skips rows
+  const scope = isParent && options.studentId
+    ? `${options.schoolId}_parent_${options.studentId}`
+    : `${options.schoolId}`;
+
   const asgSince = options.forceFull ? '' : readCursor('asg', scope);
   const subSince = options.forceFull ? '' : readCursor('sub', scope);
 
   const asgParams = new URLSearchParams();
-  if (options.classId) asgParams.set('classId', String(options.classId));
   if (asgSince) asgParams.set('since', asgSince);
 
   const subParams = new URLSearchParams();
-  if (options.classId) subParams.set('classId', String(options.classId));
-  if (options.studentId) subParams.set('studentId', String(options.studentId));
+  if (isParent && options.studentId) subParams.set('studentId', String(options.studentId));
   if (subSince) subParams.set('since', subSince);
 
   const [asgRes, subRes] = await Promise.all([
     apiFetch<{ serverTime: string; assignments: ServerAssignmentPayload[] }>(
       `/api/assignments?${asgParams.toString()}`,
-      { timeoutMs: 5000 }
+      { timeoutMs: options.forceFull ? 8000 : 5000 }
     ),
     apiFetch<{ serverTime: string; submissions: ServerSubmissionPayload[] }>(
       `/api/assignment-submissions?${subParams.toString()}`,
-      { timeoutMs: 5000 }
+      { timeoutMs: options.forceFull ? 8000 : 5000 }
     ),
   ]);
+
+  if (asgRes.status === 401 || subRes.status === 401) {
+    return { online: false, updatedCount: 0, syncedAt, authRequired: true };
+  }
 
   if (asgRes.offline || subRes.offline) {
     return { online: false, updatedCount: 0, syncedAt };
   }
 
   let updatedCount = 0;
+  let serverAsgIds: Set<string> | undefined;
+  let serverSubIds: Set<string> | undefined;
+
+  // Always merge assignments FIRST so submissions can resolve their local parent assignment.id
   if (asgRes.ok && asgRes.data) {
-    updatedCount += await mergeAssignmentsFromServer(asgRes.data.assignments || []);
+    const serverAssignments = asgRes.data.assignments || [];
+    serverAsgIds = new Set(serverAssignments.map((a) => a.syncId));
+    updatedCount += await mergeAssignmentsFromServer(serverAssignments);
     if (asgRes.data.serverTime) writeCursor('asg', scope, asgRes.data.serverTime);
   }
+
   if (subRes.ok && subRes.data) {
-    updatedCount += await mergeSubmissionsFromServer(subRes.data.submissions || []);
-    if (subRes.data.serverTime) writeCursor('sub', scope, subRes.data.serverTime);
+    const serverSubmissions = subRes.data.submissions || [];
+    serverSubIds = new Set(serverSubmissions.map((s) => s.syncId));
+    const merged = await mergeSubmissionsFromServer(serverSubmissions);
+    updatedCount += merged.changed;
+    // Only advance the submission cursor if every submission matched a local parent assignment
+    if (subRes.data.serverTime && merged.unmatched === 0) {
+      writeCursor('sub', scope, subRes.data.serverTime);
+    }
+  }
+
+  // On full sync, backfill any pre-existing local assignments/submissions missing from D1
+  if (options.forceFull && asgRes.ok && subRes.ok && serverAsgIds && serverSubIds) {
+    const backfilled = await backfillLocalAssignmentsAndSubmissions(
+      options.schoolId,
+      serverAsgIds,
+      serverSubIds
+    );
+    updatedCount += backfilled;
   }
 
   if (updatedCount > 0) {
@@ -482,14 +665,14 @@ export async function syncAssignmentsDelta(options: {
 }
 
 /**
- * Subscribe to live assignment sync: instant BroadcastChannel + fast 5s delta polling while visible.
+ * Subscribe to live assignment sync: instant BroadcastChannel + fast 4s delta polling while visible.
  */
 export function startLiveAssignmentSync(options: {
   schoolId: string;
   classId?: number | null;
   studentId?: number | null;
   intervalMs?: number;
-  onSync?: (status: { online: boolean; updatedCount: number; syncedAt: string }) => void;
+  onSync?: (status: { online: boolean; updatedCount: number; syncedAt: string; authRequired?: boolean }) => void;
 }): () => void {
   let stopped = false;
   let running = false;
@@ -516,10 +699,10 @@ export function startLiveAssignmentSync(options: {
     if (typeof document === 'undefined' || document.visibilityState === 'visible') {
       void runPull(false);
     }
-  }, options.intervalMs ?? 5000);
+  }, options.intervalMs ?? 4000);
 
   const handleFocus = () => void runPull(false);
-  const handleOnline = () => void runPull(false);
+  const handleOnline = () => void runPull(true);
   const handleVisibility = () => {
     if (document.visibilityState === 'visible') void runPull(false);
   };
@@ -530,7 +713,7 @@ export function startLiveAssignmentSync(options: {
 
   const unsubEvents = subscribeAssignmentEvents((evt) => {
     if (evt.type !== 'delta_pulled') {
-      options.onSync?.({ online: !!getOnlineToken(), updatedCount: 1, syncedAt: evt.at });
+      options.onSync?.({ online: canCallCloudApi(), updatedCount: 1, syncedAt: evt.at });
     }
   });
 

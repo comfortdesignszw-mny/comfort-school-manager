@@ -27,7 +27,7 @@ import type { Student, Guardian, UserAccount, UserRole } from '../types';
 import { downloadPDF, downloadElementAsPDF, downloadElementAsImage } from '../utils/pdf';
 import AttendanceTracker from './AttendanceTracker';
 import StudentIDCard from '../components/StudentIDCard';
-import { apiFetch, getOnlineToken } from '../services/apiClient';
+import { apiFetch, canCallCloudApi } from '../services/apiClient';
 import { enqueueSyncAction } from '../services/syncService';
 import { hashSecret } from '../utils/authCrypto';
 
@@ -125,7 +125,7 @@ async function createLoginForStudent(params: {
   };
 
   let offlineSaved = false;
-  if (getOnlineToken()) {
+  if (canCallCloudApi()) {
     const res = await apiFetch('/api/users', {
       method: 'POST',
       body: apiPayload,
@@ -244,7 +244,7 @@ async function resetPinForStudent(params: {
   const newPin = generateSixDigitPin();
   let offlineSaved = false;
 
-  if (getOnlineToken()) {
+  if (canCallCloudApi()) {
     const res = await apiFetch(`/api/users/${encodeURIComponent(params.user.id)}/reset-pin`, {
       method: 'POST',
       body: { newPin },

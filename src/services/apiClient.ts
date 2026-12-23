@@ -1,12 +1,63 @@
-// In-memory Bearer token for online Cloudflare D1 Worker sessions
+// In-memory Bearer token + HttpOnly cookie session indicator for Cloudflare D1 Worker sessions
 let inMemoryBearerToken: string | null = null;
+let cookieSessionActive = false;
 
 export function setOnlineToken(token: string | null): void {
   inMemoryBearerToken = token;
+  if (!token) {
+    cookieSessionActive = false;
+  } else {
+    cookieSessionActive = true;
+  }
 }
 
 export function getOnlineToken(): string | null {
   return inMemoryBearerToken;
+}
+
+export function hasCookieSession(): boolean {
+  return cookieSessionActive;
+}
+
+export function canCallCloudApi(): boolean {
+  return !!inMemoryBearerToken || cookieSessionActive;
+}
+
+/**
+ * Restore an active server session using the secure HttpOnly session_token cookie
+ * when a browser tab refreshes or a mobile app reopens.
+ */
+export async function restoreOnlineSession(): Promise<{
+  status: 'authenticated' | 'unauthenticated' | 'offline';
+  user?: {
+    id: string;
+    schoolId: string;
+    username: string;
+    fullName: string;
+    role: string;
+    isPlatformOwner?: boolean;
+  };
+}> {
+  const res = await apiFetch<{
+    user: {
+      id: string;
+      schoolId: string;
+      username: string;
+      fullName: string;
+      role: string;
+      isPlatformOwner?: boolean;
+    };
+  }>('/api/auth/me', { timeoutMs: 5000 });
+
+  if (res.ok && res.data?.user) {
+    cookieSessionActive = true;
+    return { status: 'authenticated', user: res.data.user };
+  }
+  if (res.offline) {
+    return { status: 'offline' };
+  }
+  cookieSessionActive = false;
+  return { status: 'unauthenticated' };
 }
 
 export interface ApiResult<T = Record<string, unknown>> {
@@ -47,13 +98,13 @@ export async function apiFetch<T = Record<string, unknown>>(
       headers['Authorization'] = `Bearer ${tokenToUse}`;
     }
 
-    // Always attempt the real network request immediately; do not trust stale navigator.onLine on mobile
+    // Always attempt the real network request immediately; send HttpOnly session cookie automatically
     const response = await fetch(path, {
       method: options.method || 'GET',
       headers,
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
       signal: controller.signal,
-      credentials: 'same-origin',
+      credentials: 'include',
       cache: 'no-store',
     });
 

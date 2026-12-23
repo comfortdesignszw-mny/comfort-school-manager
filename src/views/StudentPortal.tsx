@@ -152,7 +152,7 @@ export default function StudentPortal() {
       schoolId: activeSchoolId,
       classId: student.schoolData?.classId,
       studentId: student.id,
-      intervalMs: 5000,
+      intervalMs: 4000,
       onSync: (res) => {
         setSyncStatus({
           online: res.online,

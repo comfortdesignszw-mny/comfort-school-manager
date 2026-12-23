@@ -1,7 +1,7 @@
 import { db } from '../db';
 import type { School, SyncActionType, SyncQueueItem, UserAccount } from '../types';
 import { hashSecret } from '../utils/authCrypto';
-import { apiFetch, checkApiHealth, getOnlineToken } from './apiClient';
+import { apiFetch, canCallCloudApi, checkApiHealth } from './apiClient';
 
 export interface SyncStatusState {
   state: 'online' | 'offline' | 'syncing';
@@ -9,6 +9,7 @@ export interface SyncStatusState {
   lastSyncedAt: string | null;
   lastError: string | null;
   source?: 'cloud' | 'local';
+  authRequired?: boolean;
 }
 
 type SyncListener = (status: SyncStatusState) => void;
@@ -141,7 +142,7 @@ export async function syncPendingQueue(): Promise<{ synced: number; failed: numb
 
     emit({ state: 'syncing', pendingCount: items.length, lastError: null });
 
-    const hasOnlineToken = !!getOnlineToken();
+    const hasOnlineToken = canCallCloudApi();
 
     for (const item of items) {
       if (item.type === 'register_school') {
@@ -361,6 +362,9 @@ export async function syncPendingQueue(): Promise<{ synced: number; failed: numb
         if (res.ok) {
           await db.syncQueue.delete(item.id);
           synced++;
+        } else if (res.status === 401) {
+          emit({ state: 'offline', source: 'local', authRequired: true });
+          return { synced, failed, offline: true };
         } else if (res.offline) {
           emit({ state: 'offline', source: 'local' });
           return { synced, failed, offline: true };
@@ -375,6 +379,7 @@ export async function syncPendingQueue(): Promise<{ synced: number; failed: numb
     emit({
       state: 'online',
       source: 'cloud',
+      authRequired: false,
       pendingCount: remaining,
       lastSyncedAt: new Date().toISOString(),
       lastError: failed > 0 ? `${failed} item(s) need attention.` : null,
@@ -431,12 +436,12 @@ export function startAutoSync(): () => void {
     void runSyncCycle(true);
   });
 
-  // Fast 5-second background sync & reconnect loop while tab is visible
+  // Fast 4-second background sync & reconnect loop while tab is visible
   syncTimer = setInterval(() => {
     if (typeof document === 'undefined' || document.visibilityState === 'visible') {
       void runSyncCycle(false);
     }
-  }, 5000);
+  }, 4000);
 
   return () => {
     window.removeEventListener('online', handleOnline);

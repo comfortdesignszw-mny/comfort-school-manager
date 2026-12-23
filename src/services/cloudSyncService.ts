@@ -1,6 +1,6 @@
 import { db, autoLinkStudentAccounts, getCurrentSession, applyTheme } from '../db';
 import type { School, UserAccount } from '../types';
-import { apiFetch, checkApiHealth, getOnlineToken } from './apiClient';
+import { apiFetch, canCallCloudApi, checkApiHealth } from './apiClient';
 import { enqueueSyncAction, refreshPendingCount } from './syncService';
 import { syncAssignmentsDelta } from './assignmentSyncService';
 
@@ -118,7 +118,7 @@ export async function flushPendingCloudMutations(): Promise<{ pushed: number; of
   const batch = pendingMutations.splice(0, 200);
   const schoolId = getCurrentSession()?.schoolId || 'comfort-academy';
 
-  if (!getOnlineToken()) {
+  if (!canCallCloudApi()) {
     await enqueueSyncAction('sync_batch', { schoolId, mutations: batch }, schoolId);
     return { pushed: 0, offline: true };
   }
@@ -263,7 +263,7 @@ async function getDirtyRecordKeys(): Promise<Set<string>> {
 async function pullSchoolsAndUsersFromCloud(schoolId: string): Promise<number> {
   let updated = 0;
   const session = getCurrentSession();
-  if (!session || !getOnlineToken()) return 0;
+  if (!session || !canCallCloudApi()) return 0;
 
   const canListUsers = ['PlatformOwner', 'TenantAdmin', 'HeadTeacher'].includes(session.role);
 
@@ -315,27 +315,124 @@ async function pullSchoolsAndUsersFromCloud(schoolId: string): Promise<number> {
   return updated;
 }
 
+function getAllowedBackfillTables(role?: string): SyncedTableName[] {
+  switch (role) {
+    case 'PlatformOwner':
+    case 'TenantAdmin':
+    case 'HeadTeacher':
+      return ['classes', 'students', 'staff', 'fees', 'paymentProofs', 'notices', 'attendance', 'calendarEvents', 'settings'];
+    case 'Bursar':
+      return ['fees', 'paymentProofs'];
+    case 'Teacher':
+      return ['classes', 'students', 'attendance', 'notices', 'calendarEvents'];
+    case 'Admissions':
+      return ['students', 'classes', 'notices'];
+    default:
+      return [];
+  }
+}
+
+/**
+ * Push only local records whose (table, recordId) are completely absent from D1 (and have no tombstone).
+ * Never overwrites existing cloud rows so Cloudflare D1 remains the authoritative source of truth.
+ */
+async function backfillMissingLocalRecords(
+  schoolId: string,
+  role: string | undefined,
+  serverKeys: Set<string>
+): Promise<number> {
+  const allowedTables = getAllowedBackfillTables(role);
+  if (allowedTables.length === 0) return 0;
+
+  const now = new Date().toISOString();
+  const toPush: CloudMutation[] = [];
+
+  for (const tableName of allowedTables) {
+    if (tableName === 'settings') {
+      const settingsKey = `settings:${schoolId}`;
+      if (serverKeys.has(settingsKey)) continue;
+      try {
+        const raw = localStorage.getItem(`school_settings_${schoolId}`);
+        if (raw) {
+          const parsed = JSON.parse(raw) as Record<string, unknown>;
+          if (parsed && typeof parsed === 'object') {
+            toPush.push({
+              table: 'settings',
+              recordId: schoolId,
+              data: { ...parsed, schoolId },
+              updatedAt: now,
+            });
+          }
+        }
+      } catch {
+        // ignore invalid local settings JSON
+      }
+      continue;
+    }
+
+    try {
+      const rows = await db.table(tableName).toArray();
+      for (const row of rows) {
+        const rec = row as Record<string, unknown>;
+        const rawId = rec.id;
+        if (rawId === undefined || rawId === null) continue;
+        const recSchool = typeof rec.schoolId === 'string' && rec.schoolId.trim() ? rec.schoolId.trim() : schoolId;
+        if (recSchool !== schoolId) continue;
+
+        const recordId = String(rawId);
+        if (serverKeys.has(`${tableName}:${recordId}`)) continue;
+
+        toPush.push({
+          table: tableName,
+          recordId,
+          data: { ...rec, id: rawId, schoolId },
+          updatedAt: typeof rec.updatedAt === 'string' ? rec.updatedAt : now,
+        });
+      }
+    } catch {
+      // ignore missing table errors
+    }
+  }
+
+  let pushed = 0;
+  for (let i = 0; i < toPush.length; i += 100) {
+    const batch = toPush.slice(i, i + 100);
+    const res = await apiFetch<{ ok: boolean; applied?: number }>('/api/sync/push', {
+      method: 'POST',
+      body: { schoolId, mutations: batch },
+      timeoutMs: 10000,
+    });
+    if (res.ok) {
+      pushed += res.data?.applied ?? batch.length;
+    } else if (res.offline || res.status === 401) {
+      break;
+    }
+  }
+  return pushed;
+}
+
 /**
  * Pull authoritative cloud data from Cloudflare D1 into local IndexedDB.
- * - On startup / reconnect (`forceFull: true`), cloud is the source of truth and refreshes local cache.
+ * - On startup / reconnect (`forceFull: true`), cloud is the source of truth and refreshes local cache,
+ *   then safely backfills any legacy local rows that do not exist in D1 yet.
  * - On background ticks (`forceFull: false`), performs ultra-fast delta sync (`?since=<cursor>`).
  * - If offline or unreachable, returns `{ online: false }` cleanly and leaves local IndexedDB intact.
  */
 export async function pullCloudTruth(options?: {
   schoolId?: string;
   forceFull?: boolean;
-}): Promise<{ online: boolean; updatedCount: number; syncedAt: string; fullRefresh: boolean }> {
+}): Promise<{ online: boolean; updatedCount: number; syncedAt: string; fullRefresh: boolean; authRequired?: boolean }> {
   const syncedAt = new Date().toISOString();
   const session = getCurrentSession();
   const schoolId = options?.schoolId || session?.schoolId || 'comfort-academy';
 
   if (pullInFlight) {
-    return { online: !!getOnlineToken(), updatedCount: 0, syncedAt, fullRefresh: false };
+    return { online: canCallCloudApi(), updatedCount: 0, syncedAt, fullRefresh: false };
   }
 
-  if (!getOnlineToken()) {
+  if (!canCallCloudApi()) {
     const healthy = await checkApiHealth();
-    return { online: healthy, updatedCount: 0, syncedAt, fullRefresh: false };
+    return { online: healthy, updatedCount: 0, syncedAt, fullRefresh: false, authRequired: healthy && !!session && session.authMode === 'online' };
   }
 
   pullInFlight = true;
@@ -358,6 +455,10 @@ export async function pullCloudTruth(options?: {
       forceFull ? pullSchoolsAndUsersFromCloud(schoolId) : Promise.resolve(0),
     ]);
 
+    if (pullRes.status === 401 || assignmentsRes.authRequired) {
+      return { online: false, updatedCount: 0, syncedAt, fullRefresh: forceFull, authRequired: true };
+    }
+
     if (pullRes.offline) {
       return { online: false, updatedCount: 0, syncedAt, fullRefresh: forceFull };
     }
@@ -367,6 +468,7 @@ export async function pullCloudTruth(options?: {
     if (pullRes.ok && pullRes.data) {
       const dirtyKeys = await getDirtyRecordKeys();
       const records = pullRes.data.records || [];
+      const serverKeys = new Set<string>(records.map((r) => `${r.table}:${r.recordId}`));
 
       if (records.length > 0) {
         isApplyingCloudPull = true;
@@ -413,6 +515,11 @@ export async function pullCloudTruth(options?: {
       if (pullRes.data.serverTime) {
         setCursor(schoolId, pullRes.data.serverTime);
         lastOnlineTruthAt = pullRes.data.serverTime;
+      }
+
+      // Safely backfill any legacy local records absent from D1 on full refresh
+      if (forceFull) {
+        updatedCount += await backfillMissingLocalRecords(schoolId, session?.role, serverKeys);
       }
 
       // Ensure student links remain accurate whenever cloud data refreshes

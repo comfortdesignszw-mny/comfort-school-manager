@@ -148,7 +148,7 @@ export default function Assignments() {
     const stop = startLiveAssignmentSync({
       schoolId: activeSchoolId,
       classId: activeClassId,
-      intervalMs: 5000,
+      intervalMs: 4000,
       onSync: (res) => {
         setSyncStatus({
           online: res.online,
