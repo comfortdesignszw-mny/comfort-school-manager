@@ -24,11 +24,17 @@ import LegalModal from './components/LegalModal';
 import { apiFetch, getOnlineToken, setOnlineToken } from './services/apiClient';
 import {
   getSyncStatus,
+  registerOnlineSyncHandler,
+  setSyncStatusPatch,
   startAutoSync,
   subscribeSyncStatus,
   syncPendingQueue,
   type SyncStatusState,
 } from './services/syncService';
+import {
+  installCloudSyncHooks,
+  pullCloudTruth,
+} from './services/cloudSyncService';
 
 const STUDENT_ALLOWED_VIEWS = new Set<ViewType>([
   'student-portal',
@@ -116,6 +122,27 @@ export default function App() {
   const [syncStatus, setSyncStatus] = useState<SyncStatusState>(() => getSyncStatus());
 
   useEffect(() => {
+    installCloudSyncHooks();
+    registerOnlineSyncHandler(async (forceFull) => {
+      const current = getCurrentSession();
+      if (!current) return;
+      const result = await pullCloudTruth({
+        schoolId: current.schoolId,
+        forceFull,
+      });
+      if (result.online) {
+        setSyncStatusPatch({
+          state: 'online',
+          source: 'cloud',
+          lastSyncedAt: result.syncedAt,
+        });
+      } else {
+        setSyncStatusPatch({
+          state: 'offline',
+          source: 'local',
+        });
+      }
+    });
     seedInitialData()
       .then(() => autoLinkStudentAccounts(getCurrentSession()?.schoolId))
       .catch(console.error);
@@ -124,6 +151,7 @@ export default function App() {
     return () => {
       unsubscribe();
       stopSync();
+      registerOnlineSyncHandler(null);
     };
   }, []);
 
@@ -155,7 +183,20 @@ export default function App() {
     setCurrentView(getDefaultViewForRole(newSession.role, newSession.schoolId));
     setUnauthPage('landing');
     if (newSession.authMode === 'online') {
-      void syncPendingQueue();
+      // Cloud is the source of truth on active connection: flush any queued writes, then pull full fresh state
+      setSyncStatusPatch({ state: 'syncing', source: 'cloud' });
+      void (async () => {
+        await syncPendingQueue();
+        const pulled = await pullCloudTruth({
+          schoolId: newSession.schoolId,
+          forceFull: true,
+        });
+        setSyncStatusPatch(
+          pulled.online
+            ? { state: 'online', source: 'cloud', lastSyncedAt: pulled.syncedAt }
+            : { state: 'offline', source: 'local' }
+        );
+      })();
     }
   };
 
@@ -284,16 +325,30 @@ export default function App() {
           <div className="flex items-center gap-3">
             <button
               type="button"
-              onClick={() => void syncPendingQueue()}
+              onClick={() => {
+                setSyncStatusPatch({ state: 'syncing' });
+                void (async () => {
+                  const res = await syncPendingQueue();
+                  const current = getCurrentSession();
+                  if (!res.offline && current) {
+                    const pulled = await pullCloudTruth({ schoolId: current.schoolId, forceFull: true });
+                    setSyncStatusPatch(
+                      pulled.online
+                        ? { state: 'online', source: 'cloud', lastSyncedAt: pulled.syncedAt }
+                        : { state: 'offline', source: 'local' }
+                    );
+                  }
+                })();
+              }}
               disabled={syncStatus.state === 'syncing'}
               title={
                 syncStatus.state === 'syncing'
-                  ? 'Syncing changes to Cloudflare D1...'
+                  ? 'Syncing with cloud database...'
                   : syncStatus.pendingCount > 0
                     ? `${syncStatus.pendingCount} pending change(s) queued — tap to sync now`
                     : syncStatus.state === 'offline'
-                      ? 'Offline mode (saved locally) — tap to retry connection'
-                      : 'Connected to Cloudflare D1 — tap to sync now'
+                      ? 'Offline (showing local cache) — retrying automatically every 5s'
+                      : `Cloud database live${syncStatus.lastSyncedAt ? ` (last synced ${new Date(syncStatus.lastSyncedAt).toLocaleTimeString()})` : ''} — tap to refresh now`
               }
               className={`hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors cursor-pointer ${
                 syncStatus.state === 'offline'
@@ -311,7 +366,7 @@ export default function App() {
               ) : syncStatus.state === 'offline' ? (
                 <>
                   <CloudOff className="w-3.5 h-3.5" />
-                  <span>{syncStatus.pendingCount > 0 ? `Offline (${syncStatus.pendingCount})` : 'Offline'}</span>
+                  <span>{syncStatus.pendingCount > 0 ? `Offline (${syncStatus.pendingCount})` : 'Local Cache'}</span>
                 </>
               ) : syncStatus.pendingCount > 0 ? (
                 <>
@@ -321,7 +376,7 @@ export default function App() {
               ) : (
                 <>
                   <Cloud className="w-3.5 h-3.5" />
-                  <span>D1 Synced</span>
+                  <span>Cloud Live</span>
                 </>
               )}
             </button>

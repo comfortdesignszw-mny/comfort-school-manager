@@ -645,8 +645,12 @@ export function getSettings(schoolId?: string) {
 
 export function saveSettings(settings: any) {
   const targetId = settings.schoolId || getCurrentSession()?.schoolId || 'comfort-academy';
-  localStorage.setItem(`school_settings_${targetId}`, JSON.stringify({ ...settings, schoolId: targetId }));
-  applyTheme(settings.themeColor || '#0056b3');
+  const normalized = { ...settings, schoolId: targetId };
+  localStorage.setItem(`school_settings_${targetId}`, JSON.stringify(normalized));
+  applyTheme(normalized.themeColor || '#0056b3');
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('comfort:settings-updated', { detail: normalized }));
+  }
 }
 
 export function applyTheme(color: string) {

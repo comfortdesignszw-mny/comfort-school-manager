@@ -8,6 +8,7 @@ export interface SyncStatusState {
   pendingCount: number;
   lastSyncedAt: string | null;
   lastError: string | null;
+  source?: 'cloud' | 'local';
 }
 
 type SyncListener = (status: SyncStatusState) => void;
@@ -22,6 +23,15 @@ let currentState: SyncStatusState = {
 let isSyncRunning = false;
 let syncTimer: ReturnType<typeof setInterval> | null = null;
 let started = false;
+let onOnlineSyncTick: ((forceFull: boolean) => Promise<void>) | null = null;
+
+export function registerOnlineSyncHandler(handler: ((forceFull: boolean) => Promise<void>) | null): void {
+  onOnlineSyncTick = handler;
+}
+
+export function setSyncStatusPatch(patch: Partial<SyncStatusState>): void {
+  emit(patch);
+}
 
 function emit(patch: Partial<SyncStatusState>) {
   currentState = { ...currentState, ...patch };
@@ -336,7 +346,23 @@ export async function syncPendingQueue(): Promise<{ synced: number; failed: numb
           await db.syncQueue.delete(item.id);
           synced++;
         } else if (res.offline) {
-          emit({ state: 'offline' });
+          emit({ state: 'offline', source: 'local' });
+          return { synced, failed, offline: true };
+        } else {
+          await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
+          failed++;
+        }
+      } else if (item.type === 'sync_batch') {
+        const res = await apiFetch('/api/sync/push', {
+          method: 'POST',
+          body: item.payload,
+          timeoutMs: 10000,
+        });
+        if (res.ok) {
+          await db.syncQueue.delete(item.id);
+          synced++;
+        } else if (res.offline) {
+          emit({ state: 'offline', source: 'local' });
           return { synced, failed, offline: true };
         } else {
           await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
@@ -348,6 +374,7 @@ export async function syncPendingQueue(): Promise<{ synced: number; failed: numb
     const remaining = await refreshPendingCount();
     emit({
       state: 'online',
+      source: 'cloud',
       pendingCount: remaining,
       lastSyncedAt: new Date().toISOString(),
       lastError: failed > 0 ? `${failed} item(s) need attention.` : null,
@@ -362,19 +389,36 @@ export function startAutoSync(): () => void {
   if (started) return () => {};
   started = true;
 
+  let tickRunning = false;
+
+  const runSyncCycle = async (forceFull = false) => {
+    if (tickRunning) return;
+    tickRunning = true;
+    try {
+      const wasOffline = currentState.state === 'offline';
+      const result = await syncPendingQueue();
+      if (!result.offline && onOnlineSyncTick) {
+        // On startup, reconnect after offline, or explicit refresh, pull full cloud truth
+        await onOnlineSyncTick(forceFull || wasOffline);
+      }
+    } finally {
+      tickRunning = false;
+    }
+  };
+
   const handleOnline = () => {
-    void syncPendingQueue();
+    void runSyncCycle(true);
   };
   const handleOffline = () => {
-    emit({ state: 'offline' });
+    emit({ state: 'offline', source: 'local' });
   };
   const handleVisibility = () => {
     if (document.visibilityState === 'visible') {
-      void syncPendingQueue();
+      void runSyncCycle(false);
     }
   };
   const handleFocus = () => {
-    void syncPendingQueue();
+    void runSyncCycle(false);
   };
 
   window.addEventListener('online', handleOnline);
@@ -382,15 +426,17 @@ export function startAutoSync(): () => void {
   window.addEventListener('focus', handleFocus);
   document.addEventListener('visibilitychange', handleVisibility);
 
+  // Cloud-first startup refresh immediately when app opens
   void refreshPendingCount().then(() => {
-    void syncPendingQueue();
+    void runSyncCycle(true);
   });
 
+  // Fast 5-second background sync & reconnect loop while tab is visible
   syncTimer = setInterval(() => {
-    if (currentState.pendingCount > 0 || currentState.state === 'offline') {
-      void syncPendingQueue();
+    if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+      void runSyncCycle(false);
     }
-  }, 30000);
+  }, 5000);
 
   return () => {
     window.removeEventListener('online', handleOnline);

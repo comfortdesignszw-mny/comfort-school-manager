@@ -511,6 +511,16 @@ async function ensureCoreSchema(db: D1Database): Promise<void> {
       deleted_at TEXT,
       UNIQUE(school_id, assignment_sync_id, student_id)
     )`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS cloud_sync_records (
+      school_id TEXT NOT NULL,
+      table_name TEXT NOT NULL,
+      record_id TEXT NOT NULL,
+      payload TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      deleted_at TEXT,
+      updated_by TEXT,
+      PRIMARY KEY (school_id, table_name, record_id)
+    )`),
   ]);
 
   // Upgrade any pre-existing older tables by adding missing columns non-destructively
@@ -550,6 +560,8 @@ async function ensureCoreSchema(db: D1Database): Promise<void> {
     await db.prepare(`CREATE INDEX IF NOT EXISTS idx_submissions_school_class_updated ON assignment_submissions(school_id, class_id, updated_at)`).run();
     await db.prepare(`CREATE INDEX IF NOT EXISTS idx_submissions_assignment_student ON assignment_submissions(assignment_sync_id, student_id)`).run();
     await db.prepare(`CREATE INDEX IF NOT EXISTS idx_submissions_student_updated ON assignment_submissions(school_id, student_id, updated_at)`).run();
+    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_cloud_sync_delta ON cloud_sync_records(school_id, updated_at)`).run();
+    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_cloud_sync_table ON cloud_sync_records(school_id, table_name, updated_at)`).run();
   } catch (idxErr) {
     console.error("Assignment index check skipped:", idxErr);
   }
@@ -2112,6 +2124,228 @@ export default {
           grade,
           gradedAt,
           updatedAt: ts,
+        });
+      }
+
+      // GET /api/sync/pull?since=<ISO>&schoolId=<optional for PlatformOwner>
+      if (url.pathname === "/api/sync/pull" && request.method === "GET") {
+        const session = await getSession(request, env);
+        if (!session) return Response.json({ error: "Authentication required." }, { status: 401 });
+
+        const requestedSchool = url.searchParams.get("schoolId")?.trim();
+        const schoolId =
+          isPlatformOwnerRole(session.role, session.is_platform_owner) && requestedSchool
+            ? requestedSchool
+            : session.active_school_id;
+        const since = url.searchParams.get("since")?.trim() || "";
+        const serverTime = nowIso();
+
+        const ALLOWED_PULL_TABLES = new Set([
+          "classes",
+          "students",
+          "staff",
+          "fees",
+          "paymentProofs",
+          "notices",
+          "attendance",
+          "calendarEvents",
+          "settings",
+        ]);
+
+        const sql = since
+          ? `SELECT table_name, record_id, payload, updated_at, deleted_at, updated_by
+             FROM cloud_sync_records
+             WHERE school_id = ? AND updated_at > ?
+             ORDER BY updated_at ASC
+             LIMIT 2500`
+          : `SELECT table_name, record_id, payload, updated_at, deleted_at, updated_by
+             FROM cloud_sync_records
+             WHERE school_id = ?
+             ORDER BY updated_at ASC
+             LIMIT 5000`;
+
+        const rows = since
+          ? await env.DB.prepare(sql).bind(schoolId, since).all<{
+              table_name: string;
+              record_id: string;
+              payload: string;
+              updated_at: string;
+              deleted_at: string | null;
+              updated_by: string | null;
+            }>()
+          : await env.DB.prepare(sql).bind(schoolId).all<{
+              table_name: string;
+              record_id: string;
+              payload: string;
+              updated_at: string;
+              deleted_at: string | null;
+              updated_by: string | null;
+            }>();
+
+        const isRestrictedRole = session.role === "Student" || session.role === "Parent";
+        const publicTables = new Set(["classes", "notices", "calendarEvents", "settings"]);
+
+        const records = (rows.results || [])
+          .filter((row) => ALLOWED_PULL_TABLES.has(row.table_name))
+          .map((row) => {
+            let data: Record<string, unknown> | null = null;
+            try {
+              data = JSON.parse(row.payload) as Record<string, unknown>;
+            } catch {
+              data = null;
+            }
+            return {
+              table: row.table_name,
+              recordId: row.record_id,
+              data,
+              updatedAt: row.updated_at,
+              deletedAt: row.deleted_at,
+              updatedBy: row.updated_by,
+            };
+          })
+          .filter((rec) => {
+            if (!isRestrictedRole) return true;
+            if (publicTables.has(rec.table)) return true;
+            if (rec.table === "staff") return false;
+            if (rec.deletedAt) return true;
+            if (!rec.data) return false;
+            // Strict privacy: Students only receive their own record, fees, and attendance
+            if (session.role === "Student") {
+              if (rec.table === "students") {
+                const uid = String(rec.data.userId || "");
+                const uname = String(rec.data.username || "").toLowerCase();
+                const fullName = String(rec.data.fullName || "").trim().toLowerCase();
+                return (
+                  uid === session.user_id ||
+                  (!!session.username && uname === session.username.toLowerCase()) ||
+                  (!!session.full_name && fullName === session.full_name.trim().toLowerCase())
+                );
+              }
+              if (rec.table === "fees" || rec.table === "attendance") {
+                const sName = String(rec.data.studentName || "").trim().toLowerCase();
+                return !!session.full_name && (!sName || sName === session.full_name.trim().toLowerCase());
+              }
+              return false;
+            }
+            // Parents receive school-public data + paymentProofs they submitted + linked student data
+            if (session.role === "Parent") {
+              if (rec.table === "paymentProofs") {
+                const submittedBy = String(rec.data.submittedBy || "").trim().toLowerCase();
+                return !submittedBy || submittedBy === session.full_name.trim().toLowerCase();
+              }
+              if (rec.table === "students") {
+                const guardians = Array.isArray(rec.data.guardianData)
+                  ? (rec.data.guardianData as Array<Record<string, unknown>>)
+                  : [];
+                return guardians.some(
+                  (g) =>
+                    g.userId === session.user_id ||
+                    String(g.name || "").trim().toLowerCase() === session.full_name.trim().toLowerCase()
+                );
+              }
+              if (rec.table === "fees" || rec.table === "attendance") {
+                return true;
+              }
+              return false;
+            }
+            return false;
+          });
+
+        return Response.json({
+          serverTime,
+          schoolId,
+          fullRefresh: !since,
+          records,
+        });
+      }
+
+      // POST /api/sync/push
+      if (url.pathname === "/api/sync/push" && request.method === "POST") {
+        const session = await getSession(request, env);
+        if (!session) return Response.json({ error: "Authentication required." }, { status: 401 });
+
+        const body = await readJson<{
+          schoolId?: string;
+          mutations?: Array<{
+            table?: string;
+            recordId?: string;
+            data?: Record<string, unknown> | null;
+            deleted?: boolean;
+            updatedAt?: string;
+          }>;
+        }>(request);
+
+        const mutations = Array.isArray(body?.mutations) ? body.mutations : [];
+        if (mutations.length === 0) {
+          return Response.json({ ok: true, serverTime: nowIso(), applied: 0 });
+        }
+        if (mutations.length > 250) {
+          return Response.json({ error: "Too many mutations in one batch (max 250)." }, { status: 400 });
+        }
+
+        const requestedSchool = body?.schoolId?.trim();
+        const schoolId =
+          isPlatformOwnerRole(session.role, session.is_platform_owner) && requestedSchool
+            ? requestedSchool
+            : session.active_school_id;
+        const serverTime = nowIso();
+
+        const isAdminRole =
+          isPlatformOwnerRole(session.role, session.is_platform_owner) ||
+          session.role === "TenantAdmin" ||
+          session.role === "HeadTeacher";
+
+        const allowedByRole = new Set<string>(
+          isAdminRole
+            ? ["classes", "students", "staff", "fees", "paymentProofs", "notices", "attendance", "calendarEvents", "settings"]
+            : session.role === "Bursar"
+              ? ["fees", "paymentProofs"]
+              : session.role === "Teacher"
+                ? ["classes", "students", "attendance", "notices", "calendarEvents"]
+                : session.role === "Admissions"
+                  ? ["students", "classes", "notices"]
+                  : session.role === "Parent"
+                    ? ["paymentProofs"]
+                    : []
+        );
+
+        const stmts: D1PreparedStatement[] = [];
+        let applied = 0;
+
+        for (const m of mutations) {
+          const table = String(m.table || "").trim();
+          const recordId = String(m.recordId || "").trim();
+          if (!table || !recordId || !allowedByRole.has(table)) continue;
+
+          const updatedAt = m.updatedAt || serverTime;
+          const deletedAt = m.deleted ? updatedAt : null;
+          const payloadJson = JSON.stringify(m.data ?? {});
+          if (payloadJson.length > 2_000_000) continue; // skip oversized single records safely
+
+          stmts.push(
+            env.DB.prepare(
+              `INSERT INTO cloud_sync_records (school_id, table_name, record_id, payload, updated_at, deleted_at, updated_by)
+               VALUES (?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(school_id, table_name, record_id) DO UPDATE SET
+                 payload = excluded.payload,
+                 updated_at = excluded.updated_at,
+                 deleted_at = excluded.deleted_at,
+                 updated_by = excluded.updated_by
+               WHERE excluded.updated_at >= cloud_sync_records.updated_at`
+            ).bind(schoolId, table, recordId, payloadJson, updatedAt, deletedAt, session.user_id)
+          );
+          applied += 1;
+        }
+
+        if (stmts.length > 0) {
+          await env.DB.batch(stmts);
+        }
+
+        return Response.json({
+          ok: true,
+          serverTime,
+          schoolId,
+          applied,
         });
       }
 

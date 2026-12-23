@@ -70,7 +70,8 @@ export type SyncActionType =
   | 'upsert_assignment'
   | 'delete_assignment'
   | 'submit_assignment_answer'
-  | 'grade_assignment_submission';
+  | 'grade_assignment_submission'
+  | 'sync_batch';
 
 export interface SyncQueueItem {
   id: string;
