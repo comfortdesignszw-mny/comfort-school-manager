@@ -27,7 +27,7 @@ import type { Student, Guardian, UserAccount, UserRole } from '../types';
 import { downloadPDF, downloadElementAsPDF, downloadElementAsImage } from '../utils/pdf';
 import AttendanceTracker from './AttendanceTracker';
 import StudentIDCard from '../components/StudentIDCard';
-import { apiFetch, canCallCloudApi } from '../services/apiClient';
+import { apiFetch, ensureCloudSession } from '../services/apiClient';
 import { flushPendingCloudMutations } from '../services/cloudSyncService';
 import { enqueueSyncAction } from '../services/syncService';
 import { hashSecret } from '../utils/authCrypto';
@@ -127,7 +127,7 @@ async function createLoginForStudent(params: {
   };
 
   let offlineSaved = false;
-  if (canCallCloudApi()) {
+  if (await ensureCloudSession()) {
     const res = await apiFetch('/api/users', {
       method: 'POST',
       body: apiPayload,
@@ -236,7 +236,7 @@ async function linkExistingUserToStudent(params: {
     });
   });
 
-  if (canCallCloudApi()) {
+  if (await ensureCloudSession()) {
     void apiFetch(`/api/users/${encodeURIComponent(params.user.id)}/links`, {
       method: 'PATCH',
       body: { linkedStudentIds: [params.studentId] },
@@ -255,7 +255,7 @@ async function resetPinForStudent(params: {
   const newPin = generateSixDigitPin();
   let offlineSaved = false;
 
-  if (canCallCloudApi()) {
+  if (await ensureCloudSession()) {
     const res = await apiFetch(`/api/users/${encodeURIComponent(params.user.id)}/reset-pin`, {
       method: 'POST',
       body: { newPin },
@@ -1677,7 +1677,10 @@ function StudentDetailsModal({
 }) {
   const session = getCurrentSession();
   const settings = getSettings(activeSchoolId);
-  const classes = useLiveQuery(() => db.classes.toArray(), []) || [];
+  const classes = useLiveQuery(async () => {
+    const all = await db.classes.toArray();
+    return all.filter((c) => !c.schoolId || c.schoolId === activeSchoolId);
+  }, [activeSchoolId]) || [];
   const assignedClass = classes.find(c => c.id === student.schoolData.classId);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [shareFeedback, setShareFeedback] = useState('');
@@ -1716,7 +1719,7 @@ function StudentDetailsModal({
         details: `Unlinked Student user "@${linkedUser.username}" from "${student.fullName}".`,
       });
     });
-    if (canCallCloudApi()) {
+    if (await ensureCloudSession()) {
       void apiFetch(`/api/users/${encodeURIComponent(linkedUser.id)}/links`, {
         method: 'PATCH',
         body: { linkedStudentIds: remainingIds },

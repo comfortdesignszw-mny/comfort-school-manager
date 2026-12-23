@@ -181,11 +181,19 @@ export default function App() {
       setCloudSessionReady(false);
       setSyncErrorDismissed(false);
       setSyncStatusPatch({
-        state: 'offline',
+        state: 'online',
         source: 'local',
         noBackend: false,
         authRequired: true,
-        lastError: 'Cloud session needed — connect online once to sync live multi-device data.',
+        lastError: 'Cloud session needed — verify login once to sync live D1 data.',
+      });
+    } else if (result.noBackend) {
+      setSyncStatusPatch({
+        state: 'online',
+        source: 'local',
+        noBackend: true,
+        authRequired: false,
+        lastError: null,
       });
     } else if (result.online) {
       if (result.error) setSyncErrorDismissed(false);
@@ -197,14 +205,22 @@ export default function App() {
         lastError: result.error || null,
         lastSyncedAt: result.syncedAt,
       });
-    } else {
-      if (result.error) setSyncErrorDismissed(false);
+    } else if (result.offline) {
       setSyncStatusPatch({
         state: 'offline',
         source: 'local',
-        noBackend: !!result.noBackend,
+        noBackend: false,
         authRequired: false,
-        lastError: result.offline ? null : (result.error || null),
+        lastError: null,
+      });
+    } else {
+      if (result.error) setSyncErrorDismissed(false);
+      setSyncStatusPatch({
+        state: 'online',
+        source: 'cloud',
+        noBackend: false,
+        authRequired: false,
+        lastError: result.error || 'Cloud database needs attention.',
       });
     }
   };
@@ -223,7 +239,7 @@ export default function App() {
         const health = await getApiHealthStatus();
         if (health.offline) {
           setSyncStatusPatch({
-            state: 'offline',
+            state: health.noBackend ? 'online' : 'offline',
             source: 'local',
             noBackend: !!health.noBackend,
             lastError: null,
@@ -232,8 +248,8 @@ export default function App() {
         }
         if (!health.ok) {
           setSyncStatusPatch({
-            state: 'offline',
-            source: 'local',
+            state: 'online',
+            source: 'cloud',
             noBackend: false,
             lastError: health.detail || 'Cloud database needs attention.',
           });
@@ -244,7 +260,7 @@ export default function App() {
           const restored = await restoreOnlineSession();
           if (restored.status === 'no-backend' || restored.status === 'offline') {
             setSyncStatusPatch({
-              state: 'offline',
+              state: restored.status === 'no-backend' ? 'online' : 'offline',
               source: 'local',
               noBackend: restored.status === 'no-backend',
               lastError: null,
@@ -254,12 +270,13 @@ export default function App() {
           if (restored.status === 'unauthenticated') {
             setCloudSessionReady(false);
             setSyncStatusPatch({
-              state: 'offline',
+              state: 'online',
               source: 'local',
               noBackend: false,
               authRequired: true,
-              lastError: 'Cloud session needed — connect online once to sync live multi-device data.',
+              lastError: 'Cloud session needed — verify login once to sync live D1 data.',
             });
+            setShowCloudConnectModal(true);
             return;
           }
           if (restored.status === 'authenticated') {
@@ -272,13 +289,18 @@ export default function App() {
               });
             }
             current = upgradeStoredSessionToOnline(current, restored.user);
+            if (current.role !== 'PlatformOwner') {
+              await runWithoutCloudSyncEcho(() =>
+                wipeOtherSchoolsLocalData(current!.schoolId, current!.userId)
+              ).catch(console.error);
+            }
           }
         }
 
         const queueRes = await syncPendingQueue();
         if (queueRes.offline) {
           setSyncStatusPatch({
-            state: 'offline',
+            state: queueRes.noBackend ? 'online' : 'offline',
             source: 'local',
             noBackend: !!queueRes.noBackend,
             lastError: queueRes.lastError || null,
@@ -304,8 +326,8 @@ export default function App() {
         }
       } catch (err) {
         setSyncStatusPatch({
-          state: 'offline',
-          source: 'local',
+          state: 'online',
+          source: 'cloud',
           noBackend: false,
           lastError: err instanceof Error ? err.message : 'Unable to complete cloud sync.',
         });
@@ -322,7 +344,7 @@ export default function App() {
         const health = await getApiHealthStatus();
         if (cancelled) return;
         setSyncStatusPatch({
-          state: health.offline ? 'offline' : 'online',
+          state: health.offline && !health.noBackend ? 'offline' : 'online',
           source: health.offline ? 'local' : 'cloud',
           noBackend: !!health.noBackend,
           lastError: health.offline || health.ok ? null : health.detail || 'Cloud database needs attention.',
@@ -330,8 +352,6 @@ export default function App() {
         return;
       }
 
-      // Whenever we don't have an active token/cookie yet (even if prior login was offline),
-      // probe /api/auth/me and automatically upgrade to Cloud Live if cookie is valid.
       if (!canCallCloudApi()) {
         const restored = await restoreOnlineSession();
         if (cancelled) return;
@@ -344,6 +364,11 @@ export default function App() {
             });
           }
           current = upgradeStoredSessionToOnline(current, restored.user);
+          if (current.role !== 'PlatformOwner') {
+            await runWithoutCloudSyncEcho(() =>
+              wipeOtherSchoolsLocalData(current!.schoolId, current!.userId)
+            ).catch(console.error);
+          }
           setCloudSessionReady(true);
           const pulled = await pullCloudTruth({
             schoolId: restored.user?.schoolId || current.schoolId,
@@ -353,15 +378,15 @@ export default function App() {
         } else if (restored.status === 'unauthenticated') {
           setCloudSessionReady(false);
           setSyncStatusPatch({
-            state: 'offline',
+            state: 'online',
             source: 'local',
             noBackend: false,
             authRequired: true,
-            lastError: 'Cloud session needed — connect online once to sync live multi-device data.',
+            lastError: 'Cloud session needed — verify login once to sync live D1 data.',
           });
         } else {
           setSyncStatusPatch({
-            state: 'offline',
+            state: restored.status === 'no-backend' ? 'online' : 'offline',
             source: 'local',
             noBackend: restored.status === 'no-backend',
             lastError: null,
@@ -377,15 +402,8 @@ export default function App() {
       applyPullResultToStatus(result);
     });
 
-    // Only seed offline demo data when not already authenticated online
     const existingSession = getCurrentSession();
-    if (!existingSession || existingSession.authMode !== 'online') {
-      seedInitialData()
-        .then(() => autoLinkStudentAccounts(getCurrentSession()?.schoolId))
-        .catch(console.error);
-    }
 
-    // Restore persistent HttpOnly cookie session on refresh / phone reopen and pull cloud truth immediately
     if (existingSession) {
       void (async () => {
         const restored = await restoreOnlineSession();
@@ -399,6 +417,11 @@ export default function App() {
             });
           }
           const upgraded = upgradeStoredSessionToOnline(existingSession, restored.user);
+          if (upgraded.role !== 'PlatformOwner') {
+            await runWithoutCloudSyncEcho(() =>
+              wipeOtherSchoolsLocalData(upgraded.schoolId, upgraded.userId)
+            ).catch(console.error);
+          }
           setCloudSessionReady(true);
           setSyncStatusPatch({
             state: 'syncing',
@@ -417,21 +440,40 @@ export default function App() {
         } else if (restored.status === 'unauthenticated') {
           setCloudSessionReady(false);
           setSyncStatusPatch({
-            state: 'offline',
+            state: 'online',
             source: 'local',
             noBackend: false,
             authRequired: true,
-            lastError: 'Cloud session needed — connect online once to sync live multi-device data.',
+            lastError: 'Cloud session needed — verify login once to sync live D1 data.',
           });
+          if (!sessionStorage.getItem('prompted_cloud_reconnect')) {
+            sessionStorage.setItem('prompted_cloud_reconnect', 'true');
+            setShowCloudConnectModal(true);
+          }
         } else {
+          if (restored.status === 'no-backend' && localStorage.getItem('skip_demo_seed') !== 'true') {
+            seedInitialData()
+              .then(() => autoLinkStudentAccounts(getCurrentSession()?.schoolId))
+              .catch(console.error);
+          }
           setSyncStatusPatch({
-            state: 'offline',
+            state: restored.status === 'no-backend' ? 'online' : 'offline',
             source: 'local',
             noBackend: restored.status === 'no-backend',
             lastError: null,
           });
         }
       })();
+    } else {
+      // Only seed local demo data when truly offline or previewing without a Worker backend
+      void getApiHealthStatus().then((health) => {
+        if (cancelled) return;
+        if (health.offline && localStorage.getItem('skip_demo_seed') !== 'true') {
+          seedInitialData()
+            .then(() => autoLinkStudentAccounts(getCurrentSession()?.schoolId))
+            .catch(console.error);
+        }
+      });
     }
 
     const stopSync = startAutoSync();
@@ -662,7 +704,7 @@ export default function App() {
                 syncStatus.state === 'syncing'
                   ? 'Syncing with cloud database...'
                   : syncStatus.authRequired
-                    ? 'Cloud session needed — tap to sign in and connect to live D1 sync'
+                    ? 'Online session verification needed — tap to sign in and connect to live D1 sync'
                     : syncStatus.lastError
                       ? `${syncStatus.lastError} — tap to retry`
                       : syncStatus.noBackend
@@ -670,8 +712,8 @@ export default function App() {
                         : syncStatus.pendingCount > 0
                           ? `${syncStatus.pendingCount} pending change(s) queued — tap to sync now`
                           : syncStatus.state === 'offline'
-                            ? 'Offline (showing local cache) — tap to retry connection'
-                            : `Cloud database live (real-time sync active)${syncStatus.lastSyncedAt ? ` — last synced ${new Date(syncStatus.lastSyncedAt).toLocaleTimeString()}` : ''} — tap to refresh now`
+                            ? 'No network connection detected (showing offline cache) — retrying every 2.5s'
+                            : `Cloud D1 database live (2.5s + SSE real-time sync active)${syncStatus.lastSyncedAt ? ` — last synced ${new Date(syncStatus.lastSyncedAt).toLocaleTimeString()}` : ''} — tap to refresh now`
               }
               className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs font-bold border transition-colors cursor-pointer shrink-0 ${
                 syncStatus.authRequired || !!syncStatus.lastError
@@ -692,8 +734,8 @@ export default function App() {
                 </>
               ) : syncStatus.authRequired ? (
                 <>
-                  <CloudOff className="w-3.5 h-3.5" />
-                  <span>Connect Cloud</span>
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <span>Verify Login</span>
                 </>
               ) : syncStatus.lastError ? (
                 <>
@@ -708,7 +750,7 @@ export default function App() {
               ) : syncStatus.state === 'offline' ? (
                 <>
                   <CloudOff className="w-3.5 h-3.5" />
-                  <span>{syncStatus.pendingCount > 0 ? `Offline (${syncStatus.pendingCount})` : 'Local Cache'}</span>
+                  <span>{syncStatus.pendingCount > 0 ? `Offline (${syncStatus.pendingCount})` : 'Offline Cache'}</span>
                 </>
               ) : syncStatus.pendingCount > 0 ? (
                 <>
@@ -722,7 +764,7 @@ export default function App() {
                     <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500" />
                   </span>
                   <Cloud className="w-3.5 h-3.5" />
-                  <span>Cloud Live</span>
+                  <span>D1 Live</span>
                 </>
               )}
             </button>

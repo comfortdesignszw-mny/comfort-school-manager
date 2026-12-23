@@ -219,7 +219,10 @@ export default function Classes() {
   const activeClassId = selectedClassId ?? classes[0]?.id ?? null;
   const selectedClassObj = classes.find(c => c.id === activeClassId);
 
-  const students = useLiveQuery(() => db.students.toArray(), []) || [];
+  const students = useLiveQuery(async () => {
+    const all = await db.students.toArray();
+    return all.filter((s) => !s.schoolId || s.schoolId === activeSchoolId);
+  }, [activeSchoolId]) || [];
   const classStudents = students.filter(s => s.schoolData?.classId === activeClassId);
 
   const getSubjectStudentStats = (clsObj: Class) => {

@@ -126,7 +126,13 @@ export default function Assignments() {
     [activeClassId]
   ) || [];
 
-  const allFees = useLiveQuery(() => db.fees.toArray()) || [];
+  const allFees = useLiveQuery(
+    async () => {
+      const rows = await db.fees.toArray();
+      return rows.filter((f) => !f.schoolId || f.schoolId === activeSchoolId);
+    },
+    [activeSchoolId]
+  ) || [];
 
   const [activeTab, setActiveTab] = useState<'assignments' | 'stats'>('assignments');
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -138,7 +144,15 @@ export default function Assignments() {
   const [noteSaved, setNoteSaved] = useState(false);
   const [publishToast, setPublishToast] = useState('');
   const [gradingModeOverride, setGradingModeOverride] = useState<'auto' | 'standard' | 'units' | 'points'>('auto');
-  const [syncStatus, setSyncStatus] = useState<{ online: boolean; syncing: boolean; lastSyncedAt: string | null }>({
+  const [syncStatus, setSyncStatus] = useState<{
+    online: boolean;
+    offline?: boolean;
+    noBackend?: boolean;
+    authRequired?: boolean;
+    error?: string;
+    syncing: boolean;
+    lastSyncedAt: string | null;
+  }>({
     online: typeof navigator !== 'undefined' ? navigator.onLine : true,
     syncing: false,
     lastSyncedAt: null,
@@ -149,10 +163,14 @@ export default function Assignments() {
     const stop = startLiveAssignmentSync({
       schoolId: activeSchoolId,
       classId: activeClassId,
-      intervalMs: 4000,
+      intervalMs: 2500,
       onSync: (res) => {
         setSyncStatus({
           online: res.online,
+          offline: res.offline,
+          noBackend: res.noBackend,
+          authRequired: res.authRequired,
+          error: res.error,
           syncing: false,
           lastSyncedAt: res.syncedAt,
         });
@@ -170,6 +188,10 @@ export default function Assignments() {
     });
     setSyncStatus({
       online: res.online,
+      offline: res.offline,
+      noBackend: res.noBackend,
+      authRequired: res.authRequired,
+      error: res.error,
       syncing: false,
       lastSyncedAt: res.syncedAt,
     });
@@ -402,14 +424,30 @@ export default function Assignments() {
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <div
             className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-bold ${
-              syncStatus.online
-                ? 'bg-emerald-50 border-emerald-200 text-emerald-800 dark:bg-emerald-950/30 dark:border-emerald-800 dark:text-emerald-300'
-                : 'bg-amber-50 border-amber-200 text-amber-800 dark:bg-amber-950/30 dark:border-amber-800 dark:text-amber-300'
+              syncStatus.authRequired || syncStatus.error
+                ? 'bg-rose-50 border-rose-200 text-rose-800 dark:bg-rose-950/30 dark:border-rose-800 dark:text-rose-300'
+                : syncStatus.online
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800 dark:bg-emerald-950/30 dark:border-emerald-800 dark:text-emerald-300'
+                  : 'bg-amber-50 border-amber-200 text-amber-800 dark:bg-amber-950/30 dark:border-amber-800 dark:text-amber-300'
             }`}
-            title={syncStatus.lastSyncedAt ? `Last synced ${new Date(syncStatus.lastSyncedAt).toLocaleTimeString()}` : 'Waiting for sync'}
+            title={syncStatus.error || (syncStatus.lastSyncedAt ? `Last synced ${new Date(syncStatus.lastSyncedAt).toLocaleTimeString()}` : 'Waiting for sync')}
           >
-            {syncStatus.online ? <Wifi className="w-3.5 h-3.5" /> : <WifiOff className="w-3.5 h-3.5" />}
-            <span>{syncStatus.online ? 'Live Sync' : 'Local Queue'}</span>
+            {syncStatus.online && !syncStatus.authRequired && !syncStatus.error ? (
+              <Wifi className="w-3.5 h-3.5" />
+            ) : (
+              <WifiOff className="w-3.5 h-3.5" />
+            )}
+            <span>
+              {syncStatus.authRequired
+                ? 'Verify Login'
+                : syncStatus.error
+                  ? 'Sync Error'
+                  : syncStatus.noBackend
+                    ? 'Local Preview'
+                    : syncStatus.online
+                      ? 'D1 Live'
+                      : 'Offline Queue'}
+            </span>
           </div>
           <button
             type="button"

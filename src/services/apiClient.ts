@@ -82,46 +82,64 @@ export function canCallCloudApi(): boolean {
   return !!inMemoryBearerToken || cookieSessionActive;
 }
 
+export interface RestoredCloudUser {
+  id: string;
+  schoolId: string;
+  username: string;
+  fullName: string;
+  role: string;
+  isPlatformOwner?: boolean;
+  linkedStudentIds?: number[];
+}
+
+export interface RestoreSessionResult {
+  status: 'authenticated' | 'unauthenticated' | 'offline' | 'no-backend';
+  user?: RestoredCloudUser;
+}
+
+let inFlightRestorePromise: Promise<RestoreSessionResult> | null = null;
+
 /**
  * Restore an active server session using the secure HttpOnly session_token cookie
- * when a browser tab refreshes or a mobile app reopens.
+ * when a browser tab refreshes or a mobile app reopens. Concurrent callers share
+ * the same in-flight probe so views never race into false offline mode.
  */
-export async function restoreOnlineSession(): Promise<{
-  status: 'authenticated' | 'unauthenticated' | 'offline' | 'no-backend';
-  user?: {
-    id: string;
-    schoolId: string;
-    username: string;
-    fullName: string;
-    role: string;
-    isPlatformOwner?: boolean;
-    linkedStudentIds?: number[];
-  };
-}> {
-  const res = await apiFetch<{
-    user: {
-      id: string;
-      schoolId: string;
-      username: string;
-      fullName: string;
-      role: string;
-      isPlatformOwner?: boolean;
-      linkedStudentIds?: number[];
-    };
-  }>(`/api/auth/me?_t=${Date.now()}`, { timeoutMs: 8000 });
+export function restoreOnlineSession(): Promise<RestoreSessionResult> {
+  if (inFlightRestorePromise) {
+    return inFlightRestorePromise;
+  }
 
-  if (res.ok && res.data?.user) {
-    cookieSessionActive = true;
-    return { status: 'authenticated', user: res.data.user };
-  }
-  if (res.noBackend) {
-    return { status: 'no-backend' };
-  }
-  if (res.offline) {
-    return { status: 'offline' };
-  }
-  cookieSessionActive = false;
-  return { status: 'unauthenticated' };
+  inFlightRestorePromise = (async (): Promise<RestoreSessionResult> => {
+    try {
+      const res = await apiFetch<{ user: RestoredCloudUser }>(
+        `/api/auth/me?_t=${Date.now()}`,
+        { timeoutMs: 10000 }
+      );
+
+      if (res.ok && res.data?.user) {
+        cookieSessionActive = true;
+        return { status: 'authenticated', user: res.data.user };
+      }
+      if (res.noBackend) {
+        return { status: 'no-backend' };
+      }
+      if (res.offline) {
+        return { status: 'offline' };
+      }
+      cookieSessionActive = false;
+      return { status: 'unauthenticated' };
+    } finally {
+      inFlightRestorePromise = null;
+    }
+  })();
+
+  return inFlightRestorePromise;
+}
+
+export async function ensureCloudSession(): Promise<boolean> {
+  if (canCallCloudApi()) return true;
+  const restored = await restoreOnlineSession();
+  return restored.status === 'authenticated';
 }
 
 export interface ApiResult<T = Record<string, unknown>> {
@@ -133,7 +151,7 @@ export interface ApiResult<T = Record<string, unknown>> {
   error?: string;
 }
 
-const REQUEST_TIMEOUT_MS = 8000;
+const REQUEST_TIMEOUT_MS = 10000;
 
 export async function apiFetch<T = Record<string, unknown>>(
   path: string,
@@ -256,7 +274,7 @@ export async function getApiHealthStatus(): Promise<ApiHealthStatus> {
     error?: string;
     missingTables?: string[];
     missingColumns?: string[];
-  }>(`/api/health?_t=${Date.now()}`, { skipAuth: true, timeoutMs: 9000 });
+  }>(`/api/health?_t=${Date.now()}`, { skipAuth: true, timeoutMs: 10000 });
 
   if (res.noBackend) {
     return {

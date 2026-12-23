@@ -20,9 +20,7 @@ console.error = (...args) => {
 if (import.meta.env.PROD) {
   const updateSW = registerSW({
     onNeedRefresh() {
-      if (confirm('New content available. Reload?')) {
-        updateSW(true);
-      }
+      void updateSW(true);
     },
     onOfflineReady() {
       console.log('App is ready to work offline');

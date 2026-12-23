@@ -1,50 +1,84 @@
+import { useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db, getCurrentSession, getSettings } from '../db';
-import { Banknote, CheckCircle, XCircle, Clock } from 'lucide-react';
+import { Banknote, CheckCircle, XCircle, Clock, ShieldCheck } from 'lucide-react';
+import type { PaymentProof, UserRole } from '../types';
+
+const ALLOWED_FEE_VERIFIER_ROLES = new Set<UserRole>(['PlatformOwner', 'TenantAdmin', 'HeadTeacher', 'Bursar']);
 
 export default function FeeVerification() {
   const session = getCurrentSession();
-  const settings = getSettings(session?.schoolId || 'comfort-academy');
+  const activeSchoolId = session?.schoolId || 'comfort-academy';
+  const canVerifyFees = !!session && ALLOWED_FEE_VERIFIER_ROLES.has(session.role);
+  const settings = getSettings(activeSchoolId);
 
-  const proofs = useLiveQuery(() => db.paymentProofs.toArray()) || [];
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [rejectingId, setRejectingId] = useState<number | null>(null);
+  const [rejectReason, setRejectReason] = useState('');
 
-  const handleVerify = async (proof: any) => {
+  const proofs = useLiveQuery(async () => {
+    if (!canVerifyFees) return [];
+    const all = await db.paymentProofs.toArray();
+    return all.filter((p) => (p.schoolId || 'comfort-academy') === activeSchoolId);
+  }, [activeSchoolId, canVerifyFees]) || [];
+
+  if (!canVerifyFees) {
+    return (
+      <div className="max-w-xl mx-auto p-8 rounded-2xl border border-red-200 dark:border-red-900/40 bg-red-50 dark:bg-red-950/30 text-center space-y-3">
+        <ShieldCheck className="w-12 h-12 mx-auto text-red-600 dark:text-red-400" />
+        <h2 className="text-xl font-black text-gray-900 dark:text-white">Bursar or Administrator Access Required</h2>
+        <p className="text-sm text-gray-600 dark:text-gray-300">
+          Only authorized Bursars, Head Teachers, and School Administrators can verify fee payment proofs.
+        </p>
+      </div>
+    );
+  }
+
+  const handleVerify = async (proof: PaymentProof) => {
+    if (!proof.id) return;
+    setFeedback(null);
     try {
       const receiptNo = `REC-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
-      
-      // Update proof status
+
       await db.paymentProofs.update(proof.id, {
         status: 'Verified',
-        verifiedBy: session?.fullName || 'Bursar'
+        verifiedBy: session?.fullName || 'Bursar',
       });
 
-      // Add to fee ledger
       await db.fees.add({
-        schoolId: proof.schoolId || 'comfort-academy',
+        schoolId: proof.schoolId || activeSchoolId,
         studentId: proof.studentId,
         studentName: proof.studentName,
         termOrMonth: 'Term Current',
         amount: proof.amount,
         receiptNumber: receiptNo,
         date: new Date().toISOString().split('T')[0],
-        status: 'Paid'
+        status: 'Paid',
       });
 
-      alert(`Payment verified successfully! Official receipt issued: ${receiptNo}`);
+      setFeedback({ type: 'success', text: `Payment verified successfully! Official receipt issued: ${receiptNo}` });
     } catch (err) {
       console.error(err);
-      alert('Failed to verify payment proof.');
+      setFeedback({ type: 'error', text: 'Failed to verify payment proof.' });
     }
   };
 
-  const handleReject = async (id: number) => {
-    const reason = prompt('Enter rejection reason for parent notification:');
-    if (!reason) return;
-    await db.paymentProofs.update(id, {
-      status: 'Rejected',
-      rejectReason: reason,
-      verifiedBy: session?.fullName || 'Bursar'
-    });
+  const handleConfirmReject = async () => {
+    if (!rejectingId || !rejectReason.trim()) return;
+    setFeedback(null);
+    try {
+      await db.paymentProofs.update(rejectingId, {
+        status: 'Rejected',
+        rejectReason: rejectReason.trim(),
+        verifiedBy: session?.fullName || 'Bursar',
+      });
+      setRejectingId(null);
+      setRejectReason('');
+      setFeedback({ type: 'success', text: 'Payment proof rejected and reason recorded.' });
+    } catch (err) {
+      console.error(err);
+      setFeedback({ type: 'error', text: 'Failed to reject payment proof.' });
+    }
   };
 
   return (
@@ -56,6 +90,18 @@ export default function FeeVerification() {
           <p className="text-sm text-gray-500 mt-1">Review EcoCash and Bank Transfer slips submitted by parents against bank statements.</p>
         </div>
       </div>
+
+      {feedback && (
+        <div
+          className={`px-4 py-3 rounded-xl text-sm font-semibold border ${
+            feedback.type === 'success'
+              ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800/40 text-emerald-700 dark:text-emerald-300'
+              : 'bg-rose-50 dark:bg-rose-950/30 border-rose-200 dark:border-rose-800/40 text-rose-700 dark:text-rose-300'
+          }`}
+        >
+          {feedback.text}
+        </div>
+      )}
 
       <div className="table-container">
         <table>
@@ -91,14 +137,17 @@ export default function FeeVerification() {
                 <td className="text-right">
                   {p.status === 'Pending' && (
                     <div className="flex justify-end gap-2">
-                      <button 
+                      <button
                         onClick={() => handleVerify(p)}
                         className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold transition-colors cursor-pointer"
                       >
                         Verify & Issue Receipt
                       </button>
-                      <button 
-                        onClick={() => handleReject(p.id!)}
+                      <button
+                        onClick={() => {
+                          setRejectingId(p.id!);
+                          setRejectReason('');
+                        }}
                         className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-bold transition-colors cursor-pointer"
                       >
                         Reject
@@ -118,6 +167,40 @@ export default function FeeVerification() {
           </tbody>
         </table>
       </div>
+
+      {rejectingId !== null && (
+        <div className="fixed inset-0 bg-black/50 backdrop-blur-xs z-50 flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 border border-gray-200 dark:border-slate-700 rounded-2xl p-6 max-w-md w-full space-y-4 shadow-xl">
+            <h3 className="text-lg font-bold text-gray-900 dark:text-white">Reject Payment Proof</h3>
+            <p className="text-sm text-gray-500 dark:text-gray-400">Enter the rejection reason for parent notification:</p>
+            <textarea
+              value={rejectReason}
+              onChange={(e) => setRejectReason(e.target.value)}
+              rows={3}
+              placeholder="e.g., Reference code not found in bank statement"
+              className="w-full rounded-xl border border-gray-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-primary"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => {
+                  setRejectingId(null);
+                  setRejectReason('');
+                }}
+                className="px-4 py-2 rounded-lg text-sm font-semibold text-gray-600 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleConfirmReject}
+                disabled={!rejectReason.trim()}
+                className="px-4 py-2 rounded-lg text-sm font-bold bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white cursor-pointer"
+              >
+                Confirm Reject
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -16,12 +16,37 @@ import {
   AlertTriangle,
   Trash2,
 } from 'lucide-react';
-import { apiFetch, canCallCloudApi } from '../services/apiClient';
+import { apiFetch, ensureCloudSession } from '../services/apiClient';
+import { subscribeCloudDataUpdated } from '../services/cloudSyncService';
 import { cacheSchoolFromServer, cacheUserFromServer, enqueueSyncAction } from '../services/syncService';
+
+interface PlatformStatsPayload {
+  totals: {
+    schools: number;
+    pendingSchools: number;
+    approvedSchools: number;
+    students: number;
+    classes: number;
+    staff: number;
+    users: number;
+    feesCollected: number;
+  };
+  bySchool: Record<
+    string,
+    {
+      students: number;
+      classes: number;
+      staff: number;
+      users: number;
+      feesCollected: number;
+    }
+  >;
+}
 
 export default function SuperAdminPortal() {
   const session = getCurrentSession();
   const activeSchoolId = session?.schoolId || '';
+  const isPlatformOwner = session?.role === 'PlatformOwner';
 
   const schools = useLiveQuery(() => db.schools.toArray()) || [];
   const allUsers = useLiveQuery(() => db.users.toArray()) || [];
@@ -30,6 +55,7 @@ export default function SuperAdminPortal() {
   const allStaff = useLiveQuery(() => db.staff.toArray()) || [];
   const allFees = useLiveQuery(() => db.fees.toArray()) || [];
 
+  const [platformStats, setPlatformStats] = useState<PlatformStatsPayload | null>(null);
   const [filter, setFilter] = useState<'All' | 'Pending' | 'Approved' | 'Suspended'>('All');
   const [notice, setNotice] = useState<{ type: 'info' | 'error' | 'success'; text: string } | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -38,35 +64,79 @@ export default function SuperAdminPortal() {
   const [cleanBusy, setCleanBusy] = useState(false);
 
   useEffect(() => {
-    if (!canCallCloudApi()) return;
+    if (!isPlatformOwner) return;
     let cancelled = false;
-    void apiFetch<{ schools: School[] }>('/api/schools').then(async (res) => {
-      if (cancelled || !res.ok || !res.data?.schools) return;
-      for (const s of res.data.schools) {
-        await cacheSchoolFromServer(s);
+    let fetching = false;
+
+    const refreshPlatformFromD1 = async () => {
+      if (fetching || cancelled) return;
+      if (!(await ensureCloudSession())) return;
+      fetching = true;
+      try {
+        const [schoolsRes, usersRes, statsRes] = await Promise.all([
+          apiFetch<{ schools: School[] }>('/api/schools', { timeoutMs: 8000 }),
+          apiFetch<{
+            users: Array<{
+              id: string;
+              schoolId?: string;
+              username: string;
+              fullName: string;
+              role: UserAccount['role'];
+              mustChangePin?: boolean;
+              email?: string;
+              phone?: string;
+            }>;
+          }>('/api/users', { timeoutMs: 8000 }),
+          apiFetch<PlatformStatsPayload>('/api/platform/stats', { timeoutMs: 8000 }),
+        ]);
+
+        if (cancelled) return;
+        if (schoolsRes.ok && schoolsRes.data?.schools) {
+          for (const s of schoolsRes.data.schools) {
+            await cacheSchoolFromServer(s);
+          }
+        }
+        if (usersRes.ok && usersRes.data?.users) {
+          for (const u of usersRes.data.users) {
+            await cacheUserFromServer(u);
+          }
+        }
+        if (statsRes.ok && statsRes.data?.totals) {
+          setPlatformStats(statsRes.data);
+        }
+      } finally {
+        fetching = false;
       }
-    });
-    void apiFetch<{
-      users: Array<{
-        id: string;
-        schoolId?: string;
-        username: string;
-        fullName: string;
-        role: UserAccount['role'];
-        mustChangePin?: boolean;
-        email?: string;
-        phone?: string;
-      }>;
-    }>('/api/users').then(async (res) => {
-      if (cancelled || !res.ok || !res.data?.users) return;
-      for (const u of res.data.users) {
-        await cacheUserFromServer(u);
+    };
+
+    void refreshPlatformFromD1();
+    const timer = setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        void refreshPlatformFromD1();
       }
+    }, 2500);
+    const unsubCloud = subscribeCloudDataUpdated(() => {
+      void refreshPlatformFromD1();
     });
+
     return () => {
       cancelled = true;
+      clearInterval(timer);
+      unsubCloud();
     };
-  }, []);
+  }, [isPlatformOwner]);
+
+  if (!isPlatformOwner) {
+    return (
+      <div className="p-8 text-center bg-white dark:bg-slate-900 rounded-2xl border border-rose-200 dark:border-rose-900/40 max-w-lg mx-auto mt-10 space-y-2">
+        <ShieldCheck className="w-12 h-12 mx-auto text-rose-500" />
+        <h2 className="text-xl font-black text-[#111111] dark:text-white">Super Admin Access Required</h2>
+        <p className="text-sm text-slate-500">
+          Multi-school platform management is strictly restricted to authenticated Super Admin (PlatformOwner) accounts.
+        </p>
+      </div>
+    );
+  }
 
   const filteredSchools = schools.filter((s) => {
     if (filter === 'All') return true;
@@ -78,7 +148,7 @@ export default function SuperAdminPortal() {
     setBusyId(id);
     try {
       let offlineSaved = false;
-      if (canCallCloudApi()) {
+      if (await ensureCloudSession()) {
         const res = await apiFetch(`/api/schools/${encodeURIComponent(id)}/status`, {
           method: 'PATCH',
           body: { status },
@@ -116,7 +186,7 @@ export default function SuperAdminPortal() {
     setNotice(null);
     setBusyId(user.id);
     try {
-      if (canCallCloudApi()) {
+      if (await ensureCloudSession()) {
         const res = await apiFetch(`/api/users/${encodeURIComponent(user.id)}/platform-owner`, {
           method: 'PATCH',
           body: { isPlatformOwner: promote },
@@ -170,9 +240,19 @@ export default function SuperAdminPortal() {
     (u) => u.role === 'TenantAdmin' || u.role === 'PlatformOwner' || u.role === 'HeadTeacher'
   );
 
-  const totalCollectedAllSchools = allFees
+  const localTotalFees = allFees
     .filter((f) => (f.status === 'Paid' || f.status === 'Partial') && f.reversalStatus !== 'Reversed')
     .reduce((sum, f) => sum + (f.amount || 0), 0);
+
+  const displayTotals = {
+    schools: platformStats?.totals.schools ?? schools.length,
+    pendingSchools: platformStats?.totals.pendingSchools ?? schools.filter((s) => s.status === 'Pending').length,
+    students: platformStats?.totals.students ?? allStudents.length,
+    classes: platformStats?.totals.classes ?? allClasses.length,
+    staff: platformStats?.totals.staff ?? allStaff.length,
+    users: platformStats?.totals.users ?? allUsers.length,
+    feesCollected: platformStats?.totals.feesCollected ?? localTotalFees,
+  };
 
   return (
     <div className="space-y-6 pb-12">
@@ -209,9 +289,9 @@ export default function SuperAdminPortal() {
             <Building2 className="w-5 h-5" />
             <span className="text-xs font-bold uppercase text-slate-500">Registered Schools</span>
           </div>
-          <span className="text-3xl font-black text-[#111111] dark:text-white">{schools.length}</span>
+          <span className="text-3xl font-black text-[#111111] dark:text-white">{displayTotals.schools}</span>
           <span className="block text-xs text-amber-600 dark:text-amber-400 font-bold mt-1">
-            {schools.filter((s) => s.status === 'Pending').length} awaiting approval
+            {displayTotals.pendingSchools} awaiting approval
           </span>
         </div>
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-xs">
@@ -219,16 +299,16 @@ export default function SuperAdminPortal() {
             <GraduationCap className="w-5 h-5" />
             <span className="text-xs font-bold uppercase text-slate-500">Total Students</span>
           </div>
-          <span className="text-3xl font-black text-[#111111] dark:text-white">{allStudents.length}</span>
-          <span className="block text-xs text-slate-500 font-medium mt-1">Across {allClasses.length} classes</span>
+          <span className="text-3xl font-black text-[#111111] dark:text-white">{displayTotals.students}</span>
+          <span className="block text-xs text-slate-500 font-medium mt-1">Across {displayTotals.classes} classes</span>
         </div>
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-xs">
           <div className="flex items-center gap-2 text-indigo-600 mb-1">
             <Users className="w-5 h-5" />
             <span className="text-xs font-bold uppercase text-slate-500">Total Accounts</span>
           </div>
-          <span className="text-3xl font-black text-[#111111] dark:text-white">{allUsers.length}</span>
-          <span className="block text-xs text-slate-500 font-medium mt-1">{allStaff.length} staff records</span>
+          <span className="text-3xl font-black text-[#111111] dark:text-white">{displayTotals.users}</span>
+          <span className="block text-xs text-slate-500 font-medium mt-1">{displayTotals.staff} staff records</span>
         </div>
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-xs">
           <div className="flex items-center gap-2 text-teal-600 mb-1">
@@ -236,9 +316,9 @@ export default function SuperAdminPortal() {
             <span className="text-xs font-bold uppercase text-slate-500">Fees Collected</span>
           </div>
           <span className="text-3xl font-black text-[#111111] dark:text-white">
-            ${totalCollectedAllSchools.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+            ${displayTotals.feesCollected.toLocaleString(undefined, { minimumFractionDigits: 2 })}
           </span>
-          <span className="block text-xs text-slate-500 font-medium mt-1">Active ledger total</span>
+          <span className="block text-xs text-slate-500 font-medium mt-1">Live D1 ledger total</span>
         </div>
       </div>
 
@@ -273,12 +353,16 @@ export default function SuperAdminPortal() {
           </div>
         ) : (
           filteredSchools.map((school) => {
-            const schoolStudents = allStudents.filter((st) => (st.schoolId || '') === school.id);
-            const schoolClasses = allClasses.filter((cl) => (cl.schoolId || '') === school.id);
+            const d1Stats = platformStats?.bySchool?.[school.id];
+            const schoolStudentsCount = d1Stats?.students ?? allStudents.filter((st) => (st.schoolId || '') === school.id).length;
+            const schoolClassesCount = d1Stats?.classes ?? allClasses.filter((cl) => (cl.schoolId || '') === school.id).length;
             const schoolUsers = allUsers.filter((u) => (u.schoolId || '') === school.id);
-            const schoolFeesPaid = allFees
-              .filter((f) => (f.schoolId || '') === school.id && (f.status === 'Paid' || f.status === 'Partial') && f.reversalStatus !== 'Reversed')
-              .reduce((sum, f) => sum + (f.amount || 0), 0);
+            const schoolUsersCount = d1Stats?.users ?? schoolUsers.length;
+            const schoolFeesPaid =
+              d1Stats?.feesCollected ??
+              allFees
+                .filter((f) => (f.schoolId || '') === school.id && (f.status === 'Paid' || f.status === 'Partial') && f.reversalStatus !== 'Reversed')
+                .reduce((sum, f) => sum + (f.amount || 0), 0);
             const primaryAdmin = schoolUsers.find((u) => u.role === 'PlatformOwner' || u.role === 'TenantAdmin');
 
             return (
@@ -315,15 +399,15 @@ export default function SuperAdminPortal() {
                   {/* Real Per-School Stats */}
                   <div className="grid grid-cols-3 gap-2 mt-4">
                     <div className="p-2 rounded-xl bg-slate-50 dark:bg-slate-800 text-center">
-                      <span className="text-base font-black text-primary block">{schoolStudents.length}</span>
+                      <span className="text-base font-black text-primary block">{schoolStudentsCount}</span>
                       <span className="text-[10px] font-bold uppercase text-slate-500">Students</span>
                     </div>
                     <div className="p-2 rounded-xl bg-slate-50 dark:bg-slate-800 text-center">
-                      <span className="text-base font-black text-emerald-600 block">{schoolClasses.length}</span>
+                      <span className="text-base font-black text-emerald-600 block">{schoolClassesCount}</span>
                       <span className="text-[10px] font-bold uppercase text-slate-500">Classes</span>
                     </div>
                     <div className="p-2 rounded-xl bg-slate-50 dark:bg-slate-800 text-center">
-                      <span className="text-base font-black text-indigo-600 block">{schoolUsers.length}</span>
+                      <span className="text-base font-black text-indigo-600 block">{schoolUsersCount}</span>
                       <span className="text-[10px] font-bold uppercase text-slate-500">Users</span>
                     </div>
                   </div>

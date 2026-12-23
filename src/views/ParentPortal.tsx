@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db, getCurrentSession } from '../db';
 import { useCloudSettings } from '../hooks/useCloudSettings';
@@ -15,6 +15,9 @@ import {
   CalendarCheck,
   X,
   BookOpen,
+  Wifi,
+  WifiOff,
+  RefreshCw,
 } from 'lucide-react';
 import {
   computeStudentFeeStatus,
@@ -23,6 +26,9 @@ import {
   readFileAsAttachment,
   validateAttachmentFile,
 } from '../utils/grading';
+import { pullCloudTruth } from '../services/cloudSyncService';
+import { startLiveAssignmentSync } from '../services/assignmentSyncService';
+import { subscribeSyncStatus } from '../services/syncService';
 
 export default function ParentPortal() {
   const session = getCurrentSession();
@@ -33,6 +39,63 @@ export default function ParentPortal() {
   const standardFee = schoolRecord?.standardFeeAmount ?? settings.standardFeeAmount ?? 450;
 
   const [selectedChildId, setSelectedChildId] = useState<number | null>(null);
+  const [syncStatus, setSyncStatus] = useState<{
+    online: boolean;
+    offline?: boolean;
+    noBackend?: boolean;
+    syncing: boolean;
+    lastSyncedAt: string | null;
+    authRequired?: boolean;
+    error?: string;
+  }>({
+    online: typeof navigator !== 'undefined' ? navigator.onLine : true,
+    syncing: true,
+    lastSyncedAt: null,
+  });
+
+  useEffect(() => {
+    if (!activeSchoolId) return;
+    let cancelled = false;
+    setSyncStatus((prev) => ({ ...prev, syncing: true }));
+    void pullCloudTruth({ schoolId: activeSchoolId, forceFull: true }).then((res) => {
+      if (cancelled) return;
+      setSyncStatus({
+        online: res.online,
+        offline: res.offline,
+        noBackend: res.noBackend,
+        syncing: false,
+        lastSyncedAt: res.syncedAt,
+        authRequired: res.authRequired,
+        error: res.error,
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSchoolId, session?.userId]);
+
+  useEffect(() => {
+    return subscribeSyncStatus((globalSync) => {
+      if (globalSync.authRequired) {
+        setSyncStatus((prev) => ({ ...prev, online: false, syncing: false, authRequired: true, error: globalSync.lastError || undefined }));
+      } else if (globalSync.noBackend) {
+        setSyncStatus((prev) => ({ ...prev, online: false, noBackend: true, syncing: false, authRequired: false }));
+      } else if (globalSync.state === 'offline') {
+        setSyncStatus((prev) => ({ ...prev, online: false, offline: true, syncing: false }));
+      } else if (globalSync.state === 'online') {
+        setSyncStatus((prev) => ({
+          ...prev,
+          online: !globalSync.lastError,
+          offline: false,
+          noBackend: false,
+          syncing: false,
+          authRequired: false,
+          lastSyncedAt: globalSync.lastSyncedAt || prev.lastSyncedAt,
+          error: globalSync.lastError || undefined,
+        }));
+      }
+    });
+  }, []);
 
   // Fetch students strictly linked to parent (admins previewing get up to 3 school students)
   const students = useLiveQuery(async () => {
@@ -51,6 +114,41 @@ export default function ParentPortal() {
 
   const currentChild = students.find((s) => s.id === selectedChildId) || students[0];
 
+  useEffect(() => {
+    if (!activeSchoolId) return;
+    return startLiveAssignmentSync({
+      schoolId: activeSchoolId,
+      classId: currentChild?.schoolData?.classId,
+      studentId: currentChild?.id,
+      intervalMs: 2500,
+      onSync: (res) => {
+        setSyncStatus((prev) => ({
+          online: res.online,
+          offline: res.offline,
+          noBackend: res.noBackend,
+          syncing: false,
+          lastSyncedAt: res.online ? res.syncedAt : prev.lastSyncedAt,
+          authRequired: res.authRequired,
+          error: res.error,
+        }));
+      },
+    });
+  }, [activeSchoolId, currentChild?.schoolData?.classId, currentChild?.id]);
+
+  const handleManualRefresh = async () => {
+    setSyncStatus((prev) => ({ ...prev, syncing: true, error: undefined }));
+    const res = await pullCloudTruth({ schoolId: activeSchoolId, forceFull: true });
+    setSyncStatus({
+      online: res.online,
+      offline: res.offline,
+      noBackend: res.noBackend,
+      syncing: false,
+      lastSyncedAt: res.syncedAt,
+      authRequired: res.authRequired,
+      error: res.error,
+    });
+  };
+
   const childClass = useLiveQuery(async () => {
     if (!currentChild?.schoolData?.classId) return undefined;
     return db.classes.get(currentChild.schoolData.classId);
@@ -58,29 +156,34 @@ export default function ParentPortal() {
 
   const fees = useLiveQuery(async () => {
     if (!currentChild?.id) return [];
-    return db.fees.where('studentId').equals(currentChild.id).toArray();
-  }, [currentChild?.id]) || [];
+    const rows = await db.fees.where('studentId').equals(currentChild.id).toArray();
+    return rows.filter((r) => !r.schoolId || r.schoolId === activeSchoolId);
+  }, [currentChild?.id, activeSchoolId]) || [];
 
   const proofs = useLiveQuery(async () => {
     if (!currentChild?.id) return [];
-    return db.paymentProofs.where('studentId').equals(currentChild.id).toArray();
-  }, [currentChild?.id]) || [];
+    const rows = await db.paymentProofs.where('studentId').equals(currentChild.id).toArray();
+    return rows.filter((r) => !r.schoolId || r.schoolId === activeSchoolId);
+  }, [currentChild?.id, activeSchoolId]) || [];
 
   const attendanceRecords = useLiveQuery(async () => {
     if (!currentChild?.id) return [];
-    return db.attendance.where('studentId').equals(currentChild.id).toArray();
-  }, [currentChild?.id]) || [];
+    const rows = await db.attendance.where('studentId').equals(currentChild.id).toArray();
+    return rows.filter((r) => !r.schoolId || r.schoolId === activeSchoolId);
+  }, [currentChild?.id, activeSchoolId]) || [];
 
-  // Strictly scoped to this child only
+  // Strictly scoped to this child & active school only
   const submissions = useLiveQuery(async () => {
     if (!currentChild?.id) return [];
-    return db.assignmentSubmissions.where('studentId').equals(currentChild.id).toArray();
-  }, [currentChild?.id]) || [];
+    const rows = await db.assignmentSubmissions.where('studentId').equals(currentChild.id).toArray();
+    return rows.filter((r) => !r.schoolId || r.schoolId === activeSchoolId);
+  }, [currentChild?.id, activeSchoolId]) || [];
 
   const assignments = useLiveQuery(async () => {
     if (!currentChild?.schoolData?.classId) return [];
-    return db.assignments.where('classId').equals(currentChild.schoolData.classId).toArray();
-  }, [currentChild?.schoolData?.classId]) || [];
+    const rows = await db.assignments.where('classId').equals(currentChild.schoolData.classId).toArray();
+    return rows.filter((r) => !r.schoolId || r.schoolId === activeSchoolId);
+  }, [currentChild?.schoolData?.classId, activeSchoolId]) || [];
 
   const assignmentMap = useMemo(() => {
     const m = new Map<number, { title: string; subject: string }>();
@@ -177,12 +280,27 @@ export default function ParentPortal() {
 
   if (students.length === 0) {
     return (
-      <div className="p-8 text-center bg-white dark:bg-slate-900 rounded-2xl border border-gray-200 dark:border-slate-800 max-w-xl mx-auto mt-8">
-        <Users className="w-16 h-16 mx-auto text-gray-400 mb-4" />
-        <h2 className="text-xl font-bold text-gray-800 dark:text-white">No Linked Children Found</h2>
-        <p className="text-sm text-gray-500 mt-2">
-          Your parent account has no students linked yet. Please contact your school administrator to link your child’s record.
+      <div className="p-8 text-center bg-white dark:bg-slate-900 rounded-2xl border border-gray-200 dark:border-slate-800 max-w-xl mx-auto mt-8 space-y-4">
+        <Users className="w-16 h-16 mx-auto text-gray-400" />
+        <h2 className="text-xl font-bold text-gray-800 dark:text-white">
+          {syncStatus.syncing ? 'Syncing Linked Children from Cloud...' : 'No Linked Children Found'}
+        </h2>
+        <p className="text-sm text-gray-500">
+          {syncStatus.syncing
+            ? 'Loading linked student records, marks, attendance, and fees from D1...'
+            : syncStatus.authRequired
+              ? 'Verify your cloud login once from the top header to load linked student records.'
+              : 'Your parent account has no students linked yet. Please contact your school administrator to link your child’s record, or tap Sync Now.'}
         </p>
+        <button
+          type="button"
+          onClick={() => void handleManualRefresh()}
+          disabled={syncStatus.syncing}
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-primary text-white text-xs font-extrabold cursor-pointer disabled:opacity-60"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${syncStatus.syncing ? 'animate-spin' : ''}`} />
+          {syncStatus.syncing ? 'Syncing...' : 'Sync Now'}
+        </button>
       </div>
     );
   }
@@ -199,21 +317,57 @@ export default function ParentPortal() {
           </p>
         </div>
 
-        {students.length > 1 && (
-          <div className="flex flex-wrap gap-2 bg-black/20 p-1.5 rounded-xl">
-            {students.map((child) => (
-              <button
-                key={child.id}
-                onClick={() => setSelectedChildId(child.id!)}
-                className={`px-4 py-2 rounded-lg text-sm font-bold transition-all cursor-pointer ${
-                  currentChild?.id === child.id ? 'bg-white text-primary shadow' : 'text-white hover:bg-white/10'
-                }`}
-              >
-                {child.fullName}
-              </button>
-            ))}
-          </div>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          <span
+            className={`inline-flex items-center gap-1.5 text-xs font-bold px-3 py-1.5 rounded-xl border ${
+              syncStatus.online && !syncStatus.authRequired && !syncStatus.error
+                ? 'bg-emerald-950/30 text-emerald-100 border-white/20'
+                : 'bg-amber-500/25 text-amber-100 border-amber-300/30'
+            }`}
+          >
+            {syncStatus.online && !syncStatus.authRequired && !syncStatus.error ? (
+              <Wifi className="w-3.5 h-3.5" />
+            ) : (
+              <WifiOff className="w-3.5 h-3.5" />
+            )}
+            {syncStatus.syncing
+              ? 'Syncing...'
+              : syncStatus.authRequired
+                ? 'Verify Login'
+                : syncStatus.error
+                  ? 'Sync Error'
+                  : syncStatus.noBackend
+                    ? 'Local Preview'
+                    : syncStatus.online
+                      ? 'D1 Live'
+                      : 'Offline Cache'}
+          </span>
+          <button
+            type="button"
+            onClick={() => void handleManualRefresh()}
+            disabled={syncStatus.syncing}
+            className="inline-flex items-center gap-1.5 text-xs font-bold px-3 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 text-white cursor-pointer disabled:opacity-60"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${syncStatus.syncing ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
+
+          {students.length > 1 && (
+            <div className="flex flex-wrap gap-2 bg-black/20 p-1.5 rounded-xl">
+              {students.map((child) => (
+                <button
+                  key={child.id}
+                  onClick={() => setSelectedChildId(child.id!)}
+                  className={`px-4 py-2 rounded-lg text-sm font-bold transition-all cursor-pointer ${
+                    currentChild?.id === child.id ? 'bg-white text-primary shadow' : 'text-white hover:bg-white/10'
+                  }`}
+                >
+                  {child.fullName}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
 
       {currentChild && (

@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Search, User, Contact } from 'lucide-react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { db } from '../db';
+import { db, getCurrentSession } from '../db';
 import type { Student, Staff } from '../types';
 
 interface GlobalSearchProps {
@@ -9,12 +9,23 @@ interface GlobalSearchProps {
 }
 
 export default function GlobalSearch({ onNavigate }: GlobalSearchProps) {
+  const session = getCurrentSession();
+  const activeSchoolId = session?.schoolId || 'comfort-academy';
+  const canSearchStaff = !!session && session.role !== 'Student' && session.role !== 'Parent';
+
   const [query, setQuery] = useState('');
   const [isOpen, setIsOpen] = useState(false);
   const wrapperRef = useRef<HTMLDivElement>(null);
 
-  const students = useLiveQuery(() => db.students.toArray()) || [];
-  const staff = useLiveQuery(() => db.staff.toArray()) || [];
+  const students = useLiveQuery(async () => {
+    const all = await db.students.toArray();
+    return all.filter((s) => (s.schoolId || 'comfort-academy') === activeSchoolId);
+  }, [activeSchoolId]) || [];
+  const staff = useLiveQuery(async () => {
+    if (!canSearchStaff) return [];
+    const all = await db.staff.toArray();
+    return all.filter((s) => (s.schoolId || 'comfort-academy') === activeSchoolId);
+  }, [activeSchoolId, canSearchStaff]) || [];
 
   const filteredStudents = students.filter(s => s.fullName.toLowerCase().includes(query.toLowerCase()) || s.nationalId.toLowerCase().includes(query.toLowerCase())).slice(0, 5);
   const filteredStaff = staff.filter(s => s.fullName.toLowerCase().includes(query.toLowerCase()) || s.title.toLowerCase().includes(query.toLowerCase())).slice(0, 5);

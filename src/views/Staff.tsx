@@ -17,7 +17,7 @@ import {
   BookOpen,
 } from 'lucide-react';
 import type { Staff as StaffType, UserAccount, UserRole, Class } from '../types';
-import { apiFetch, canCallCloudApi } from '../services/apiClient';
+import { apiFetch, ensureCloudSession } from '../services/apiClient';
 import { enqueueSyncAction } from '../services/syncService';
 import { hashSecret } from '../utils/authCrypto';
 
@@ -140,7 +140,7 @@ async function createLoginForStaff(params: {
   };
 
   let offlineSaved = false;
-  if (canCallCloudApi()) {
+  if (await ensureCloudSession()) {
     const res = await apiFetch('/api/users', {
       method: 'POST',
       body: apiPayload,
@@ -286,7 +286,7 @@ export default function StaffView() {
     const newPin = generateSixDigitPin();
     let offlineSaved = false;
 
-    if (canCallCloudApi()) {
+    if (await ensureCloudSession()) {
       const res = await apiFetch(`/api/users/${encodeURIComponent(user.id)}/reset-pin`, {
         method: 'POST',
         body: { newPin },
@@ -341,7 +341,7 @@ export default function StaffView() {
 
     if (deleteLinkedUser && linkedUser && linkedUser.id !== session.userId && canManageLogins) {
       let offlineSaved = false;
-      if (canCallCloudApi()) {
+      if (await ensureCloudSession()) {
         const res = await apiFetch(`/api/users/${encodeURIComponent(linkedUser.id)}`, {
           method: 'DELETE',
         });

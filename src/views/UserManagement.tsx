@@ -16,8 +16,8 @@ import {
 } from 'lucide-react';
 import { db, getCurrentSession } from '../db';
 import type { UserAccount, UserRole } from '../types';
-import { apiFetch, canCallCloudApi } from '../services/apiClient';
-import { flushPendingCloudMutations } from '../services/cloudSyncService';
+import { apiFetch, ensureCloudSession } from '../services/apiClient';
+import { flushPendingCloudMutations, subscribeCloudDataUpdated } from '../services/cloudSyncService';
 import { cacheUserFromServer, enqueueSyncAction } from '../services/syncService';
 import { hashSecret } from '../utils/authCrypto';
 
@@ -115,27 +115,40 @@ export default function UserManagement() {
   const [userToDelete, setUserToDelete] = useState<UserAccount | null>(null);
 
   useEffect(() => {
-    if (!canManageUsers || !canCallCloudApi()) return;
+    if (!canManageUsers) return;
     let cancelled = false;
-    void apiFetch<{
-      users: Array<{
-        id: string;
-        schoolId?: string;
-        username: string;
-        fullName: string;
-        role: UserRole;
-        mustChangePin?: boolean;
-        email?: string;
-        phone?: string;
-      }>;
-    }>('/api/users').then(async (res) => {
+    const loadCloudUsers = async () => {
+      if (!(await ensureCloudSession())) return;
+      const res = await apiFetch<{
+        users: Array<{
+          id: string;
+          schoolId?: string;
+          username: string;
+          fullName: string;
+          role: UserRole;
+          mustChangePin?: boolean;
+          email?: string;
+          phone?: string;
+        }>;
+      }>('/api/users');
       if (cancelled || !res.ok || !res.data?.users) return;
       for (const u of res.data.users) {
         await cacheUserFromServer(u);
       }
+    };
+    void loadCloudUsers();
+    const unsub = subscribeCloudDataUpdated(() => {
+      void loadCloudUsers();
     });
+    const timer = window.setInterval(() => {
+      if (!document.hidden && navigator.onLine) {
+        void loadCloudUsers();
+      }
+    }, 2500);
     return () => {
       cancelled = true;
+      unsub();
+      window.clearInterval(timer);
     };
   }, [canManageUsers, activeSchoolId]);
 
@@ -233,7 +246,7 @@ export default function UserManagement() {
     try {
       let offlineSaved = false;
 
-      if (canCallCloudApi()) {
+      if (await ensureCloudSession()) {
         const res = await apiFetch<{
           user: {
             id: string;
@@ -329,7 +342,7 @@ export default function UserManagement() {
     const newPin = generateSixDigitPin();
     let offlineSaved = false;
 
-    if (canCallCloudApi()) {
+    if (await ensureCloudSession()) {
       const res = await apiFetch(`/api/users/${encodeURIComponent(user.id)}/reset-pin`, {
         method: 'POST',
         body: { newPin },
@@ -384,7 +397,7 @@ export default function UserManagement() {
     setSyncNotice(null);
     let offlineSaved = false;
 
-    if (canCallCloudApi()) {
+    if (await ensureCloudSession()) {
       const res = await apiFetch(`/api/users/${encodeURIComponent(userToDelete.id)}`, {
         method: 'DELETE',
       });
@@ -465,7 +478,7 @@ export default function UserManagement() {
     const promote = user.role !== 'PlatformOwner';
     const nextRole: UserRole = promote ? 'PlatformOwner' : 'TenantAdmin';
 
-    if (canCallCloudApi()) {
+    if (await ensureCloudSession()) {
       const res = await apiFetch(`/api/users/${encodeURIComponent(user.id)}/platform-owner`, {
         method: 'PATCH',
         body: { isPlatformOwner: promote },

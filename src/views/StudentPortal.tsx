@@ -149,6 +149,8 @@ export default function StudentPortal() {
   const [submitToast, setSubmitToast] = useState('');
   const [syncStatus, setSyncStatus] = useState<{
     online: boolean;
+    offline?: boolean;
+    noBackend?: boolean;
     syncing: boolean;
     lastSyncedAt: string | null;
     error?: string;
@@ -168,6 +170,8 @@ export default function StudentPortal() {
       if (cancelled) return;
       setSyncStatus({
         online: res.online,
+        offline: res.offline,
+        noBackend: res.noBackend,
         syncing: false,
         lastSyncedAt: res.syncedAt,
         error: res.error,
@@ -181,20 +185,44 @@ export default function StudentPortal() {
 
   useEffect(() => {
     return subscribeSyncStatus((globalSync) => {
-      if (globalSync.state === 'offline' && !globalSync.lastError && !globalSync.authRequired) {
+      if (globalSync.authRequired) {
         setSyncStatus((prev) => ({
           ...prev,
           online: false,
+          offline: false,
+          noBackend: false,
+          syncing: false,
+          authRequired: true,
+          error: globalSync.lastError || 'Cloud session needed — verify login once.',
+        }));
+      } else if (globalSync.noBackend) {
+        setSyncStatus((prev) => ({
+          ...prev,
+          online: false,
+          offline: false,
+          noBackend: true,
+          syncing: false,
+          authRequired: false,
+          error: undefined,
+        }));
+      } else if (globalSync.state === 'offline') {
+        setSyncStatus((prev) => ({
+          ...prev,
+          online: false,
+          offline: true,
+          noBackend: false,
           syncing: false,
           error: undefined,
         }));
-      } else if (globalSync.state === 'online' && !globalSync.lastError) {
+      } else if (globalSync.state === 'online') {
         setSyncStatus((prev) => ({
           ...prev,
-          online: true,
+          online: !globalSync.lastError,
+          offline: false,
+          noBackend: false,
           syncing: false,
           lastSyncedAt: globalSync.lastSyncedAt || prev.lastSyncedAt,
-          error: undefined,
+          error: globalSync.lastError || undefined,
           authRequired: false,
         }));
       }
@@ -207,10 +235,12 @@ export default function StudentPortal() {
       schoolId: activeSchoolId,
       classId: student?.schoolData?.classId,
       studentId: student?.id,
-      intervalMs: 3000,
+      intervalMs: 2500,
       onSync: (res) => {
         setSyncStatus((prev) => ({
           online: res.online,
+          offline: res.offline,
+          noBackend: res.noBackend,
           syncing: prev.syncing && !student ? prev.syncing : false,
           lastSyncedAt: res.online ? res.syncedAt : prev.lastSyncedAt,
           error: res.error,
@@ -229,6 +259,8 @@ export default function StudentPortal() {
     });
     setSyncStatus({
       online: res.online,
+      offline: res.offline,
+      noBackend: res.noBackend,
       syncing: false,
       lastSyncedAt: res.syncedAt,
       error: res.error,
@@ -325,10 +357,14 @@ export default function StudentPortal() {
           {syncStatus.syncing
             ? 'Loading your profile, class, marks, fees, and assignments from the cloud database...'
             : syncStatus.authRequired
-              ? 'Your cloud session expired. Please sign out and sign back in once to sync your student profile on this device.'
-              : syncStatus.error
-                ? `Cloud sync notice: ${syncStatus.error}`
-                : 'No student profile matched this account on the cloud database yet. Ensure your School Administrator has linked your login credentials in the Students section, then tap Sync Now.'}
+              ? 'Your cloud session needs verification. Tap Verify Login in the top header or sign in once to sync your live student record.'
+              : syncStatus.noBackend
+                ? 'Connected to internet, but no Cloudflare Worker D1 backend is mounted at this URL yet.'
+                : syncStatus.offline
+                  ? 'No network connection detected right now. Your device is retrying automatically every 2.5 seconds.'
+                  : syncStatus.error
+                    ? `Cloud sync notice: ${syncStatus.error}`
+                    : 'No student profile matched this account on the cloud database yet. Ensure your School Administrator has linked your login credentials in the Students section, then tap Sync Now.'}
         </p>
         <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
           <button
@@ -382,13 +418,29 @@ export default function StudentPortal() {
         <div className="flex flex-wrap items-center gap-2">
           <span
             className={`inline-flex items-center gap-1.5 text-xs font-bold px-3 py-1.5 rounded-xl ${
-              syncStatus.online
-                ? 'bg-emerald-950/35 text-emerald-100 border border-white/20'
-                : 'bg-amber-500/25 text-amber-100 border border-amber-300/30'
+              syncStatus.authRequired || syncStatus.error
+                ? 'bg-rose-500/30 text-white border border-rose-200/40'
+                : syncStatus.online
+                  ? 'bg-emerald-950/35 text-emerald-100 border border-white/20'
+                  : 'bg-amber-500/25 text-amber-100 border border-amber-300/30'
             }`}
           >
-            {syncStatus.online ? <Wifi className="w-3.5 h-3.5" /> : <WifiOff className="w-3.5 h-3.5" />}
-            {syncStatus.syncing ? 'Syncing...' : syncStatus.online ? 'D1 Live' : 'Local Cache'}
+            {syncStatus.online && !syncStatus.authRequired && !syncStatus.error ? (
+              <Wifi className="w-3.5 h-3.5" />
+            ) : (
+              <WifiOff className="w-3.5 h-3.5" />
+            )}
+            {syncStatus.syncing
+              ? 'Syncing...'
+              : syncStatus.authRequired
+                ? 'Verify Login'
+                : syncStatus.error
+                  ? 'Sync Error'
+                  : syncStatus.noBackend
+                    ? 'Local Preview'
+                    : syncStatus.online
+                      ? 'D1 Live'
+                      : 'Offline Cache'}
           </span>
           <div className="text-xs font-bold bg-white/15 px-3.5 py-2 rounded-xl text-emerald-50">
             {assignments.length} Assignment{assignments.length === 1 ? '' : 's'} &bull; {mySubmissions.length} Submitted
@@ -509,12 +561,14 @@ export default function StudentPortal() {
                 <WifiOff className="w-3 h-3" />
               )}
               {syncStatus.authRequired
-                ? 'Re-login'
+                ? 'Verify Login'
                 : syncStatus.error
                   ? 'Sync Error'
-                  : syncStatus.online
-                    ? 'Live Sync'
-                    : 'Local Queue'}
+                  : syncStatus.noBackend
+                    ? 'Local Preview'
+                    : syncStatus.online
+                      ? 'D1 Live'
+                      : 'Offline Cache'}
             </span>
             <button
               type="button"

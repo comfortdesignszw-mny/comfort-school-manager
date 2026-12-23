@@ -1,6 +1,6 @@
 import { db, getCurrentSession } from '../db';
 import type { Assignment, AssignmentSubmission } from '../types';
-import { apiFetch, canCallCloudApi } from './apiClient';
+import { apiFetch, canCallCloudApi, ensureCloudSession, getApiHealthStatus } from './apiClient';
 import { enqueueSyncAction } from './syncService';
 
 const BROADCAST_CHANNEL_NAME = 'comfort_assignments_live';
@@ -155,17 +155,17 @@ export async function pushAssignmentToCloud(assignment: Assignment): Promise<boo
     createdAt: assignment.createdAt,
   };
 
-  if (canCallCloudApi()) {
+  if (await ensureCloudSession()) {
     const res = await apiFetch('/api/assignments', {
       method: 'POST',
       body: payload,
-      timeoutMs: 8000,
+      timeoutMs: 10000,
     });
     if (res.ok) {
       broadcastAssignmentEvent({ type: 'assignment_published', classId: assignment.classId, assignmentSyncId: syncId });
       return true;
     }
-    if (res.offline) {
+    if (res.offline || res.status === 401) {
       await enqueueSyncAction('upsert_assignment', payload, assignment.schoolId);
     }
   } else {
@@ -177,7 +177,7 @@ export async function pushAssignmentToCloud(assignment: Assignment): Promise<boo
 }
 
 export async function pushDeleteAssignmentToCloud(syncId: string, classId: number, schoolId?: string): Promise<boolean> {
-  if (canCallCloudApi()) {
+  if (await ensureCloudSession()) {
     const res = await apiFetch(`/api/assignments/${encodeURIComponent(syncId)}`, {
       method: 'DELETE',
     });
@@ -185,7 +185,7 @@ export async function pushDeleteAssignmentToCloud(syncId: string, classId: numbe
       broadcastAssignmentEvent({ type: 'assignment_deleted', classId, assignmentSyncId: syncId });
       return true;
     }
-    if (res.offline) {
+    if (res.offline || res.status === 401) {
       await enqueueSyncAction('delete_assignment', { syncId }, schoolId);
     }
   } else {
@@ -216,7 +216,7 @@ export async function pushSubmissionToCloud(
     submittedAt: submission.submittedAt,
   };
 
-  if (canCallCloudApi()) {
+  if (await ensureCloudSession()) {
     const res = await apiFetch('/api/assignment-submissions', {
       method: 'POST',
       body: payload,
@@ -231,7 +231,7 @@ export async function pushSubmissionToCloud(
       });
       return true;
     }
-    if (res.offline) {
+    if (res.offline || res.status === 401) {
       await enqueueSyncAction('submit_assignment_answer', payload, submission.schoolId);
     }
   } else {
@@ -271,11 +271,11 @@ export async function pushGradeToCloud(params: {
     gradedAt: params.gradedAt,
   };
 
-  if (canCallCloudApi()) {
+  if (await ensureCloudSession()) {
     const res = await apiFetch(`/api/assignment-submissions/${encodeURIComponent(params.syncId)}/grade`, {
       method: 'PATCH',
       body: payload,
-      timeoutMs: 6000,
+      timeoutMs: 10000,
     });
     if (res.ok) {
       broadcastAssignmentEvent({
@@ -286,7 +286,7 @@ export async function pushGradeToCloud(params: {
       });
       return true;
     }
-    if (res.offline) {
+    if (res.offline || res.status === 401) {
       await enqueueSyncAction('grade_assignment_submission', payload, params.schoolId);
     }
   } else {
@@ -583,10 +583,35 @@ export async function syncAssignmentsDelta(options: {
   classId?: number | null;
   studentId?: number | null;
   forceFull?: boolean;
-}): Promise<{ online: boolean; offline?: boolean; updatedCount: number; syncedAt: string; authRequired?: boolean; error?: string }> {
+}): Promise<{
+  online: boolean;
+  offline?: boolean;
+  noBackend?: boolean;
+  updatedCount: number;
+  syncedAt: string;
+  authRequired?: boolean;
+  error?: string;
+}> {
   const syncedAt = new Date().toISOString();
-  if (!canCallCloudApi()) {
-    return { online: false, offline: true, updatedCount: 0, syncedAt };
+  const hasSession = await ensureCloudSession();
+  if (!hasSession) {
+    const health = await getApiHealthStatus();
+    if (health.offline && health.noBackend) {
+      return { online: false, offline: false, noBackend: true, updatedCount: 0, syncedAt };
+    }
+    if (health.offline) {
+      return { online: false, offline: true, updatedCount: 0, syncedAt };
+    }
+    if (!health.ok) {
+      return {
+        online: false,
+        offline: false,
+        updatedCount: 0,
+        syncedAt,
+        error: health.detail || 'Cloud database needs attention.',
+      };
+    }
+    return { online: false, offline: false, updatedCount: 0, syncedAt, authRequired: true };
   }
 
   const session = getCurrentSession();
@@ -612,11 +637,11 @@ export async function syncAssignmentsDelta(options: {
   const [asgRes, subRes] = await Promise.all([
     apiFetch<{ serverTime: string; assignments: ServerAssignmentPayload[] }>(
       `/api/assignments?${asgParams.toString()}`,
-      { timeoutMs: options.forceFull ? 10000 : 5000 }
+      { timeoutMs: options.forceFull ? 12000 : 8000 }
     ),
     apiFetch<{ serverTime: string; submissions: ServerSubmissionPayload[] }>(
       `/api/assignment-submissions?${subParams.toString()}`,
-      { timeoutMs: options.forceFull ? 10000 : 5000 }
+      { timeoutMs: options.forceFull ? 12000 : 8000 }
     ),
   ]);
 
@@ -625,7 +650,8 @@ export async function syncAssignmentsDelta(options: {
   }
 
   if (asgRes.offline || subRes.offline) {
-    return { online: false, offline: true, updatedCount: 0, syncedAt };
+    const noBackend = !!(asgRes.noBackend || subRes.noBackend);
+    return { online: false, offline: !noBackend, noBackend, updatedCount: 0, syncedAt };
   }
 
   if (!asgRes.ok || !subRes.ok) {
@@ -661,12 +687,36 @@ export async function syncAssignmentsDelta(options: {
     }
   }
 
-  // On full sync, Student/Parent reconcile strictly against D1; staff/admins backfill missing legacy rows
+  // On full sync, reconcile ALL devices against authoritative D1 while preserving queued unsynced items.
   if (options.forceFull && serverAsgIds && serverSubIds) {
-    if (isRestricted) {
+    const queued = await db.syncQueue.toArray();
+    const pendingAsgSyncIds = new Set(
+      queued
+        .filter((q) => q.type === 'upsert_assignment' && typeof q.payload?.syncId === 'string')
+        .map((q) => String(q.payload.syncId))
+    );
+    const pendingSubSyncIds = new Set(
+      queued
+        .filter((q) => q.type === 'submit_assignment_answer' && typeof q.payload?.syncId === 'string')
+        .map((q) => String(q.payload.syncId))
+    );
+
+    if (!isRestricted && serverAsgIds.size === 0 && serverSubIds.size === 0) {
+      updatedCount += await backfillLocalAssignmentsAndSubmissions(
+        options.schoolId,
+        serverAsgIds,
+        serverSubIds
+      );
+    } else {
       const localAsgs = await db.assignments.toArray();
       const staleAsgIds = localAsgs
-        .filter((a) => a.id !== undefined && (!a.schoolId || a.schoolId === options.schoolId) && (!a.syncId || !serverAsgIds!.has(a.syncId)))
+        .filter((a) => {
+          if (a.id === undefined) return false;
+          if (session?.role !== 'PlatformOwner' && a.schoolId && a.schoolId !== options.schoolId) return true;
+          if (a.schoolId && a.schoolId !== options.schoolId) return false;
+          if (a.syncId && pendingAsgSyncIds.has(a.syncId)) return false;
+          return !a.syncId || !serverAsgIds!.has(a.syncId);
+        })
         .map((a) => a.id!);
       if (staleAsgIds.length > 0) {
         await db.assignments.bulkDelete(staleAsgIds);
@@ -675,19 +725,18 @@ export async function syncAssignmentsDelta(options: {
 
       const localSubs = await db.assignmentSubmissions.toArray();
       const staleSubIds = localSubs
-        .filter((s) => s.id !== undefined && (!s.schoolId || s.schoolId === options.schoolId) && (!s.syncId || !serverSubIds!.has(s.syncId)))
+        .filter((s) => {
+          if (s.id === undefined) return false;
+          if (session?.role !== 'PlatformOwner' && s.schoolId && s.schoolId !== options.schoolId) return true;
+          if (s.schoolId && s.schoolId !== options.schoolId) return false;
+          if (s.syncId && pendingSubSyncIds.has(s.syncId)) return false;
+          return !s.syncId || !serverSubIds!.has(s.syncId);
+        })
         .map((s) => s.id!);
       if (staleSubIds.length > 0) {
         await db.assignmentSubmissions.bulkDelete(staleSubIds);
         updatedCount += staleSubIds.length;
       }
-    } else {
-      const backfilled = await backfillLocalAssignmentsAndSubmissions(
-        options.schoolId,
-        serverAsgIds,
-        serverSubIds
-      );
-      updatedCount += backfilled;
     }
   }
 
@@ -699,14 +748,22 @@ export async function syncAssignmentsDelta(options: {
 }
 
 /**
- * Subscribe to live assignment sync: instant BroadcastChannel + fast 3s delta polling while visible.
+ * Subscribe to live assignment sync: instant BroadcastChannel + fast 2.5s delta polling while visible.
  */
 export function startLiveAssignmentSync(options: {
   schoolId: string;
   classId?: number | null;
   studentId?: number | null;
   intervalMs?: number;
-  onSync?: (status: { online: boolean; updatedCount: number; syncedAt: string; authRequired?: boolean; error?: string }) => void;
+  onSync?: (status: {
+    online: boolean;
+    offline?: boolean;
+    noBackend?: boolean;
+    updatedCount: number;
+    syncedAt: string;
+    authRequired?: boolean;
+    error?: string;
+  }) => void;
 }): () => void {
   let stopped = false;
   let running = false;
@@ -733,7 +790,7 @@ export function startLiveAssignmentSync(options: {
     if (typeof document === 'undefined' || document.visibilityState === 'visible') {
       void runPull(false);
     }
-  }, options.intervalMs ?? 3000);
+  }, options.intervalMs ?? 2500);
 
   const handleFocus = () => void runPull(false);
   const handleOnline = () => void runPull(true);

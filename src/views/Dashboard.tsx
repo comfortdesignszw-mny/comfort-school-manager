@@ -1,18 +1,38 @@
 import { useLiveQuery } from 'dexie-react-hooks';
-import { db } from '../db';
+import { db, getCurrentSession } from '../db';
 import { Users, GraduationCap, BookOpen, Banknote, CheckCircle2, AlertCircle, Percent, Contact } from 'lucide-react';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import DashboardCalendar from '../components/DashboardCalendar';
 import SystemHealth from '../components/SystemHealth';
 
 export default function Dashboard() {
-  const studentsCount = useLiveQuery(() => db.students.count(), []) || 0;
-  const classesCount = useLiveQuery(() => db.classes.count(), []) || 0;
-  const staffCount = useLiveQuery(() => db.staff.count(), []) || 0;
-  const fees = useLiveQuery(() => db.fees.toArray(), []) || [];
-  const studentsList = useLiveQuery(() => db.students.toArray(), []) || [];
-  const classesList = useLiveQuery(() => db.classes.toArray(), []) || [];
-  const recentNotices = useLiveQuery(() => db.notices.orderBy('date').reverse().limit(5).toArray(), []) || [];
+  const session = getCurrentSession();
+  const activeSchoolId = session?.schoolId || 'comfort-academy';
+
+  const studentsList = useLiveQuery(async () => {
+    const all = await db.students.toArray();
+    return all.filter((s) => (s.schoolId || 'comfort-academy') === activeSchoolId);
+  }, [activeSchoolId]) || [];
+  const classesList = useLiveQuery(async () => {
+    const all = await db.classes.toArray();
+    return all.filter((c) => (c.schoolId || 'comfort-academy') === activeSchoolId);
+  }, [activeSchoolId]) || [];
+  const staffList = useLiveQuery(async () => {
+    const all = await db.staff.toArray();
+    return all.filter((s) => (s.schoolId || 'comfort-academy') === activeSchoolId);
+  }, [activeSchoolId]) || [];
+  const fees = useLiveQuery(async () => {
+    const all = await db.fees.toArray();
+    return all.filter((f) => (f.schoolId || 'comfort-academy') === activeSchoolId);
+  }, [activeSchoolId]) || [];
+  const recentNotices = useLiveQuery(async () => {
+    const all = await db.notices.orderBy('date').reverse().toArray();
+    return all.filter((n) => (n.schoolId || 'comfort-academy') === activeSchoolId).slice(0, 5);
+  }, [activeSchoolId]) || [];
+
+  const studentsCount = studentsList.length;
+  const classesCount = classesList.length;
+  const staffCount = staffList.length;
 
   const paidTransactions = fees.filter(f => f.status === 'Paid');
   const unpaidTransactions = fees.filter(f => f.status === 'Unpaid');

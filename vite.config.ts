@@ -25,6 +25,9 @@ export default defineConfig(() => {
         },
         manifest: false,
         workbox: {
+          cleanupOutdatedCaches: true,
+          skipWaiting: true,
+          clientsClaim: true,
           maximumFileSizeToCacheInBytes: 8000000,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,json}'],
           navigateFallbackDenylist: [/^\/api\//],

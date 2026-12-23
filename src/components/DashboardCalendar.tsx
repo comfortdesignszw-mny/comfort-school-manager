@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { db } from '../db';
+import { db, getCurrentSession } from '../db';
 import type { CalendarEvent, Notice, FeeTransaction } from '../types';
 import { 
   ChevronLeft, 
@@ -19,20 +19,34 @@ import {
 import Tooltip from './Tooltip';
 
 export default function DashboardCalendar() {
+  const session = getCurrentSession();
+  const activeSchoolId = session?.schoolId || 'comfort-academy';
+
   const [currentYear, setCurrentYear] = useState(2026);
   const [currentMonth, setCurrentMonth] = useState(5); // June (0-indexed 5)
   const [isAddingEvent, setIsAddingEvent] = useState(false);
   const [selectedDayToCreate, setSelectedDayToCreate] = useState<number | null>(null);
   const [isSeeding, setIsSeeding] = useState(false);
+  const [calendarNotice, setCalendarNotice] = useState('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
 
   // New event modal fields
   const [newTitle, setNewTitle] = useState('');
   const [newType, setNewType] = useState<'exam' | 'event' | 'deadline'>('exam');
 
-  // Query database stores
-  const notices = useLiveQuery(() => db.notices.toArray(), []) || [];
-  const fees = useLiveQuery(() => db.fees.toArray(), []) || [];
-  const customEvents = useLiveQuery(() => db.calendarEvents.toArray(), []) || [];
+  // Query database stores scoped by active school
+  const notices = useLiveQuery(async () => {
+    const all = await db.notices.toArray();
+    return all.filter((n) => (n.schoolId || 'comfort-academy') === activeSchoolId);
+  }, [activeSchoolId]) || [];
+  const fees = useLiveQuery(async () => {
+    const all = await db.fees.toArray();
+    return all.filter((f) => (f.schoolId || 'comfort-academy') === activeSchoolId);
+  }, [activeSchoolId]) || [];
+  const customEvents = useLiveQuery(async () => {
+    const all = await db.calendarEvents.toArray();
+    return all.filter((e) => (e.schoolId || 'comfort-academy') === activeSchoolId);
+  }, [activeSchoolId]) || [];
 
   // Helper arrays
   const monthNames = [
@@ -139,16 +153,20 @@ export default function DashboardCalendar() {
     try {
       const targetMonthStr = String(currentMonth + 1).padStart(2, '0');
       const seedData: CalendarEvent[] = [
-        { title: 'Mathematics Midterm Theory Paper 1', date: `${currentYear}-${targetMonthStr}-08`, type: 'exam' },
-        { title: 'Secondary English Essay Writing Assessment', date: `${currentYear}-${targetMonthStr}-15`, type: 'exam' },
-        { title: 'Primary Science Lab Practical Demonstration', date: `${currentYear}-${targetMonthStr}-18`, type: 'exam' },
-        { title: 'Comfort Designs School Open House Day Assembly', date: `${currentYear}-${targetMonthStr}-24`, type: 'event' },
-        { title: 'Annual General Assembly meeting with Guardians', date: `${currentYear}-${targetMonthStr}-28`, type: 'event' },
+        { schoolId: activeSchoolId, title: 'Mathematics Midterm Theory Paper 1', date: `${currentYear}-${targetMonthStr}-08`, type: 'exam' },
+        { schoolId: activeSchoolId, title: 'Secondary English Essay Writing Assessment', date: `${currentYear}-${targetMonthStr}-15`, type: 'exam' },
+        { schoolId: activeSchoolId, title: 'Primary Science Lab Practical Demonstration', date: `${currentYear}-${targetMonthStr}-18`, type: 'exam' },
+        { schoolId: activeSchoolId, title: 'Comfort Designs School Open House Day Assembly', date: `${currentYear}-${targetMonthStr}-24`, type: 'event' },
+        { schoolId: activeSchoolId, title: 'Annual General Assembly meeting with Guardians', date: `${currentYear}-${targetMonthStr}-28`, type: 'event' },
       ];
 
       for (const item of seedData) {
-        // avoid duplicating seed records
-        const exists = await db.calendarEvents.where('title').equals(item.title).and(e => e.date === item.date).first();
+        // avoid duplicating seed records within the same school
+        const exists = await db.calendarEvents
+          .where('title')
+          .equals(item.title)
+          .and((e) => e.date === item.date && (e.schoolId || 'comfort-academy') === activeSchoolId)
+          .first();
         if (!exists) {
           await db.calendarEvents.add(item);
         }
@@ -168,6 +186,7 @@ export default function DashboardCalendar() {
     try {
       const eventDate = formatDateString(selectedDayToCreate);
       await db.calendarEvents.add({
+        schoolId: activeSchoolId,
         title: newTitle.trim(),
         date: eventDate,
         type: newType
@@ -183,11 +202,14 @@ export default function DashboardCalendar() {
 
   const handleDeleteEvent = async (id: number, type: 'custom' | 'fee' | 'notice') => {
     if (type !== 'custom') {
-      alert("Noticeboard topics and Billing ledgers must be altered inside their respective directories.");
+      setCalendarNotice('Noticeboard topics and Billing ledgers must be updated inside their respective sections.');
       return;
     }
-    if (confirm("Are you sure you want to delete this custom scheduled calendar event?")) {
+    if (confirmDeleteId === id) {
       await db.calendarEvents.delete(id);
+      setConfirmDeleteId(null);
+    } else {
+      setConfirmDeleteId(id);
     }
   };
 
@@ -375,21 +397,43 @@ export default function DashboardCalendar() {
                     </div>
 
                     {isCustom && item.id && (
-                      <Tooltip content="Remove custom evaluation date">
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteEvent(item.id!, 'custom')}
-                          className="p-1 hover:bg-rose-500/10 text-gray-400 hover:text-red-500 rounded cursor-pointer transition-colors"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                        </button>
-                      </Tooltip>
+                      confirmDeleteId === item.id ? (
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteEvent(item.id!, 'custom')}
+                            className="px-1.5 py-0.5 bg-red-600 text-white rounded text-[10px] font-bold cursor-pointer"
+                          >
+                            Delete
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(null)}
+                            className="px-1.5 py-0.5 bg-slate-200 dark:bg-slate-800 text-gray-700 dark:text-slate-300 rounded text-[10px] cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <Tooltip content="Remove custom evaluation date">
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteEvent(item.id!, 'custom')}
+                            className="p-1 hover:bg-rose-500/10 text-gray-400 hover:text-red-500 rounded cursor-pointer transition-colors"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </Tooltip>
+                      )
                     )}
                   </div>
                 );
               })
             )}
           </div>
+          {calendarNotice && (
+            <p className="text-[10px] text-amber-600 dark:text-amber-400 mt-2">{calendarNotice}</p>
+          )}
         </div>
 
         <div className="text-[9px] text-gray-400 dark:text-cyan-200/25 italic border-t dark:border-cyan-900/10 pt-2 text-center">

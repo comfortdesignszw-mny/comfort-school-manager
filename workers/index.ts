@@ -1001,10 +1001,24 @@ function noStoreJson(data: unknown, status = 200, extraHeaders?: Record<string, 
 }
 
 function isSecureRequest(request: Request, url: URL): boolean {
+  const cfVisitor = request.headers.get("CF-Visitor") || "";
   return (
     url.protocol === "https:" ||
-    (request.headers.get("X-Forwarded-Proto") || "").toLowerCase().includes("https")
+    (request.headers.get("X-Forwarded-Proto") || "").toLowerCase().includes("https") ||
+    cfVisitor.includes('"scheme":"https"')
   );
+}
+
+function buildSessionCookie(tokenValue: string, maxAgeSeconds: number, request: Request, url: URL): string {
+  const reqOrigin = request.headers.get("Origin");
+  const isCrossOrigin = !!reqOrigin && reqOrigin !== url.origin;
+  const secure = isSecureRequest(request, url);
+  const sameSiteAttr = secure
+    ? isCrossOrigin
+      ? "SameSite=None; Secure; Partitioned"
+      : "SameSite=Lax; Secure"
+    : "SameSite=Lax";
+  return `session_token=${encodeURIComponent(tokenValue)}; Path=/; HttpOnly; ${sameSiteAttr}; Max-Age=${maxAgeSeconds}`;
 }
 
 function applyCorsHeaders(request: Request, response: Response): Response {
@@ -1181,6 +1195,55 @@ async function resolveStudentIdentityFromCloud(
   }
 
   return { studentIds, studentNames, recordIds };
+}
+
+/**
+ * Resolve all Student IDs and record IDs linked strictly to an authenticated Parent user.
+ */
+async function resolveParentStudentIdsFromCloud(
+  db: D1Database,
+  schoolId: string,
+  session: SessionRow
+): Promise<{
+  studentIds: Set<number>;
+  recordIds: Set<string>;
+}> {
+  const studentIds = new Set<number>(parseLinkedStudentIds(session.linked_student_ids_json) || []);
+  const recordIds = new Set<string>();
+  const myUserId = session.user_id;
+  const myFullName = normalizeNameForMatch(session.full_name);
+
+  const studentRows = await db
+    .prepare(
+      `SELECT record_id, payload FROM cloud_sync_records
+       WHERE LOWER(school_id) = LOWER(?) AND table_name = 'students' AND deleted_at IS NULL`
+    )
+    .bind(schoolId)
+    .all<{ record_id: string; payload: string }>();
+
+  for (const row of studentRows.results || []) {
+    try {
+      const data = JSON.parse(row.payload) as Record<string, unknown>;
+      if (!data || typeof data !== "object") continue;
+      const numId = Number(data.id ?? row.record_id);
+      const guardians = Array.isArray(data.guardianData)
+        ? (data.guardianData as Array<Record<string, unknown>>)
+        : [];
+      const guardianMatched = guardians.some(
+        (g) =>
+          g.userId === myUserId ||
+          (!!myFullName && normalizeNameForMatch(g.name) === myFullName)
+      );
+      if (guardianMatched || (Number.isFinite(numId) && studentIds.has(numId))) {
+        if (Number.isFinite(numId) && numId > 0) studentIds.add(numId);
+        recordIds.add(row.record_id);
+      }
+    } catch {
+      // ignore invalid student row
+    }
+  }
+
+  return { studentIds, recordIds };
 }
 
 async function computeSchoolSyncVersion(db: D1Database, schoolId: string): Promise<string> {
@@ -1578,8 +1641,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         const { token, expiresAt } = await createSession(env, userRow.id, sessionSchoolId, request);
         const role = effectiveRole(userRow);
         const maxAgeSeconds = Math.max(60, Math.floor((expiresAt - Date.now()) / 1000));
-        const sameSiteAttr = isSecureRequest(request, url) ? "SameSite=None; Secure" : "SameSite=Lax";
-        const sessionCookie = `session_token=${encodeURIComponent(token)}; Path=/; HttpOnly; ${sameSiteAttr}; Max-Age=${maxAgeSeconds}`;
+        const sessionCookie = buildSessionCookie(token, maxAgeSeconds, request, url);
 
         return noStoreJson(
           {
@@ -1617,9 +1679,8 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
             .bind(nowIso(), tokenHash)
             .run();
         }
-        const sameSiteAttr = isSecureRequest(request, url) ? "SameSite=None; Secure" : "SameSite=Lax";
         return noStoreJson({ ok: true }, 200, {
-          "Set-Cookie": `session_token=; Path=/; HttpOnly; ${sameSiteAttr}; Max-Age=0`,
+          "Set-Cookie": buildSessionCookie("", 0, request, url),
         });
       }
 
@@ -1708,7 +1769,109 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
               ).bind(session.active_school_id);
 
         const { results } = await query.all<Record<string, unknown>>();
-        return Response.json({ schools: results.map(sanitizeSchoolRow) });
+        return noStoreJson({ schools: results.map(sanitizeSchoolRow) });
+      }
+
+      // -------------------------------------------------------------
+      // PLATFORM STATS (Strict PlatformOwner RLS across all schools)
+      // -------------------------------------------------------------
+      if (url.pathname === "/api/platform/stats" && request.method === "GET") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session) return noStoreJson({ error: "Unauthorized" }, 401);
+        if (session.role !== "PlatformOwner" && session.is_platform_owner !== 1) {
+          return noStoreJson({ error: "Forbidden" }, 403);
+        }
+
+        const [schoolsRes, usersRes, syncRowsRes] = await Promise.all([
+          env.DB.prepare(`SELECT id, status FROM schools WHERE deleted_at IS NULL`).all<{ id: string; status: string }>(),
+          env.DB.prepare(
+            `SELECT u.id, m.school_id
+             FROM users u
+             LEFT JOIN user_school_memberships m ON m.user_id = u.id AND m.is_active = 1 AND m.deleted_at IS NULL
+             WHERE u.deleted_at IS NULL`
+          ).all<{ id: string; school_id: string | null }>(),
+          env.DB.prepare(
+            `SELECT school_id, table_name, payload
+             FROM cloud_sync_records
+             WHERE deleted_at IS NULL AND table_name IN ('students', 'classes', 'staff', 'fees')`
+          ).all<{ school_id: string; table_name: string; payload: string }>(),
+        ]);
+
+        const bySchool: Record<
+          string,
+          { students: number; classes: number; staff: number; users: number; feesCollected: number }
+        > = {};
+        const ensureSchoolBucket = (sid: string) => {
+          const key = sid.toLowerCase();
+          if (!bySchool[key]) {
+            bySchool[key] = { students: 0, classes: 0, staff: 0, users: 0, feesCollected: 0 };
+          }
+          return bySchool[key];
+        };
+
+        for (const s of schoolsRes.results || []) {
+          ensureSchoolBucket(s.id);
+        }
+
+        let totalUsers = 0;
+        const seenUserIds = new Set<string>();
+        for (const u of usersRes.results || []) {
+          if (!seenUserIds.has(u.id)) {
+            seenUserIds.add(u.id);
+            totalUsers += 1;
+          }
+          if (u.school_id) {
+            ensureSchoolBucket(u.school_id).users += 1;
+          }
+        }
+
+        let totalStudents = 0;
+        let totalClasses = 0;
+        let totalStaff = 0;
+        let totalFeesCollected = 0;
+
+        for (const r of syncRowsRes.results || []) {
+          const bucket = ensureSchoolBucket(r.school_id);
+          if (r.table_name === "students") {
+            bucket.students += 1;
+            totalStudents += 1;
+          } else if (r.table_name === "classes") {
+            bucket.classes += 1;
+            totalClasses += 1;
+          } else if (r.table_name === "staff") {
+            bucket.staff += 1;
+            totalStaff += 1;
+          } else if (r.table_name === "fees") {
+            try {
+              const fee = JSON.parse(r.payload) as { amount?: number; status?: string; reversalStatus?: string };
+              if (
+                fee &&
+                (fee.status === "Paid" || fee.status === "Partial") &&
+                fee.reversalStatus !== "Reversed"
+              ) {
+                const amt = Number(fee.amount) || 0;
+                bucket.feesCollected += amt;
+                totalFeesCollected += amt;
+              }
+            } catch {
+              // ignore invalid fee JSON
+            }
+          }
+        }
+
+        return noStoreJson({
+          serverTime: nowIso(),
+          totals: {
+            schools: (schoolsRes.results || []).length,
+            pendingSchools: (schoolsRes.results || []).filter((s) => s.status === "Pending").length,
+            students: totalStudents,
+            classes: totalClasses,
+            staff: totalStaff,
+            users: totalUsers,
+            feesCollected: totalFeesCollected,
+          },
+          bySchool,
+        });
       }
 
       const schoolStatusMatch = url.pathname.match(/^\/api\/schools\/([^/]+)\/status$/);
@@ -2431,12 +2594,23 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           }
           conditions.push(`(${orParts.join(" OR ")})`);
         } else if (session.role === "Parent") {
-          // Parents must specify their linked studentId (never fetch whole class)
-          if (!studentIdParam || !/^\d+$/.test(studentIdParam)) {
+          // Strict RLS: Parents may ONLY read submissions belonging to their verified linked children
+          const parentIdentity = await resolveParentStudentIdsFromCloud(env.DB, schoolId, session);
+          if (parentIdentity.studentIds.size === 0) {
             return noStoreJson({ serverTime, submissions: [] });
           }
-          conditions.push("student_id = ?");
-          bindings.push(Number(studentIdParam));
+          if (studentIdParam && /^\d+$/.test(studentIdParam)) {
+            const requestedId = Number(studentIdParam);
+            if (!parentIdentity.studentIds.has(requestedId)) {
+              return noStoreJson({ serverTime, submissions: [] });
+            }
+            conditions.push("student_id = ?");
+            bindings.push(requestedId);
+          } else {
+            const ids = Array.from(parentIdentity.studentIds);
+            conditions.push(`student_id IN (${ids.map(() => "?").join(",")})`);
+            bindings.push(...ids);
+          }
         } else if (!ASSIGNMENT_WRITE_ROLES.has(session.role)) {
           return noStoreJson({ error: "Forbidden" }, 403);
         } else if (studentIdParam && /^\d+$/.test(studentIdParam)) {
@@ -2816,7 +2990,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
              ORDER BY updated_at ASC
              LIMIT 5000`;
 
-        const [rows, version, studentIdentity] = await Promise.all([
+        const [rows, version, studentIdentity, parentIdentity] = await Promise.all([
           sinceWithOverlap
             ? env.DB.prepare(sql).bind(schoolId, sinceWithOverlap).all<{
                 table_name: string;
@@ -2838,10 +3012,16 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           session.role === "Student"
             ? resolveStudentIdentityFromCloud(env.DB, schoolId, session)
             : Promise.resolve(null),
+          session.role === "Parent"
+            ? resolveParentStudentIdsFromCloud(env.DB, schoolId, session)
+            : Promise.resolve(null),
         ]);
 
         const isRestrictedRole = session.role === "Student" || session.role === "Parent";
         const publicTables = new Set(["classes", "notices", "calendarEvents", "settings"]);
+        const bursarTables = new Set(["classes", "students", "fees", "paymentProofs", "notices", "calendarEvents", "settings"]);
+        const admissionsTables = new Set(["classes", "students", "notices", "calendarEvents", "settings"]);
+        const teacherTables = new Set(["classes", "students", "staff", "attendance", "notices", "calendarEvents", "settings"]);
 
         const records = (rows.results || [])
           .filter((row) => ALLOWED_PULL_TABLES.has(row.table_name))
@@ -2862,7 +3042,12 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
             };
           })
           .filter((rec) => {
-            if (!isRestrictedRole) return true;
+            if (!isRestrictedRole) {
+              if (session.role === "Bursar") return bursarTables.has(rec.table);
+              if (session.role === "Admissions") return admissionsTables.has(rec.table);
+              if (session.role === "Teacher") return teacherTables.has(rec.table);
+              return true;
+            }
             if (publicTables.has(rec.table)) return true;
             if (rec.table === "staff") return false;
             if (rec.deletedAt) return true;
@@ -2880,24 +3065,26 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
               }
               return false;
             }
-            // Parents receive school-public data + paymentProofs they submitted + linked student data
-            if (session.role === "Parent") {
-              if (rec.table === "paymentProofs") {
-                const submittedBy = normalizeNameForMatch(rec.data.submittedBy);
-                return !submittedBy || submittedBy === normalizeNameForMatch(session.full_name);
-              }
+            // Strict RLS: Parents only receive school-public data + their own linked children's records & proofs
+            if (session.role === "Parent" && parentIdentity) {
               if (rec.table === "students") {
-                const guardians = Array.isArray(rec.data.guardianData)
-                  ? (rec.data.guardianData as Array<Record<string, unknown>>)
-                  : [];
-                return guardians.some(
-                  (g) =>
-                    g.userId === session.user_id ||
-                    normalizeNameForMatch(g.name) === normalizeNameForMatch(session.full_name)
+                const sid = Number(rec.data.id ?? rec.recordId);
+                return (
+                  parentIdentity.recordIds.has(rec.recordId) ||
+                  (Number.isFinite(sid) && parentIdentity.studentIds.has(sid))
+                );
+              }
+              if (rec.table === "paymentProofs") {
+                const sid = Number(rec.data.studentId);
+                const submittedBy = normalizeNameForMatch(rec.data.submittedBy);
+                return (
+                  (Number.isFinite(sid) && parentIdentity.studentIds.has(sid)) ||
+                  (!!submittedBy && submittedBy === normalizeNameForMatch(session.full_name))
                 );
               }
               if (rec.table === "fees" || rec.table === "attendance") {
-                return true;
+                const sid = Number(rec.data.studentId);
+                return Number.isFinite(sid) && parentIdentity.studentIds.has(sid);
               }
               return false;
             }

@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { db } from '../db';
+import { db, getCurrentSession } from '../db';
 import { backupData } from '../utils/backup';
 import { 
   Activity, 
@@ -17,9 +17,13 @@ import {
 import Tooltip from './Tooltip';
 
 export default function SystemHealth() {
+  const session = getCurrentSession();
+  const activeSchoolId = session?.schoolId || 'comfort-academy';
+
   const [lastBackup, setLastBackup] = useState<string>(() => {
     return localStorage.getItem('school_manager_last_backup') || 'Never Backed Up';
   });
+  const [backupError, setBackupError] = useState('');
   
   const [storageEstimate, setStorageEstimate] = useState<{ usage: string; quota: string; percent: number }>({
     usage: '0 KB',
@@ -30,14 +34,14 @@ export default function SystemHealth() {
   const [dbState, setDbState] = useState<'Checking' | 'Healthy' | 'Issue'>('Checking');
   const [isRefreshing, setIsRefreshing] = useState(false);
 
-  // Read sizes/counts for storage assessment
-  const studentsCount = useLiveQuery(() => db.students.count(), []) || 0;
-  const classesCount = useLiveQuery(() => db.classes.count(), []) || 0;
-  const feesCount = useLiveQuery(() => db.fees.count(), []) || 0;
-  const noticesCount = useLiveQuery(() => db.notices.count(), []) || 0;
-  const staffCount = useLiveQuery(() => db.staff.count(), []) || 0;
-  const attendanceCount = useLiveQuery(() => db.attendance.count(), []) || 0;
-  const calendarCount = useLiveQuery(() => db.calendarEvents.count(), []) || 0;
+  // Read sizes/counts for storage assessment scoped to active school
+  const studentsCount = useLiveQuery(async () => (await db.students.toArray()).filter(r => (r.schoolId || 'comfort-academy') === activeSchoolId).length, [activeSchoolId]) || 0;
+  const classesCount = useLiveQuery(async () => (await db.classes.toArray()).filter(r => (r.schoolId || 'comfort-academy') === activeSchoolId).length, [activeSchoolId]) || 0;
+  const feesCount = useLiveQuery(async () => (await db.fees.toArray()).filter(r => (r.schoolId || 'comfort-academy') === activeSchoolId).length, [activeSchoolId]) || 0;
+  const noticesCount = useLiveQuery(async () => (await db.notices.toArray()).filter(r => (r.schoolId || 'comfort-academy') === activeSchoolId).length, [activeSchoolId]) || 0;
+  const staffCount = useLiveQuery(async () => (await db.staff.toArray()).filter(r => (r.schoolId || 'comfort-academy') === activeSchoolId).length, [activeSchoolId]) || 0;
+  const attendanceCount = useLiveQuery(async () => (await db.attendance.toArray()).filter(r => (r.schoolId || 'comfort-academy') === activeSchoolId).length, [activeSchoolId]) || 0;
+  const calendarCount = useLiveQuery(async () => (await db.calendarEvents.toArray()).filter(r => (r.schoolId || 'comfort-academy') === activeSchoolId).length, [activeSchoolId]) || 0;
 
   const totalRecords = studentsCount + classesCount + feesCount + noticesCount + staffCount + attendanceCount + calendarCount;
 
@@ -108,6 +112,7 @@ export default function SystemHealth() {
   };
 
   const handleTriggerBackup = async () => {
+    setBackupError('');
     try {
       await backupData();
       const currentTimestamp = new Date().toLocaleString(undefined, {
@@ -121,7 +126,7 @@ export default function SystemHealth() {
       localStorage.setItem('school_manager_last_backup', currentTimestamp);
       setLastBackup(currentTimestamp);
     } catch (err) {
-      alert('Unable to extract database file compilation.');
+      setBackupError('Unable to extract database backup file.');
       console.error(err);
     }
   };
@@ -249,7 +254,7 @@ export default function SystemHealth() {
             </div>
           </div>
 
-          <div className="mt-4 pt-1">
+          <div className="mt-4 pt-1 space-y-1.5">
             <button
               onClick={handleTriggerBackup}
               className="w-full py-1.5 bg-primary hover:bg-primary/95 text-white font-extrabold text-xs rounded-lg select-none transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-xs"
@@ -257,6 +262,9 @@ export default function SystemHealth() {
               <Download className="w-3.5 h-3.5" />
               Build &amp; Download Backup
             </button>
+            {backupError && (
+              <p className="text-[11px] font-semibold text-rose-500">{backupError}</p>
+            )}
           </div>
         </div>
 

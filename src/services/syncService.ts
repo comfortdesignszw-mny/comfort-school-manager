@@ -1,7 +1,7 @@
 import { db } from '../db';
 import type { School, SyncActionType, SyncQueueItem, UserAccount } from '../types';
 import { hashSecret } from '../utils/authCrypto';
-import { apiFetch, canCallCloudApi, getApiHealthStatus } from './apiClient';
+import { apiFetch, ensureCloudSession, getApiHealthStatus } from './apiClient';
 
 export interface SyncStatusState {
   state: 'online' | 'offline' | 'syncing';
@@ -127,6 +127,7 @@ export async function syncPendingQueue(): Promise<{
   failed: number;
   offline: boolean;
   noBackend?: boolean;
+  authRequired?: boolean;
   lastError: string | null;
 }> {
   if (isSyncRunning) {
@@ -135,6 +136,7 @@ export async function syncPendingQueue(): Promise<{
       failed: 0,
       offline: currentState.state === 'offline',
       noBackend: currentState.noBackend,
+      authRequired: currentState.authRequired,
       lastError: currentState.lastError,
     };
   }
@@ -148,19 +150,28 @@ export async function syncPendingQueue(): Promise<{
     const health = await getApiHealthStatus();
     if (health.offline) {
       await refreshPendingCount();
+      if (health.noBackend) {
+        emit({
+          state: 'online',
+          source: 'local',
+          noBackend: true,
+          lastError: null,
+        });
+        return { synced: 0, failed: 0, offline: true, noBackend: true, lastError: null };
+      }
       emit({
         state: 'offline',
         source: 'local',
-        noBackend: !!health.noBackend,
+        noBackend: false,
         lastError: null,
       });
-      return { synced: 0, failed: 0, offline: true, noBackend: !!health.noBackend, lastError: null };
+      return { synced: 0, failed: 0, offline: true, noBackend: false, lastError: null };
     }
     if (!health.ok) {
       await refreshPendingCount();
       const errMsg = health.detail || 'Cloud database needs attention.';
-      emit({ state: 'offline', source: 'local', noBackend: false, lastError: errMsg });
-      return { synced: 0, failed: 0, offline: true, noBackend: false, lastError: errMsg };
+      emit({ state: 'online', source: 'cloud', noBackend: false, lastError: errMsg });
+      return { synced: 0, failed: 0, offline: false, noBackend: false, lastError: errMsg };
     }
 
     const items = await db.syncQueue.orderBy('createdAt').toArray();
@@ -174,14 +185,15 @@ export async function syncPendingQueue(): Promise<{
           lastError: null,
         });
       } else {
-        emit({ noBackend: false, pendingCount: 0 });
+        emit({ state: 'online', noBackend: false, pendingCount: 0 });
       }
       return { synced: 0, failed: 0, offline: false, noBackend: false, lastError: null };
     }
 
     emit({ state: 'syncing', noBackend: false, pendingCount: items.length, lastError: null });
 
-    const hasOnlineToken = canCallCloudApi();
+    const needsSession = items.some((i) => i.type !== 'register_school');
+    const hasOnlineToken = needsSession ? await ensureCloudSession() : true;
 
     for (const item of items) {
       if (item.type === 'register_school') {
@@ -212,12 +224,11 @@ export async function syncPendingQueue(): Promise<{
           await db.syncQueue.delete(item.id);
           synced++;
         } else if (res.status === 409) {
-          // Already exists in D1 — treat as synced and clear queue item
           await db.syncQueue.delete(item.id);
           synced++;
         } else if (res.offline) {
-          emit({ state: 'offline', source: 'local', lastError: null });
-          return { synced, failed, offline: true, lastError: null };
+          emit({ state: res.noBackend ? 'online' : 'offline', source: 'local', noBackend: !!res.noBackend, lastError: null });
+          return { synced, failed, offline: true, noBackend: !!res.noBackend, lastError: null };
         } else {
           if (!firstError && res.error) firstError = res.error;
           await db.syncQueue.update(item.id, {
@@ -229,10 +240,38 @@ export async function syncPendingQueue(): Promise<{
         continue;
       }
 
-      // Privileged mutations require an active online D1 session token
       if (!hasOnlineToken) {
         continue;
       }
+
+      const handleAuthOrOffline = async (
+        res: { ok: boolean; offline: boolean; noBackend?: boolean; status: number; error?: string },
+        deleteOnOkOrNotFound = false
+      ): Promise<'handled-ok' | 'stop-offline' | 'stop-auth' | 'failed'> => {
+        if (res.ok || (deleteOnOkOrNotFound && res.status === 404)) {
+          await db.syncQueue.delete(item.id);
+          synced++;
+          return 'handled-ok';
+        }
+        if (res.status === 401) {
+          emit({
+            state: 'online',
+            source: 'local',
+            authRequired: true,
+            noBackend: false,
+            lastError: 'Cloud session needed — verify login once to resume real-time sync.',
+          });
+          return 'stop-auth';
+        }
+        if (res.offline) {
+          emit({ state: res.noBackend ? 'online' : 'offline', source: 'local', noBackend: !!res.noBackend, lastError: null });
+          return 'stop-offline';
+        }
+        if (!firstError && res.error) firstError = res.error;
+        await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
+        failed++;
+        return 'failed';
+      };
 
       if (item.type === 'create_user') {
         const res = await apiFetch<{
@@ -260,13 +299,10 @@ export async function syncPendingQueue(): Promise<{
           }
           await db.syncQueue.delete(item.id);
           synced++;
-        } else if (res.offline) {
-          emit({ state: 'offline', source: 'local', lastError: null });
-          return { synced, failed, offline: true, lastError: null };
         } else {
-          if (!firstError && res.error) firstError = res.error;
-          await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
-          failed++;
+          const outcome = await handleAuthOrOffline(res, false);
+          if (outcome === 'stop-offline') return { synced, failed, offline: true, lastError: null };
+          if (outcome === 'stop-auth') return { synced, failed, offline: false, authRequired: true, lastError: currentState.lastError };
         }
       } else if (item.type === 'reset_pin') {
         const userId = String(item.payload.userId || '');
@@ -274,49 +310,25 @@ export async function syncPendingQueue(): Promise<{
           method: 'POST',
           body: { newPin: item.payload.newPin },
         });
-        if (res.ok || res.status === 404) {
-          await db.syncQueue.delete(item.id);
-          synced++;
-        } else if (res.offline) {
-          emit({ state: 'offline', source: 'local', lastError: null });
-          return { synced, failed, offline: true, lastError: null };
-        } else {
-          if (!firstError && res.error) firstError = res.error;
-          await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
-          failed++;
-        }
+        const outcome = await handleAuthOrOffline(res, true);
+        if (outcome === 'stop-offline') return { synced, failed, offline: true, lastError: null };
+        if (outcome === 'stop-auth') return { synced, failed, offline: false, authRequired: true, lastError: currentState.lastError };
       } else if (item.type === 'delete_user') {
         const userId = String(item.payload.userId || '');
         const res = await apiFetch(`/api/users/${encodeURIComponent(userId)}`, {
           method: 'DELETE',
         });
-        if (res.ok || res.status === 404) {
-          await db.syncQueue.delete(item.id);
-          synced++;
-        } else if (res.offline) {
-          emit({ state: 'offline', source: 'local', lastError: null });
-          return { synced, failed, offline: true, lastError: null };
-        } else {
-          if (!firstError && res.error) firstError = res.error;
-          await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
-          failed++;
-        }
+        const outcome = await handleAuthOrOffline(res, true);
+        if (outcome === 'stop-offline') return { synced, failed, offline: true, lastError: null };
+        if (outcome === 'stop-auth') return { synced, failed, offline: false, authRequired: true, lastError: currentState.lastError };
       } else if (item.type === 'change_password') {
         const res = await apiFetch('/api/auth/change-password', {
           method: 'POST',
           body: { newPin: item.payload.newPin },
         });
-        if (res.ok) {
-          await db.syncQueue.delete(item.id);
-          synced++;
-        } else if (res.offline) {
-          emit({ state: 'offline', source: 'local', lastError: null });
-          return { synced, failed, offline: true, lastError: null };
-        } else {
-          if (!firstError && res.error) firstError = res.error;
-          await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
-          failed++;
-        }
+        const outcome = await handleAuthOrOffline(res, false);
+        if (outcome === 'stop-offline') return { synced, failed, offline: true, lastError: null };
+        if (outcome === 'stop-auth') return { synced, failed, offline: false, authRequired: true, lastError: currentState.lastError };
       } else if (item.type === 'update_school_status') {
         const schoolId = String(item.payload.schoolId || '');
         const status = String(item.payload.status || '');
@@ -324,119 +336,79 @@ export async function syncPendingQueue(): Promise<{
           method: 'PATCH',
           body: { status },
         });
-        if (res.ok || res.status === 404) {
-          await db.syncQueue.delete(item.id);
-          synced++;
-        } else if (res.offline) {
-          emit({ state: 'offline', source: 'local', lastError: null });
-          return { synced, failed, offline: true, lastError: null };
-        } else {
-          if (!firstError && res.error) firstError = res.error;
-          await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
-          failed++;
-        }
+        const outcome = await handleAuthOrOffline(res, true);
+        if (outcome === 'stop-offline') return { synced, failed, offline: true, lastError: null };
+        if (outcome === 'stop-auth') return { synced, failed, offline: false, authRequired: true, lastError: currentState.lastError };
       } else if (item.type === 'upsert_assignment') {
         const res = await apiFetch('/api/assignments', {
           method: 'POST',
           body: item.payload,
-          timeoutMs: 8000,
+          timeoutMs: 10000,
         });
-        if (res.ok) {
-          await db.syncQueue.delete(item.id);
-          synced++;
-        } else if (res.offline) {
-          emit({ state: 'offline', source: 'local', lastError: null });
-          return { synced, failed, offline: true, lastError: null };
-        } else {
-          if (!firstError && res.error) firstError = res.error;
-          await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
-          failed++;
-        }
+        const outcome = await handleAuthOrOffline(res, false);
+        if (outcome === 'stop-offline') return { synced, failed, offline: true, lastError: null };
+        if (outcome === 'stop-auth') return { synced, failed, offline: false, authRequired: true, lastError: currentState.lastError };
       } else if (item.type === 'delete_assignment') {
         const syncId = String(item.payload.syncId || '');
         const res = await apiFetch(`/api/assignments/${encodeURIComponent(syncId)}`, {
           method: 'DELETE',
         });
-        if (res.ok || res.status === 404) {
-          await db.syncQueue.delete(item.id);
-          synced++;
-        } else if (res.offline) {
-          emit({ state: 'offline', source: 'local', lastError: null });
-          return { synced, failed, offline: true, lastError: null };
-        } else {
-          if (!firstError && res.error) firstError = res.error;
-          await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
-          failed++;
-        }
+        const outcome = await handleAuthOrOffline(res, true);
+        if (outcome === 'stop-offline') return { synced, failed, offline: true, lastError: null };
+        if (outcome === 'stop-auth') return { synced, failed, offline: false, authRequired: true, lastError: currentState.lastError };
       } else if (item.type === 'submit_assignment_answer') {
         const res = await apiFetch('/api/assignment-submissions', {
           method: 'POST',
           body: item.payload,
           timeoutMs: 10000,
         });
-        if (res.ok) {
-          await db.syncQueue.delete(item.id);
-          synced++;
-        } else if (res.offline) {
-          emit({ state: 'offline', source: 'local', lastError: null });
-          return { synced, failed, offline: true, lastError: null };
-        } else {
-          if (!firstError && res.error) firstError = res.error;
-          await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
-          failed++;
-        }
+        const outcome = await handleAuthOrOffline(res, false);
+        if (outcome === 'stop-offline') return { synced, failed, offline: true, lastError: null };
+        if (outcome === 'stop-auth') return { synced, failed, offline: false, authRequired: true, lastError: currentState.lastError };
       } else if (item.type === 'grade_assignment_submission') {
         const syncId = String(item.payload.syncId || '');
         const res = await apiFetch(`/api/assignment-submissions/${encodeURIComponent(syncId)}/grade`, {
           method: 'PATCH',
           body: item.payload,
         });
-        if (res.ok || res.status === 404) {
-          await db.syncQueue.delete(item.id);
-          synced++;
-        } else if (res.offline) {
-          emit({ state: 'offline', source: 'local', lastError: null });
-          return { synced, failed, offline: true, lastError: null };
-        } else {
-          if (!firstError && res.error) firstError = res.error;
-          await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
-          failed++;
-        }
+        const outcome = await handleAuthOrOffline(res, true);
+        if (outcome === 'stop-offline') return { synced, failed, offline: true, lastError: null };
+        if (outcome === 'stop-auth') return { synced, failed, offline: false, authRequired: true, lastError: currentState.lastError };
       } else if (item.type === 'sync_batch') {
         const res = await apiFetch('/api/sync/push', {
           method: 'POST',
           body: item.payload,
           timeoutMs: 10000,
         });
-        if (res.ok) {
-          await db.syncQueue.delete(item.id);
-          synced++;
-        } else if (res.status === 401) {
-          emit({ state: 'offline', source: 'local', authRequired: true });
-          return { synced, failed, offline: true, lastError: null };
-        } else if (res.offline) {
-          emit({ state: 'offline', source: 'local', lastError: null });
-          return { synced, failed, offline: true, lastError: null };
-        } else {
-          if (!firstError && res.error) firstError = res.error;
-          await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
-          failed++;
-        }
+        const outcome = await handleAuthOrOffline(res, false);
+        if (outcome === 'stop-offline') return { synced, failed, offline: true, lastError: null };
+        if (outcome === 'stop-auth') return { synced, failed, offline: false, authRequired: true, lastError: currentState.lastError };
       }
     }
 
     const remaining = await refreshPendingCount();
     const queueErr = failed > 0 ? firstError || `${failed} item(s) failed to sync.` : null;
-    emit({
-      state: 'online',
-      source: 'cloud',
-      authRequired: false,
-      noBackend: false,
-      pendingCount: remaining,
-      lastSyncedAt: new Date().toISOString(),
-      lastError: queueErr,
-    });
-    return { synced, failed, offline: false, noBackend: false, lastError: queueErr };
+    if (hasOnlineToken) {
+      emit({
+        state: 'online',
+        source: 'cloud',
+        authRequired: false,
+        noBackend: false,
+        pendingCount: remaining,
+        lastSyncedAt: new Date().toISOString(),
+        lastError: queueErr,
+      });
+    } else {
+      emit({
+        state: 'online',
+        source: 'local',
+        authRequired: true,
+        noBackend: false,
+        pendingCount: remaining,
+        lastError: 'Cloud session needed — verify login once to sync queued changes.',
+      });
+    }
+    return { synced, failed, offline: false, noBackend: false, authRequired: !hasOnlineToken, lastError: queueErr };
   } finally {
     isSyncRunning = false;
   }

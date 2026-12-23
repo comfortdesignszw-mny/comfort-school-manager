@@ -9,7 +9,7 @@ import { db } from '../db';
 import Tooltip from '../components/Tooltip';
 import {
   apiFetch,
-  canCallCloudApi,
+  ensureCloudSession,
   getApiHealthStatus,
   getCloudApiBaseUrl,
   setCloudApiBaseUrl,
@@ -94,21 +94,22 @@ export default function Settings({ onSignOut }: SettingsProps) {
     };
   }, [activeSchoolId, isLimitedUser]);
 
-  // Real-time Database Stats count (admin/staff only — never queried or shown for Students/Parents)
+  // Real-time Database Stats count (admin/staff only — scoped to activeSchoolId)
   const dbStats = useLiveQuery(async () => {
     if (isLimitedUser) {
       return { students: 0, classes: 0, fees: 0, notices: 0, staff: 0, attendance: 0, calendarEvents: 0 };
     }
+    const belongsToSchool = (r: { schoolId?: string }) => (r.schoolId || 'comfort-academy') === activeSchoolId;
     return {
-      students: await db.students.count(),
-      classes: await db.classes.count(),
-      fees: await db.fees.count(),
-      notices: await db.notices.count(),
-      staff: await db.staff.count(),
-      attendance: await db.attendance.count(),
-      calendarEvents: await db.calendarEvents.count(),
+      students: (await db.students.toArray()).filter(belongsToSchool).length,
+      classes: (await db.classes.toArray()).filter(belongsToSchool).length,
+      fees: (await db.fees.toArray()).filter(belongsToSchool).length,
+      notices: (await db.notices.toArray()).filter(belongsToSchool).length,
+      staff: (await db.staff.toArray()).filter(belongsToSchool).length,
+      attendance: (await db.attendance.toArray()).filter(belongsToSchool).length,
+      calendarEvents: (await db.calendarEvents.toArray()).filter(belongsToSchool).length,
     };
-  }, [isLimitedUser]) || { students: 0, classes: 0, fees: 0, notices: 0, staff: 0, attendance: 0, calendarEvents: 0 };
+  }, [isLimitedUser, activeSchoolId]) || { students: 0, classes: 0, fees: 0, notices: 0, staff: 0, attendance: 0, calendarEvents: 0 };
 
   // App Lock system states
   const [appLockEnabled, setAppLockEnabled] = useState(() => {
@@ -203,7 +204,7 @@ export default function Settings({ onSignOut }: SettingsProps) {
         });
         setCurrentSession({ ...session, fullName: profileFullName.trim() || session.fullName });
       }
-      if (canCallCloudApi()) {
+      if (await ensureCloudSession()) {
         await apiFetch(`/api/schools/${encodeURIComponent(activeSchoolId)}`, {
           method: 'PATCH',
           body: {
