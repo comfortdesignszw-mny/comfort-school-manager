@@ -2,6 +2,65 @@
 let inMemoryBearerToken: string | null = null;
 let cookieSessionActive = false;
 
+const CLOUD_API_URL_STORAGE_KEY = 'comfort_cloud_api_url';
+const ENV_CLOUD_API_URL =
+  ((import.meta as { env?: Record<string, string | undefined> }).env?.VITE_CLOUD_API_URL || '').trim();
+
+export function normalizeCloudApiUrl(raw?: string | null): string {
+  let cleaned = (raw || '').trim();
+  if (!cleaned) return '';
+  if (!/^https?:\/\//i.test(cleaned)) {
+    cleaned = `https://${cleaned}`;
+  }
+  try {
+    const parsed = new URL(cleaned);
+    let normalized = `${parsed.protocol}//${parsed.host}${parsed.pathname}`.replace(/\/+$/, '');
+    if (normalized.toLowerCase().endsWith('/api')) {
+      normalized = normalized.slice(0, -4);
+    }
+    if (typeof window !== 'undefined' && `${parsed.protocol}//${parsed.host}` === window.location.origin) {
+      return '';
+    }
+    return normalized;
+  } catch {
+    return '';
+  }
+}
+
+export function getCloudApiBaseUrl(): string {
+  try {
+    const saved = localStorage.getItem(CLOUD_API_URL_STORAGE_KEY);
+    if (saved) {
+      const normalized = normalizeCloudApiUrl(saved);
+      if (normalized) return normalized;
+    }
+  } catch {
+    // ignore storage restrictions
+  }
+  return normalizeCloudApiUrl(ENV_CLOUD_API_URL);
+}
+
+export function setCloudApiBaseUrl(raw: string): string {
+  const normalized = normalizeCloudApiUrl(raw);
+  try {
+    if (normalized) {
+      localStorage.setItem(CLOUD_API_URL_STORAGE_KEY, normalized);
+    } else {
+      localStorage.removeItem(CLOUD_API_URL_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage restrictions
+  }
+  return normalized;
+}
+
+export function resolveApiUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  const base = getCloudApiBaseUrl();
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  return base ? `${base}${normalizedPath}` : normalizedPath;
+}
+
 export function setOnlineToken(token: string | null): void {
   inMemoryBearerToken = token;
   if (!token) {
@@ -28,7 +87,7 @@ export function canCallCloudApi(): boolean {
  * when a browser tab refreshes or a mobile app reopens.
  */
 export async function restoreOnlineSession(): Promise<{
-  status: 'authenticated' | 'unauthenticated' | 'offline';
+  status: 'authenticated' | 'unauthenticated' | 'offline' | 'no-backend';
   user?: {
     id: string;
     schoolId: string;
@@ -49,11 +108,14 @@ export async function restoreOnlineSession(): Promise<{
       isPlatformOwner?: boolean;
       linkedStudentIds?: number[];
     };
-  }>('/api/auth/me', { timeoutMs: 5000 });
+  }>(`/api/auth/me?_t=${Date.now()}`, { timeoutMs: 8000 });
 
   if (res.ok && res.data?.user) {
     cookieSessionActive = true;
     return { status: 'authenticated', user: res.data.user };
+  }
+  if (res.noBackend) {
+    return { status: 'no-backend' };
   }
   if (res.offline) {
     return { status: 'offline' };
@@ -65,12 +127,13 @@ export async function restoreOnlineSession(): Promise<{
 export interface ApiResult<T = Record<string, unknown>> {
   ok: boolean;
   offline: boolean;
+  noBackend?: boolean;
   status: number;
   data?: T;
   error?: string;
 }
 
-const REQUEST_TIMEOUT_MS = 6000;
+const REQUEST_TIMEOUT_MS = 8000;
 
 export async function apiFetch<T = Record<string, unknown>>(
   path: string,
@@ -88,7 +151,6 @@ export async function apiFetch<T = Record<string, unknown>>(
   try {
     const headers: Record<string, string> = {
       Accept: 'application/json',
-      'Cache-Control': 'no-cache',
     };
 
     if (options.body !== undefined) {
@@ -101,7 +163,7 @@ export async function apiFetch<T = Record<string, unknown>>(
     }
 
     // Always attempt the real network request immediately; send HttpOnly session cookie automatically
-    const response = await fetch(path, {
+    const response = await fetch(resolveApiUrl(path), {
       method: options.method || 'GET',
       headers,
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
@@ -110,21 +172,31 @@ export async function apiFetch<T = Record<string, unknown>>(
       cache: 'no-store',
     });
 
-    const contentType = response.headers.get('content-type') || '';
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
 
-    // In Vite SPA preview (no Worker mounted), /api/* may return index.html (200) or plain 404
+    // In Vite SPA preview (no Worker mounted), /api/* returns index.html (200) or plain 404
     if (!contentType.includes('application/json')) {
+      const browserOnline = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
+      const isStaticHostFallback = browserOnline && response.status > 0 && response.status < 500;
       return {
         ok: false,
         offline: true,
+        noBackend: isStaticHostFallback,
         status: response.status,
-        error: 'Cloud API endpoint unavailable.',
+        error: isStaticHostFallback
+          ? 'This URL is serving only the web interface without the Cloudflare Worker API.'
+          : 'Cloud API endpoint unavailable.',
       };
     }
 
     const payload = (await response.json()) as T & { error?: string; code?: string };
 
     if (!response.ok) {
+      if (response.status === 401 && !options.skipAuth) {
+        inMemoryBearerToken = null;
+        cookieSessionActive = false;
+      }
+
       const configErrorCodes = new Set([
         'DB_BINDING_MISSING',
         'DB_TABLE_MISSING',
@@ -160,6 +232,7 @@ export async function apiFetch<T = Record<string, unknown>>(
     return {
       ok: false,
       offline: true,
+      noBackend: false,
       status: 0,
       error: 'Unable to reach Cloudflare D1 API.',
     };
@@ -172,7 +245,8 @@ export interface ApiHealthStatus {
   reachable: boolean;
   ok: boolean;
   offline: boolean;
-  status: 'ok' | 'degraded' | 'offline';
+  noBackend?: boolean;
+  status: 'ok' | 'degraded' | 'offline' | 'no-backend';
   detail?: string;
 }
 
@@ -182,10 +256,20 @@ export async function getApiHealthStatus(): Promise<ApiHealthStatus> {
     error?: string;
     missingTables?: string[];
     missingColumns?: string[];
-  }>('/api/health', { skipAuth: true, timeoutMs: 4500 });
+  }>(`/api/health?_t=${Date.now()}`, { skipAuth: true, timeoutMs: 9000 });
 
+  if (res.noBackend) {
+    return {
+      reachable: false,
+      ok: false,
+      offline: true,
+      noBackend: true,
+      status: 'no-backend',
+      detail: 'Internet is connected, but no Cloudflare Worker D1 backend is mounted at this URL.',
+    };
+  }
   if (res.offline) {
-    return { reachable: false, ok: false, offline: true, status: 'offline' };
+    return { reachable: false, ok: false, offline: true, noBackend: false, status: 'offline' };
   }
   if (!res.ok) {
     return {

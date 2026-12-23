@@ -10,6 +10,7 @@ export interface SyncStatusState {
   lastError: string | null;
   source?: 'cloud' | 'local';
   authRequired?: boolean;
+  noBackend?: boolean;
 }
 
 type SyncListener = (status: SyncStatusState) => void;
@@ -20,6 +21,7 @@ let currentState: SyncStatusState = {
   pendingCount: 0,
   lastSyncedAt: null,
   lastError: null,
+  noBackend: false,
 };
 let isSyncRunning = false;
 let syncTimer: ReturnType<typeof setInterval> | null = null;
@@ -124,6 +126,7 @@ export async function syncPendingQueue(): Promise<{
   synced: number;
   failed: number;
   offline: boolean;
+  noBackend?: boolean;
   lastError: string | null;
 }> {
   if (isSyncRunning) {
@@ -131,6 +134,7 @@ export async function syncPendingQueue(): Promise<{
       synced: 0,
       failed: 0,
       offline: currentState.state === 'offline',
+      noBackend: currentState.noBackend,
       lastError: currentState.lastError,
     };
   }
@@ -144,25 +148,38 @@ export async function syncPendingQueue(): Promise<{
     const health = await getApiHealthStatus();
     if (health.offline) {
       await refreshPendingCount();
-      emit({ state: 'offline', source: 'local', lastError: null });
-      return { synced: 0, failed: 0, offline: true, lastError: null };
+      emit({
+        state: 'offline',
+        source: 'local',
+        noBackend: !!health.noBackend,
+        lastError: null,
+      });
+      return { synced: 0, failed: 0, offline: true, noBackend: !!health.noBackend, lastError: null };
     }
     if (!health.ok) {
       await refreshPendingCount();
       const errMsg = health.detail || 'Cloud database needs attention.';
-      emit({ state: 'offline', source: 'local', lastError: errMsg });
-      return { synced: 0, failed: 0, offline: true, lastError: errMsg };
+      emit({ state: 'offline', source: 'local', noBackend: false, lastError: errMsg });
+      return { synced: 0, failed: 0, offline: true, noBackend: false, lastError: errMsg };
     }
 
     const items = await db.syncQueue.orderBy('createdAt').toArray();
     if (items.length === 0) {
       if (!currentState.authRequired) {
-        emit({ pendingCount: 0, lastError: null });
+        emit({
+          state: 'online',
+          source: 'cloud',
+          noBackend: false,
+          pendingCount: 0,
+          lastError: null,
+        });
+      } else {
+        emit({ noBackend: false, pendingCount: 0 });
       }
-      return { synced: 0, failed: 0, offline: false, lastError: null };
+      return { synced: 0, failed: 0, offline: false, noBackend: false, lastError: null };
     }
 
-    emit({ state: 'syncing', pendingCount: items.length, lastError: null });
+    emit({ state: 'syncing', noBackend: false, pendingCount: items.length, lastError: null });
 
     const hasOnlineToken = canCallCloudApi();
 
@@ -414,11 +431,12 @@ export async function syncPendingQueue(): Promise<{
       state: 'online',
       source: 'cloud',
       authRequired: false,
+      noBackend: false,
       pendingCount: remaining,
       lastSyncedAt: new Date().toISOString(),
       lastError: queueErr,
     });
-    return { synced, failed, offline: false, lastError: queueErr };
+    return { synced, failed, offline: false, noBackend: false, lastError: queueErr };
   } finally {
     isSyncRunning = false;
   }
@@ -441,7 +459,7 @@ export function startAutoSync(): () => void {
           // On startup, reconnect after offline, or explicit refresh, pull full cloud truth
           await onOnlineSyncTick(forceFull || wasOffline);
         } else if (!currentState.authRequired) {
-          emit({ state: 'online', source: 'cloud', lastError: null });
+          emit({ state: 'online', source: 'cloud', noBackend: false, lastError: null });
         }
       }
     } finally {
@@ -453,7 +471,7 @@ export function startAutoSync(): () => void {
     void runSyncCycle(true);
   };
   const handleOffline = () => {
-    emit({ state: 'offline', source: 'local', lastError: null });
+    emit({ state: 'offline', source: 'local', noBackend: false, lastError: null });
   };
   const handleVisibility = () => {
     if (document.visibilityState === 'visible') {

@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { Menu, ArrowLeft, Cloud, CloudOff, RefreshCw, Settings as SettingsIcon, X, AlertCircle } from 'lucide-react';
+import { Menu, ArrowLeft, Cloud, CloudOff, RefreshCw, Settings as SettingsIcon, X, AlertCircle, Link2, ShieldCheck } from 'lucide-react';
 import Sidebar, { type ViewType } from './components/Sidebar';
 import Dashboard from './views/Dashboard';
 import Students from './views/Students';
@@ -27,7 +27,15 @@ import {
 } from './db';
 import type { UserSession } from './types';
 import LegalModal from './components/LegalModal';
-import { apiFetch, canCallCloudApi, getApiHealthStatus, restoreOnlineSession, setOnlineToken } from './services/apiClient';
+import {
+  apiFetch,
+  canCallCloudApi,
+  getApiHealthStatus,
+  getCloudApiBaseUrl,
+  restoreOnlineSession,
+  setCloudApiBaseUrl,
+  setOnlineToken,
+} from './services/apiClient';
 import {
   cacheUserFromServer,
   getSyncStatus,
@@ -128,10 +136,43 @@ export default function App() {
   const [setupDoneVersion, setSetupDoneVersion] = useState(0);
 
   const [syncErrorDismissed, setSyncErrorDismissed] = useState(false);
+  const [showCloudConnectModal, setShowCloudConnectModal] = useState(false);
+  const [workerUrlDraft, setWorkerUrlDraft] = useState(() => getCloudApiBaseUrl());
+  const [reconnectPin, setReconnectPin] = useState('');
+  const [reconnectError, setReconnectError] = useState('');
+  const [reconnectBusy, setReconnectBusy] = useState(false);
+
+  const upgradeStoredSessionToOnline = (
+    current: UserSession,
+    serverUser?: {
+      id: string;
+      schoolId: string;
+      username: string;
+      fullName: string;
+      role: string;
+      isPlatformOwner?: boolean;
+    }
+  ): UserSession => {
+    const upgraded: UserSession = {
+      ...current,
+      userId: serverUser?.id || current.userId,
+      schoolId: serverUser?.schoolId || current.schoolId,
+      username: serverUser?.username || current.username,
+      fullName: serverUser?.fullName || current.fullName,
+      role: (serverUser?.role as UserSession['role']) || current.role,
+      isPlatformOwner: serverUser?.isPlatformOwner ?? current.isPlatformOwner,
+      authMode: 'online',
+      token: 'online_session',
+    };
+    setCurrentSession(upgraded);
+    setSession(upgraded);
+    return upgraded;
+  };
 
   const applyPullResultToStatus = (result: {
     online: boolean;
     offline?: boolean;
+    noBackend?: boolean;
     syncedAt: string;
     authRequired?: boolean;
     error?: string;
@@ -142,14 +183,16 @@ export default function App() {
       setSyncStatusPatch({
         state: 'offline',
         source: 'local',
+        noBackend: false,
         authRequired: true,
-        lastError: 'Session expired — sign in again to resume real-time sync.',
+        lastError: 'Cloud session needed — connect online once to sync live multi-device data.',
       });
     } else if (result.online) {
       if (result.error) setSyncErrorDismissed(false);
       setSyncStatusPatch({
         state: 'online',
         source: 'cloud',
+        noBackend: false,
         authRequired: false,
         lastError: result.error || null,
         lastSyncedAt: result.syncedAt,
@@ -159,6 +202,7 @@ export default function App() {
       setSyncStatusPatch({
         state: 'offline',
         source: 'local',
+        noBackend: !!result.noBackend,
         authRequired: false,
         lastError: result.offline ? null : (result.error || null),
       });
@@ -166,16 +210,22 @@ export default function App() {
   };
 
   const handleManualSyncRefresh = () => {
+    if (syncStatus.noBackend || syncStatus.authRequired) {
+      setWorkerUrlDraft(getCloudApiBaseUrl());
+      setReconnectError('');
+      setShowCloudConnectModal(true);
+    }
     setSyncErrorDismissed(false);
     setSyncStatusPatch({ state: 'syncing', lastError: null });
     void (async () => {
       try {
-        const current = getCurrentSession();
+        let current = getCurrentSession();
         const health = await getApiHealthStatus();
         if (health.offline) {
           setSyncStatusPatch({
             state: 'offline',
             source: 'local',
+            noBackend: !!health.noBackend,
             lastError: null,
           });
           return;
@@ -184,6 +234,7 @@ export default function App() {
           setSyncStatusPatch({
             state: 'offline',
             source: 'local',
+            noBackend: false,
             lastError: health.detail || 'Cloud database needs attention.',
           });
           return;
@@ -191,21 +242,28 @@ export default function App() {
 
         if (!canCallCloudApi() && current) {
           const restored = await restoreOnlineSession();
-          if (restored.status === 'offline') {
-            setSyncStatusPatch({ state: 'offline', source: 'local', lastError: null });
+          if (restored.status === 'no-backend' || restored.status === 'offline') {
+            setSyncStatusPatch({
+              state: 'offline',
+              source: 'local',
+              noBackend: restored.status === 'no-backend',
+              lastError: null,
+            });
             return;
           }
-          if (restored.status === 'unauthenticated' && current.authMode === 'online') {
+          if (restored.status === 'unauthenticated') {
             setCloudSessionReady(false);
             setSyncStatusPatch({
               state: 'offline',
               source: 'local',
+              noBackend: false,
               authRequired: true,
-              lastError: 'Session expired — please sign in again.',
+              lastError: 'Cloud session needed — connect online once to sync live multi-device data.',
             });
             return;
           }
           if (restored.status === 'authenticated') {
+            localStorage.setItem('skip_demo_seed', 'true');
             setCloudSessionReady(true);
             if (restored.user) {
               await cacheUserFromServer({
@@ -213,6 +271,7 @@ export default function App() {
                 role: restored.user.role as UserSession['role'],
               });
             }
+            current = upgradeStoredSessionToOnline(current, restored.user);
           }
         }
 
@@ -221,6 +280,7 @@ export default function App() {
           setSyncStatusPatch({
             state: 'offline',
             source: 'local',
+            noBackend: !!queueRes.noBackend,
             lastError: queueRes.lastError || null,
           });
           return;
@@ -236,6 +296,7 @@ export default function App() {
           setSyncStatusPatch({
             state: 'online',
             source: 'cloud',
+            noBackend: false,
             authRequired: false,
             lastError: queueRes.lastError || null,
             lastSyncedAt: new Date().toISOString(),
@@ -245,6 +306,7 @@ export default function App() {
         setSyncStatusPatch({
           state: 'offline',
           source: 'local',
+          noBackend: false,
           lastError: err instanceof Error ? err.message : 'Unable to complete cloud sync.',
         });
       }
@@ -255,19 +317,22 @@ export default function App() {
     let cancelled = false;
     installCloudSyncHooks();
     registerOnlineSyncHandler(async (forceFull) => {
-      const current = getCurrentSession();
+      let current = getCurrentSession();
       if (!current) {
         const health = await getApiHealthStatus();
         if (cancelled) return;
         setSyncStatusPatch({
           state: health.offline ? 'offline' : 'online',
           source: health.offline ? 'local' : 'cloud',
+          noBackend: !!health.noBackend,
           lastError: health.offline || health.ok ? null : health.detail || 'Cloud database needs attention.',
         });
         return;
       }
 
-      if (current.authMode === 'online' && !canCallCloudApi()) {
+      // Whenever we don't have an active token/cookie yet (even if prior login was offline),
+      // probe /api/auth/me and automatically upgrade to Cloud Live if cookie is valid.
+      if (!canCallCloudApi()) {
         const restored = await restoreOnlineSession();
         if (cancelled) return;
         if (restored.status === 'authenticated') {
@@ -278,6 +343,7 @@ export default function App() {
               role: restored.user.role as UserSession['role'],
             });
           }
+          current = upgradeStoredSessionToOnline(current, restored.user);
           setCloudSessionReady(true);
           const pulled = await pullCloudTruth({
             schoolId: restored.user?.schoolId || current.schoolId,
@@ -289,11 +355,17 @@ export default function App() {
           setSyncStatusPatch({
             state: 'offline',
             source: 'local',
+            noBackend: false,
             authRequired: true,
-            lastError: 'Session expired — sign in again to resume real-time sync.',
+            lastError: 'Cloud session needed — connect online once to sync live multi-device data.',
           });
         } else {
-          setSyncStatusPatch({ state: 'offline', source: 'local', lastError: null });
+          setSyncStatusPatch({
+            state: 'offline',
+            source: 'local',
+            noBackend: restored.status === 'no-backend',
+            lastError: null,
+          });
         }
         return;
       }
@@ -326,25 +398,38 @@ export default function App() {
               role: restored.user.role as UserSession['role'],
             });
           }
+          const upgraded = upgradeStoredSessionToOnline(existingSession, restored.user);
           setCloudSessionReady(true);
-          setSyncStatusPatch({ state: 'syncing', source: 'cloud', authRequired: false, lastError: null });
+          setSyncStatusPatch({
+            state: 'syncing',
+            source: 'cloud',
+            noBackend: false,
+            authRequired: false,
+            lastError: null,
+          });
           await syncPendingQueue();
           const pulled = await pullCloudTruth({
-            schoolId: restored.user?.schoolId || existingSession.schoolId,
+            schoolId: restored.user?.schoolId || upgraded.schoolId,
             forceFull: true,
           });
           if (cancelled) return;
           applyPullResultToStatus(pulled);
-        } else if (restored.status === 'unauthenticated' && existingSession.authMode === 'online') {
+        } else if (restored.status === 'unauthenticated') {
           setCloudSessionReady(false);
           setSyncStatusPatch({
             state: 'offline',
             source: 'local',
+            noBackend: false,
             authRequired: true,
-            lastError: 'Session expired — sign in again to resume real-time sync.',
+            lastError: 'Cloud session needed — connect online once to sync live multi-device data.',
           });
-        } else if (restored.status === 'offline') {
-          setSyncStatusPatch({ state: 'offline', source: 'local', lastError: null });
+        } else {
+          setSyncStatusPatch({
+            state: 'offline',
+            source: 'local',
+            noBackend: restored.status === 'no-backend',
+            lastError: null,
+          });
         }
       })();
     }
@@ -577,23 +662,27 @@ export default function App() {
                 syncStatus.state === 'syncing'
                   ? 'Syncing with cloud database...'
                   : syncStatus.authRequired
-                    ? 'Cloud session expired — sign out and sign back in once to resume multi-device sync'
+                    ? 'Cloud session needed — tap to sign in and connect to live D1 sync'
                     : syncStatus.lastError
                       ? `${syncStatus.lastError} — tap to retry`
-                      : syncStatus.pendingCount > 0
-                        ? `${syncStatus.pendingCount} pending change(s) queued — tap to sync now`
-                        : syncStatus.state === 'offline'
-                          ? 'Offline (showing local cache) — tap to retry connection'
-                          : `Cloud database live (real-time sync active)${syncStatus.lastSyncedAt ? ` — last synced ${new Date(syncStatus.lastSyncedAt).toLocaleTimeString()}` : ''} — tap to refresh now`
+                      : syncStatus.noBackend
+                        ? 'Internet active, but this preview URL has no Cloudflare Worker API attached — tap to configure Worker URL'
+                        : syncStatus.pendingCount > 0
+                          ? `${syncStatus.pendingCount} pending change(s) queued — tap to sync now`
+                          : syncStatus.state === 'offline'
+                            ? 'Offline (showing local cache) — tap to retry connection'
+                            : `Cloud database live (real-time sync active)${syncStatus.lastSyncedAt ? ` — last synced ${new Date(syncStatus.lastSyncedAt).toLocaleTimeString()}` : ''} — tap to refresh now`
               }
               className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs font-bold border transition-colors cursor-pointer shrink-0 ${
                 syncStatus.authRequired || !!syncStatus.lastError
                   ? 'bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-500/30 hover:bg-rose-100'
-                  : syncStatus.state === 'offline'
-                    ? 'bg-amber-50 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-500/30 hover:bg-amber-100'
-                    : syncStatus.pendingCount > 0
-                      ? 'bg-blue-50 dark:bg-cyan-500/15 text-blue-800 dark:text-cyan-300 border-blue-200 dark:border-cyan-500/30 hover:bg-blue-100'
-                      : 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-500/25 hover:bg-emerald-100'
+                  : syncStatus.noBackend
+                    ? 'bg-sky-50 dark:bg-sky-500/15 text-sky-800 dark:text-sky-300 border-sky-200 dark:border-sky-500/30 hover:bg-sky-100'
+                    : syncStatus.state === 'offline'
+                      ? 'bg-amber-50 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-500/30 hover:bg-amber-100'
+                      : syncStatus.pendingCount > 0
+                        ? 'bg-blue-50 dark:bg-cyan-500/15 text-blue-800 dark:text-cyan-300 border-blue-200 dark:border-cyan-500/30 hover:bg-blue-100'
+                        : 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-500/25 hover:bg-emerald-100'
               }`}
             >
               {syncStatus.state === 'syncing' ? (
@@ -604,12 +693,17 @@ export default function App() {
               ) : syncStatus.authRequired ? (
                 <>
                   <CloudOff className="w-3.5 h-3.5" />
-                  <span>Re-login</span>
+                  <span>Connect Cloud</span>
                 </>
               ) : syncStatus.lastError ? (
                 <>
                   <AlertCircle className="w-3.5 h-3.5" />
                   <span>Sync Error</span>
+                </>
+              ) : syncStatus.noBackend ? (
+                <>
+                  <Link2 className="w-3.5 h-3.5" />
+                  <span>Local Preview</span>
                 </>
               ) : syncStatus.state === 'offline' ? (
                 <>
@@ -751,6 +845,223 @@ export default function App() {
           onClose={() => setActiveDocModal(null)}
           onSwitch={setActiveDocModal}
         />
+      )}
+
+      {showCloudConnectModal && (
+        <div
+          className="fixed inset-0 bg-black/60 z-[90] flex items-center justify-center p-4 backdrop-blur-xs"
+          onClick={() => !reconnectBusy && setShowCloudConnectModal(false)}
+        >
+          <div
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl shadow-2xl w-full max-w-md p-6 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-xl bg-primary/10 text-primary flex items-center justify-center shrink-0">
+                  {syncStatus.noBackend ? <Link2 className="w-5 h-5" /> : <ShieldCheck className="w-5 h-5" />}
+                </div>
+                <div>
+                  <h3 className="text-lg font-black text-[#111111] dark:text-white">
+                    {syncStatus.noBackend ? 'Connect Cloudflare Worker API' : 'Connect to Cloud Sync'}
+                  </h3>
+                  <p className="text-xs text-slate-600 dark:text-slate-400">
+                    {syncStatus.noBackend
+                      ? 'Your device is online, but this preview URL does not host the D1 backend.'
+                      : 'Sign in once online to verify your cloud session and sync real-time D1 updates.'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={reconnectBusy}
+                onClick={() => setShowCloudConnectModal(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                aria-label="Close"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {syncStatus.noBackend ? (
+              <form
+                className="space-y-3"
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setReconnectBusy(true);
+                  setReconnectError('');
+                  try {
+                    const saved = setCloudApiBaseUrl(workerUrlDraft);
+                    setWorkerUrlDraft(saved);
+                    const health = await getApiHealthStatus();
+                    if (health.ok) {
+                      setShowCloudConnectModal(false);
+                      handleManualSyncRefresh();
+                    } else if (health.noBackend) {
+                      setReconnectError('That URL did not return the Worker API (/api/health). Check your workers.dev URL.');
+                    } else if (health.offline) {
+                      setReconnectError('Could not reach that URL. Verify internet connection and HTTPS domain.');
+                    } else {
+                      setReconnectError(health.detail || 'Worker responded with a database error.');
+                    }
+                  } finally {
+                    setReconnectBusy(false);
+                  }
+                }}
+              >
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    Cloudflare Worker URL
+                  </label>
+                  <input
+                    type="url"
+                    value={workerUrlDraft}
+                    onChange={(e) => {
+                      setWorkerUrlDraft(e.target.value);
+                      setReconnectError('');
+                    }}
+                    placeholder="https://comfort-school-manager.your-name.workers.dev"
+                    className="input-field text-sm"
+                  />
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Leave blank if opening directly on your deployed Cloudflare Workers domain.
+                  </p>
+                </div>
+                {reconnectError && (
+                  <p className="text-xs font-bold text-rose-600 dark:text-rose-400">{reconnectError}</p>
+                )}
+                <div className="flex justify-end gap-2 pt-1">
+                  {getCloudApiBaseUrl() && (
+                    <button
+                      type="button"
+                      disabled={reconnectBusy}
+                      onClick={() => {
+                        setCloudApiBaseUrl('');
+                        setWorkerUrlDraft('');
+                        setReconnectError('');
+                        handleManualSyncRefresh();
+                      }}
+                      className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
+                    >
+                      Use Default URL
+                    </button>
+                  )}
+                  <button
+                    type="submit"
+                    disabled={reconnectBusy}
+                    className="px-4 py-2 rounded-xl bg-primary text-white text-xs font-extrabold hover:opacity-95 disabled:opacity-60 cursor-pointer"
+                  >
+                    {reconnectBusy ? 'Connecting...' : 'Save & Connect'}
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <form
+                className="space-y-3"
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (!session) return;
+                  setReconnectBusy(true);
+                  setReconnectError('');
+                  try {
+                    const res = await apiFetch<{
+                      token: string;
+                      expiresAt: number;
+                      user: {
+                        id: string;
+                        schoolId: string;
+                        username: string;
+                        fullName: string;
+                        role: UserSession['role'];
+                        mustChangePin?: boolean;
+                        isPlatformOwner?: boolean;
+                      };
+                    }>('/api/auth/login', {
+                      method: 'POST',
+                      body: {
+                        schoolCode: session.schoolId,
+                        username: session.username,
+                        pin: reconnectPin,
+                      },
+                      skipAuth: true,
+                    });
+                    if (!res.ok || !res.data) {
+                      setReconnectError(res.error || 'Incorrect PIN or password.');
+                      return;
+                    }
+                    setOnlineToken(res.data.token);
+                    localStorage.setItem('skip_demo_seed', 'true');
+                    await cacheUserFromServer(res.data.user, reconnectPin);
+                    const upgraded = upgradeStoredSessionToOnline(session, res.data.user);
+                    setCloudSessionReady(true);
+                    setReconnectPin('');
+                    setShowCloudConnectModal(false);
+                    setSyncStatusPatch({
+                      state: 'syncing',
+                      source: 'cloud',
+                      noBackend: false,
+                      authRequired: false,
+                      lastError: null,
+                    });
+                    await syncPendingQueue();
+                    const pulled = await pullCloudTruth({ schoolId: upgraded.schoolId, forceFull: true });
+                    applyPullResultToStatus(pulled);
+                  } finally {
+                    setReconnectBusy(false);
+                  }
+                }}
+              >
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 text-xs space-y-1">
+                  <p>
+                    <span className="text-slate-500">School:</span>{' '}
+                    <strong className="font-mono text-[#111111] dark:text-white">{session?.schoolId}</strong>
+                  </p>
+                  <p>
+                    <span className="text-slate-500">Username:</span>{' '}
+                    <strong className="font-mono text-[#111111] dark:text-white">{session?.username}</strong>
+                  </p>
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                    PIN or Password
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    autoFocus
+                    value={reconnectPin}
+                    onChange={(e) => {
+                      setReconnectPin(e.target.value);
+                      setReconnectError('');
+                    }}
+                    placeholder="Enter your PIN or password"
+                    className="input-field text-sm"
+                  />
+                </div>
+                {reconnectError && (
+                  <p className="text-xs font-bold text-rose-600 dark:text-rose-400">{reconnectError}</p>
+                )}
+                <div className="flex justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={reconnectBusy}
+                    onClick={() => setShowCloudConnectModal(false)}
+                    className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={reconnectBusy}
+                    className="px-4 py-2 rounded-xl bg-primary text-white text-xs font-extrabold hover:opacity-95 disabled:opacity-60 cursor-pointer"
+                  >
+                    {reconnectBusy ? 'Connecting...' : 'Verify & Sync Live'}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
       )}
     </div>
   );

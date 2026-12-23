@@ -1007,6 +1007,24 @@ function isSecureRequest(request: Request, url: URL): boolean {
   );
 }
 
+function applyCorsHeaders(request: Request, response: Response): Response {
+  const origin = request.headers.get("Origin");
+  if (!origin) return response;
+
+  const headers = new Headers(response.headers);
+  headers.set("Access-Control-Allow-Origin", origin);
+  headers.set("Access-Control-Allow-Credentials", "true");
+  headers.set("Access-Control-Allow-Methods", "GET, POST, PATCH, PUT, DELETE, OPTIONS");
+  headers.set("Access-Control-Allow-Headers", "Content-Type, Authorization, Cache-Control, Pragma");
+  headers.append("Vary", "Origin");
+
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 function normalizeNameForMatch(raw: unknown): string {
   return String(raw || "")
     .trim()
@@ -1214,14 +1232,7 @@ function sanitizeSchoolRow(s: Record<string, unknown>) {
   };
 }
 
-export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
-    const url = new URL(request.url);
-
-    if (!url.pathname.startsWith("/api/")) {
-      return env.ASSETS.fetch(request);
-    }
-
+async function handleApiRequest(request: Request, env: Env, url: URL): Promise<Response> {
     try {
       if (!env?.DB) {
         return Response.json(
@@ -1567,8 +1578,8 @@ export default {
         const { token, expiresAt } = await createSession(env, userRow.id, sessionSchoolId, request);
         const role = effectiveRole(userRow);
         const maxAgeSeconds = Math.max(60, Math.floor((expiresAt - Date.now()) / 1000));
-        const secureAttr = isSecureRequest(request, url) ? "; Secure" : "";
-        const sessionCookie = `session_token=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}${secureAttr}`;
+        const sameSiteAttr = isSecureRequest(request, url) ? "SameSite=None; Secure" : "SameSite=Lax";
+        const sessionCookie = `session_token=${encodeURIComponent(token)}; Path=/; HttpOnly; ${sameSiteAttr}; Max-Age=${maxAgeSeconds}`;
 
         return noStoreJson(
           {
@@ -1606,9 +1617,9 @@ export default {
             .bind(nowIso(), tokenHash)
             .run();
         }
-        const secureAttr = isSecureRequest(request, url) ? "; Secure" : "";
+        const sameSiteAttr = isSecureRequest(request, url) ? "SameSite=None; Secure" : "SameSite=Lax";
         return noStoreJson({ ok: true }, 200, {
-          "Set-Cookie": `session_token=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureAttr}`,
+          "Set-Cookie": `session_token=; Path=/; HttpOnly; ${sameSiteAttr}; Max-Age=0`,
         });
       }
 
@@ -3005,5 +3016,21 @@ export default {
         { status: classified.status }
       );
     }
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
+
+    if (!url.pathname.startsWith("/api/")) {
+      return env.ASSETS.fetch(request);
+    }
+
+    if (request.method === "OPTIONS") {
+      return applyCorsHeaders(request, new Response(null, { status: 204 }));
+    }
+
+    const response = await handleApiRequest(request, env, url);
+    return applyCorsHeaders(request, response);
   },
 } satisfies ExportedHandler<Env>;

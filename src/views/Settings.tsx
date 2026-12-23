@@ -2,12 +2,19 @@ import React, { useState, useEffect } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { getSettings, saveSettings, getCurrentSession, setCurrentSession, wipeOtherSchoolsLocalData } from '../db';
 import { backupData, restoreData } from '../utils/backup';
-import { Download, Upload, Lock, Unlock, ShieldCheck, FilePlus, AlertTriangle, RotateCcw, Trash2, X, UserCircle, Save, CheckCircle2, Clock, Banknote, Camera, Users } from 'lucide-react';
+import { Download, Upload, Lock, Unlock, ShieldCheck, FilePlus, AlertTriangle, RotateCcw, Trash2, X, UserCircle, Save, CheckCircle2, Clock, Banknote, Camera, Users, Link2 } from 'lucide-react';
 import type { AppSettings } from '../types';
 import Papa from 'papaparse';
 import { db } from '../db';
 import Tooltip from '../components/Tooltip';
-import { apiFetch, canCallCloudApi } from '../services/apiClient';
+import {
+  apiFetch,
+  canCallCloudApi,
+  getApiHealthStatus,
+  getCloudApiBaseUrl,
+  setCloudApiBaseUrl,
+} from '../services/apiClient';
+import { syncPendingQueue } from '../services/syncService';
 import { flushPendingCloudMutations, subscribeCloudDataUpdated } from '../services/cloudSyncService';
 import UserManagement from './UserManagement';
 
@@ -40,6 +47,9 @@ export default function Settings({ onSignOut }: SettingsProps) {
   const [studentBackupDone, setStudentBackupDone] = useState(false);
   const [schoolSaveStatus, setSchoolSaveStatus] = useState('');
   const [schoolSaving, setSchoolSaving] = useState(false);
+  const [cloudWorkerUrl, setCloudWorkerUrl] = useState(() => getCloudApiBaseUrl());
+  const [cloudCheckMsg, setCloudCheckMsg] = useState('');
+  const [cloudChecking, setCloudChecking] = useState(false);
 
   // Hydrate personal profile for current user
   useEffect(() => {
@@ -1260,6 +1270,54 @@ export default function Settings({ onSignOut }: SettingsProps) {
               </div>
             )}
           </div>
+        )}
+      </section>
+
+      {/* Cloud Worker API Connection (for multi-device D1 sync) */}
+      <section className="glass-card space-y-4">
+        <div className="flex items-center justify-between border-b border-gray-100 dark:border-cyan-900/30 pb-2">
+          <h3 className="text-lg font-bold text-gray-900 dark:text-white flex items-center gap-2">
+            <Link2 className="w-5 h-5 text-primary" /> Cloud Database Endpoint (Worker URL)
+          </h3>
+        </div>
+        <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300">
+          When running from your deployed Cloudflare Workers domain, leave this blank to connect automatically. If opening a preview link on a phone or external browser, paste your deployed Worker URL (<span className="font-mono">https://...workers.dev</span>) below to sync live with D1.
+        </p>
+        <div className="flex flex-col sm:flex-row gap-2">
+          <input
+            type="url"
+            value={cloudWorkerUrl}
+            onChange={(e) => setCloudWorkerUrl(e.target.value)}
+            placeholder="https://comfort-school-manager.your-name.workers.dev"
+            className="input-field flex-1 text-sm"
+          />
+          <button
+            type="button"
+            disabled={cloudChecking}
+            onClick={async () => {
+              setCloudChecking(true);
+              setCloudCheckMsg('');
+              try {
+                const saved = setCloudApiBaseUrl(cloudWorkerUrl);
+                setCloudWorkerUrl(saved);
+                const health = await getApiHealthStatus();
+                if (health.ok) {
+                  await syncPendingQueue();
+                  setCloudCheckMsg('Connected to Cloudflare Worker & D1 database.');
+                } else {
+                  setCloudCheckMsg(health.detail || 'Worker API not reachable at this URL.');
+                }
+              } finally {
+                setCloudChecking(false);
+              }
+            }}
+            className="px-4 py-2 rounded-xl bg-primary text-white text-sm font-bold hover:opacity-95 disabled:opacity-60 cursor-pointer shrink-0"
+          >
+            {cloudChecking ? 'Testing...' : 'Save & Test Connection'}
+          </button>
+        </div>
+        {cloudCheckMsg && (
+          <p className="text-xs font-bold text-primary dark:text-cyan-300">{cloudCheckMsg}</p>
         )}
       </section>
 

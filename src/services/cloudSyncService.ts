@@ -1,6 +1,6 @@
 import { db, autoLinkStudentAccounts, getCurrentSession, applyTheme } from '../db';
 import type { School, UserAccount } from '../types';
-import { apiFetch, canCallCloudApi, getApiHealthStatus } from './apiClient';
+import { apiFetch, canCallCloudApi, getApiHealthStatus, resolveApiUrl } from './apiClient';
 import { enqueueSyncAction, refreshPendingCount, setSyncStatusPatch } from './syncService';
 import { syncAssignmentsDelta } from './assignmentSyncService';
 
@@ -529,6 +529,7 @@ async function reconcileRestrictedLocalCache(
 export interface PullCloudTruthResult {
   online: boolean;
   offline?: boolean;
+  noBackend?: boolean;
   updatedCount: number;
   syncedAt: string;
   fullRefresh: boolean;
@@ -578,6 +579,7 @@ export async function pullCloudTruth(options?: {
       return {
         online: false,
         offline: true,
+        noBackend: !!health.noBackend,
         updatedCount: 0,
         syncedAt,
         fullRefresh: false,
@@ -599,7 +601,7 @@ export async function pullCloudTruth(options?: {
       updatedCount: 0,
       syncedAt,
       fullRefresh: false,
-      authRequired: !!session && session.authMode === 'online',
+      authRequired: !!session,
     };
   }
 
@@ -840,7 +842,7 @@ export function startCloudRealtimeStream(
   stopCloudRealtimeStream();
 
   let stopped = false;
-  const url = `/api/sync/stream?schoolId=${encodeURIComponent(schoolId)}`;
+  const url = resolveApiUrl(`/api/sync/stream?schoolId=${encodeURIComponent(schoolId)}`);
 
   try {
     const es = new EventSource(url, { withCredentials: true });

@@ -11,6 +11,7 @@ import {
   EyeOff,
   GraduationCap,
   KeyRound,
+  Link2,
   LogIn,
   Moon,
   ShieldCheck,
@@ -20,7 +21,14 @@ import {
 import { db, setCurrentSession } from '../db';
 import type { School, SchoolLevel, SchoolOwnership, UserAccount, UserSession } from '../types';
 import LegalModal, { type LegalDocType } from '../components/LegalModal';
-import { apiFetch, checkApiHealth, getOnlineToken, setOnlineToken } from '../services/apiClient';
+import {
+  apiFetch,
+  getApiHealthStatus,
+  getCloudApiBaseUrl,
+  getOnlineToken,
+  setCloudApiBaseUrl,
+  setOnlineToken,
+} from '../services/apiClient';
 import {
   cacheSchoolFromServer,
   cacheUserFromServer,
@@ -89,20 +97,44 @@ export default function AuthPage({
 }: AuthPageProps) {
   const [mode, setMode] = useState<'signin' | 'register'>(initialMode);
   const schools = useLiveQuery(() => db.schools.toArray()) || [];
-  const [connectionState, setConnectionState] = useState<'checking' | 'online' | 'offline'>('checking');
+  const [connectionState, setConnectionState] = useState<'checking' | 'online' | 'no-backend' | 'offline'>('checking');
+  const [showWorkerLinkInput, setShowWorkerLinkInput] = useState(false);
+  const [workerUrlInput, setWorkerUrlInput] = useState(() => getCloudApiBaseUrl());
+
+  const probeConnection = () => {
+    return getApiHealthStatus().then((health) => {
+      if (health.ok) {
+        setConnectionState('online');
+        void syncPendingQueue();
+      } else if (health.noBackend) {
+        setConnectionState('no-backend');
+      } else if (health.offline) {
+        setConnectionState('offline');
+      } else {
+        setConnectionState('online');
+      }
+    });
+  };
 
   useEffect(() => {
     let active = true;
     const probe = () => {
-      void checkApiHealth().then((up) => {
+      void getApiHealthStatus().then((health) => {
         if (!active) return;
-        setConnectionState(up ? 'online' : 'offline');
-        if (up) {
+        if (health.ok) {
+          setConnectionState('online');
           void syncPendingQueue();
+        } else if (health.noBackend) {
+          setConnectionState('no-backend');
+        } else if (health.offline) {
+          setConnectionState('offline');
+        } else {
+          setConnectionState('online');
         }
       });
     };
     probe();
+    const timer = setInterval(probe, 5000);
     const onFocus = () => probe();
     const onOnline = () => probe();
     const onOffline = () => setConnectionState('offline');
@@ -115,6 +147,7 @@ export default function AuthPage({
     document.addEventListener('visibilitychange', onVis);
     return () => {
       active = false;
+      clearInterval(timer);
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
       window.removeEventListener('focus', onFocus);
@@ -265,7 +298,7 @@ export default function AuthPage({
       }
 
       // 2. Offline fallback: verify locally against IndexedDB (supports PBKDF2 & legacy local accounts)
-      setConnectionState('offline');
+      setConnectionState(apiRes.noBackend ? 'no-backend' : 'offline');
       const users = await db.users.toArray();
       const user = users.find(
         (u) =>
@@ -493,7 +526,7 @@ export default function AuthPage({
       }
 
       // 2. Offline fallback: save in IndexedDB with PBKDF2 hash and queue automatic D1 sync
-      setConnectionState('offline');
+      setConnectionState(apiRes.noBackend ? 'no-backend' : 'offline');
       let schoolId = baseSlug;
       const existing = await db.schools.get(schoolId);
       if (existing) {
@@ -621,17 +654,53 @@ export default function AuthPage({
       <main className="flex-1 w-full max-w-5xl mx-auto px-4 sm:px-6 py-8 sm:py-12">
         {/* Live Connection Indicator */}
         {connectionState !== 'checking' && (
-          <div className="max-w-xl mx-auto mb-3 flex items-center justify-center">
+          <div className="max-w-xl mx-auto mb-3 flex flex-col items-center justify-center gap-2">
             {connectionState === 'online' ? (
               <span className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-700 dark:text-emerald-400">
                 <Cloud className="w-3.5 h-3.5" />
                 Connected — verifying directly with Cloudflare D1
               </span>
+            ) : connectionState === 'no-backend' ? (
+              <div className="flex flex-wrap items-center justify-center gap-2 text-center">
+                <span className="inline-flex items-center gap-1.5 text-xs font-bold text-sky-700 dark:text-sky-300">
+                  <Link2 className="w-3.5 h-3.5" />
+                  Internet active — preview URL has no Worker API attached
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowWorkerLinkInput((v) => !v)}
+                  className="text-xs font-extrabold underline text-primary cursor-pointer"
+                >
+                  {showWorkerLinkInput ? 'Hide' : 'Link Worker URL'}
+                </button>
+              </div>
             ) : (
               <span className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-700 dark:text-amber-300">
                 <CloudOff className="w-3.5 h-3.5" />
                 Offline — will try live connection first, then use saved local cache
               </span>
+            )}
+            {showWorkerLinkInput && (
+              <div className="w-full flex gap-2 items-center p-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                <input
+                  type="url"
+                  value={workerUrlInput}
+                  onChange={(e) => setWorkerUrlInput(e.target.value)}
+                  placeholder="https://comfort-school-manager.your-name.workers.dev"
+                  className="input-field text-xs py-1.5 flex-1"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const saved = setCloudApiBaseUrl(workerUrlInput);
+                    setWorkerUrlInput(saved);
+                    void probeConnection();
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-primary text-white text-xs font-bold cursor-pointer shrink-0"
+                >
+                  Connect
+                </button>
+              </div>
             )}
           </div>
         )}
