@@ -31,6 +31,8 @@ import StudentIDCard from '../components/StudentIDCard';
 import { apiFetch, ensureCloudSession } from '../services/apiClient';
 import { flushPendingCloudMutations, pullCloudTruth } from '../services/cloudSyncService';
 import { hashSecret } from '../utils/authCrypto';
+import { dedupeStudents } from '../utils/studentStats';
+import { computeStudentFeeStatus, getStudentLedgerFees } from '../utils/grading';
 
 const ALLOWED_ADMIN_ROLES = new Set<UserRole>(['TenantAdmin', 'HeadTeacher', 'PlatformOwner']);
 
@@ -327,15 +329,16 @@ export default function Students() {
   const students = useLiveQuery(
     async () => {
       const target = activeSchoolId.toLowerCase();
-      const all = (await db.students.reverse().toArray()).filter(
+      const raw = (await db.students.reverse().toArray()).filter(
         (s) => !s.schoolId || s.schoolId.toLowerCase() === target
       );
+      const all = dedupeStudents(raw);
       if (!searchQuery) return all;
       const lowerQ = searchQuery.toLowerCase();
       return all.filter(
         (s) =>
           s.fullName.toLowerCase().includes(lowerQ) ||
-          s.nationalId.toLowerCase().includes(lowerQ) ||
+          (s.nationalId || '').toLowerCase().includes(lowerQ) ||
           (s.username || '').toLowerCase().includes(lowerQ)
       );
     },
@@ -350,6 +353,20 @@ export default function Students() {
     },
     [activeSchoolId]
   ) || [];
+
+  const allSchoolFees = useLiveQuery(
+    async () => {
+      const target = activeSchoolId.toLowerCase();
+      const all = await db.fees.toArray();
+      return all.filter((f) => (!f.schoolId || f.schoolId.toLowerCase() === target) && f.reversalStatus !== 'Reversed');
+    },
+    [activeSchoolId]
+  ) || [];
+
+  const schoolRecord = useLiveQuery(
+    async () => db.schools.get(activeSchoolId),
+    [activeSchoolId]
+  );
 
   const allSchoolUsers = useLiveQuery(
     async () => {
@@ -816,6 +833,7 @@ export default function Students() {
                     <th className="py-3 px-4 font-semibold">Name</th>
                     <th className="py-3 px-4 font-semibold">Student ID</th>
                     <th className="py-3 px-4 font-semibold">Class</th>
+                    <th className="py-3 px-4 font-semibold">Fees</th>
                     <th className="py-3 px-4 font-semibold">Portal Login</th>
                     <th className="py-3 px-4 font-semibold text-right">Actions</th>
                   </tr>
@@ -823,7 +841,7 @@ export default function Students() {
                 <tbody className="divide-y divide-gray-100 dark:divide-cyan-900/10 text-sm">
                   {students?.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="py-16 text-center">
+                      <td colSpan={7} className="py-16 text-center">
                         <UserX className="w-16 h-16 mx-auto text-gray-300 dark:text-gray-600 mb-4" strokeWidth={1} />
                         <h3 className="text-gray-900 dark:text-gray-200 font-bold text-lg mb-1">No students registered</h3>
                         <p className="text-gray-500 dark:text-gray-400 text-sm max-w-sm mx-auto mb-4">You haven't added any students yet. Register your first student or use the CSV bulk importer in the Settings view.</p>
@@ -868,6 +886,29 @@ export default function Students() {
                           }`}>
                             {clsName}
                           </span>
+                        </td>
+                        <td className="py-3 px-4">
+                          {(() => {
+                            const stFees = getStudentLedgerFees(student, allSchoolFees);
+                            const stClass = student.schoolData?.classId
+                              ? classes.find((c) => c.id === student.schoolData?.classId)
+                              : undefined;
+                            const expected = stClass?.feeAmount ?? schoolRecord?.standardFeeAmount ?? 0;
+                            const feeStatus = computeStudentFeeStatus(stFees, expected);
+                            return (
+                              <span
+                                className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-bold ${
+                                  feeStatus === 'Paid'
+                                    ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300'
+                                    : feeStatus === 'Part Paid'
+                                      ? 'bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300'
+                                      : 'bg-rose-100 text-rose-800 dark:bg-rose-500/20 dark:text-rose-300'
+                                }`}
+                              >
+                                {feeStatus}
+                              </span>
+                            );
+                          })()}
                         </td>
                         <td className="py-3 px-4" onClick={e => e.stopPropagation()}>
                           {linkedUser ? (

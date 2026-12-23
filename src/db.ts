@@ -516,6 +516,9 @@ export async function autoLinkStudentAccounts(schoolId?: string): Promise<number
       if (s.id !== undefined) studentById.set(s.id, s);
     });
 
+    const normText = (v?: string) => (v || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    const normCompact = (v?: string) => (v || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+
     const isUpperSixClassName = (name: string) => {
       const n = (name || '').toLowerCase();
       return (
@@ -528,7 +531,6 @@ export async function autoLinkStudentAccounts(schoolId?: string): Promise<number
     const sameSchool = (a?: string, b?: string) =>
       !a || !b || a.trim().toLowerCase() === b.trim().toLowerCase();
 
-    // Track already validly claimed student IDs across Student-role users
     const claimedStudentIds = new Set<number>();
     const studentUsers = allUsers.filter(
       (u) => u.role === 'Student' && sameSchool(u.schoolId, schoolId)
@@ -553,7 +555,7 @@ export async function autoLinkStudentAccounts(schoolId?: string): Promise<number
       }
     }
 
-    // Second pass: auto-link Student users that have no valid linked student
+    // Second pass: auto-link unlinked Student users to existing enrolled records, or auto-enroll them if brand new
     for (const user of studentUsers) {
       const validIds = (user.linkedStudentIds || []).filter((id) => studentById.has(id));
       if (validIds.length > 0) continue;
@@ -562,28 +564,39 @@ export async function autoLinkStudentAccounts(schoolId?: string): Promise<number
       const schoolStudents = allStudents.filter(
         (s) => s.id !== undefined && sameSchool(s.schoolId, userSchoolId)
       );
-      if (schoolStudents.length === 0) continue;
-
       const unlinkedStudents = schoolStudents.filter(
         (s) => !claimedStudentIds.has(s.id!) && (!s.userId || s.userId === user.id)
       );
-      if (unlinkedStudents.length === 0) continue;
 
       let matched: Student | undefined;
+      const targetUserId = user.id;
+      const targetCompact = normCompact(user.username);
+      const targetName = normText(user.fullName);
 
-      // 1. Exact name match
-      const targetName = (user.fullName || '').trim().toLowerCase();
-      if (targetName) {
-        matched = unlinkedStudents.find((s) => s.fullName.trim().toLowerCase() === targetName);
+      // 1. Explicit userId match
+      matched = schoolStudents.find((s) => s.userId && s.userId === targetUserId);
+
+      // 2. Exact / compact username or nationalId match
+      if (!matched && targetCompact) {
+        matched = unlinkedStudents.find(
+          (s) =>
+            normCompact(s.username) === targetCompact ||
+            normCompact(s.nationalId) === targetCompact
+        );
       }
 
-      // 2. If only 1 student exists in the school, link them directly
+      // 3. Normalized full name match
+      if (!matched && targetName) {
+        matched = unlinkedStudents.find((s) => normText(s.fullName) === targetName);
+      }
+
+      // 4. Sole student in school fallback
       if (!matched && schoolStudents.length === 1 && unlinkedStudents.length === 1) {
         matched = unlinkedStudents[0];
       }
 
-      // 3. If there is exactly 1 unlinked student assigned to Upper Six, link them
-      if (!matched) {
+      // 5. Sole unlinked Upper Six student fallback
+      if (!matched && unlinkedStudents.length > 0) {
         const upperSixCandidates = unlinkedStudents.filter((s) => {
           const cls = s.schoolData?.classId ? classById.get(s.schoolData.classId) : undefined;
           return cls ? isUpperSixClassName(cls.name) : false;
@@ -614,6 +627,47 @@ export async function autoLinkStudentAccounts(schoolId?: string): Promise<number
             action: 'STUDENT_ACCOUNT_LINKED',
             details: `Automatically linked student "${matched!.fullName}" (${matched!.nationalId}) with Student user "@${user.username}".`,
           });
+        });
+        linkedCount += 1;
+      } else {
+        // Brand-new Student Auth user with no enrolled record yet -> auto-enroll once so they appear in Students list & stats
+        let maxNum = 0;
+        for (const s of allStudents) {
+          const m = s.nationalId?.match(/^STU-(\d+)$/i);
+          if (m) {
+            const n = parseInt(m[1], 10);
+            if (n > maxNum) maxNum = n;
+          }
+        }
+        const now = new Date().toISOString();
+        const generatedCode = `STU-${String(maxNum + 1).padStart(5, '0')}`;
+        const newStudent: Student = {
+          schoolId: userSchoolId,
+          userId: user.id,
+          username: user.username,
+          fullName: (user.fullName || user.username).trim(),
+          dob: '',
+          gender: 'Other',
+          nationalId: generatedCode,
+          physicalAddress: '',
+          guardianData: [],
+          schoolData: { assignedSubjects: [] },
+          createdAt: now,
+          updatedAt: now,
+        };
+        const createdId = await db.students.add(newStudent);
+        const stored: Student = { ...newStudent, id: createdId };
+        allStudents.push(stored);
+        studentById.set(createdId, stored);
+        claimedStudentIds.add(createdId);
+        await db.users.update(user.id, { linkedStudentIds: [createdId] });
+        await db.auditLogs.add({
+          timestamp: now,
+          actorId: 'system',
+          actorName: 'System Auto-Enroll',
+          schoolId: userSchoolId,
+          action: 'STUDENT_AUTO_ENROLLED',
+          details: `Auto-created student record "${newStudent.fullName}" (${generatedCode}) from Student login "@${user.username}".`,
         });
         linkedCount += 1;
       }

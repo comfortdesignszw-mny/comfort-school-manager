@@ -19,6 +19,7 @@ import {
 import { apiFetch, canCallCloudApi, ensureCloudSession } from '../services/apiClient';
 import { subscribeCloudDataUpdated } from '../services/cloudSyncService';
 import { cacheSchoolFromServer, cacheUserFromServer, getSyncStatus, subscribeSyncStatus, type SyncStatusState } from '../services/syncService';
+import { countUnifiedStudents } from '../utils/studentStats';
 
 interface PlatformStatsPayload {
   totals: {
@@ -247,7 +248,7 @@ export default function SuperAdminPortal() {
   const displayTotals = {
     schools: platformStats?.totals.schools ?? schools.length,
     pendingSchools: platformStats?.totals.pendingSchools ?? schools.filter((s) => s.status === 'Pending').length,
-    students: platformStats?.totals.students ?? allStudents.length,
+    students: platformStats?.totals.students ?? countUnifiedStudents(allStudents, allUsers),
     classes: platformStats?.totals.classes ?? allClasses.length,
     staff: platformStats?.totals.staff ?? allStaff.length,
     users: platformStats?.totals.users ?? allUsers.length,

@@ -96,7 +96,6 @@ export default function Sidebar({
       { id: 'school-ai', label: 'Quick Answers', icon: MessageSquareText },
       { id: 'school-website', label: 'School Website', icon: Globe },
       { id: 'notices', label: 'Noticeboard', icon: ClipboardList },
-      { id: 'sync-centre', label: 'Sync Centre', icon: RefreshCw },
       { id: 'settings', label: 'Settings', icon: SettingsIcon },
     ];
   } else if (isParent) {
@@ -104,7 +103,6 @@ export default function Sidebar({
       { id: 'parent-portal', label: 'Parent Portal', icon: Users },
       { id: 'school-website', label: 'School Website', icon: Globe },
       { id: 'notices', label: 'Noticeboard', icon: ClipboardList },
-      { id: 'sync-centre', label: 'Sync Centre', icon: RefreshCw },
       { id: 'settings', label: 'Settings', icon: SettingsIcon },
     ];
   } else if (isTeacher) {

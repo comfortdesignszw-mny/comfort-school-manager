@@ -23,7 +23,8 @@ import {
   Eye,
 } from 'lucide-react';
 import { downloadPDF } from '../utils/pdf';
-import { computeStudentFeeStatus } from '../utils/grading';
+import { computeStudentFeeStatus, getStudentLedgerFees } from '../utils/grading';
+import { flushPendingCloudMutations } from '../services/cloudSyncService';
 import Tooltip from '../components/Tooltip';
 import html2pdf from 'html2pdf.js';
 import {
@@ -687,6 +688,7 @@ export default function Fees() {
       return;
     }
     await db.fees.bulkDelete(selectedIds);
+    void flushPendingCloudMutations();
     await logAudit('FEE_BATCH_DELETED', `Deleted ${selectedIds.length} fee ledger record(s).`);
     showToast('success', `Deleted ${selectedIds.length} selected record(s).`);
     deactivateSelectMode();
@@ -724,6 +726,7 @@ export default function Fees() {
     for (const id of selectedIds) {
       await db.fees.update(id, updateObj);
     }
+    void flushPendingCloudMutations();
     await logAudit('FEE_BATCH_UPDATED', `Batch updated ${selectedIds.length} fee ledger record(s).`);
     showToast('success', `Updated ${selectedIds.length} fee record(s).`);
     deactivateSelectMode();
@@ -883,6 +886,7 @@ export default function Fees() {
     };
 
     await db.fees.update(markingTx.id, updatedFields);
+    void flushPendingCloudMutations();
     await logAudit(
       'FEE_MARKED_PAID',
       `Marked receipt ${quickReceiptNo.trim()} (${branding.currency} ${amt.toFixed(2)} - ${newStatus}) for ${markingTx.studentName}.`
@@ -909,6 +913,7 @@ export default function Fees() {
       reversalRequestedBy: session?.fullName || 'Bursar',
       reversalRequestedAt: nowIso,
     });
+    void flushPendingCloudMutations();
     await logAudit(
       'FEE_REVERSAL_REQUESTED',
       `Requested reversal for ${reversalTarget.studentName} (${reversalTarget.receiptNumber || 'No receipt'}, ${branding.currency} ${reversalTarget.amount.toFixed(2)}). Reason: ${reversalReason.trim()}`
@@ -926,6 +931,7 @@ export default function Fees() {
       reversalApprovedBy: session?.fullName || 'Administrator',
       reversalApprovedAt: nowIso,
     });
+    void flushPendingCloudMutations();
     await logAudit(
       'FEE_REVERSAL_APPROVED',
       `Approved reversal of ${branding.currency} ${fee.amount.toFixed(2)} for ${fee.studentName} (Receipt: ${fee.receiptNumber || 'N/A'}).`
@@ -938,6 +944,7 @@ export default function Fees() {
     await db.fees.update(fee.id, {
       reversalStatus: 'None',
     });
+    void flushPendingCloudMutations();
     await logAudit(
       'FEE_REVERSAL_REJECTED',
       `Rejected reversal request for ${fee.studentName} (Receipt: ${fee.receiptNumber || 'N/A'}).`
@@ -948,6 +955,7 @@ export default function Fees() {
   const handleConfirmAdminDelete = async () => {
     if (!isAdmin || !deleteTarget?.id) return;
     await db.fees.delete(deleteTarget.id);
+    void flushPendingCloudMutations();
     await logAudit(
       'FEE_DELETED',
       `Deleted fee record for ${deleteTarget.studentName} (${branding.currency} ${deleteTarget.amount.toFixed(2)}, Receipt: ${deleteTarget.receiptNumber || 'N/A'}).`
@@ -1102,7 +1110,7 @@ export default function Fees() {
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
               {teacherStudents.map((st) => {
-                const stFees = allSchoolFees.filter((f) => f.studentId === st.id);
+                const stFees = getStudentLedgerFees(st, allSchoolFees);
                 const cls = allClasses.find((c) => c.id === st.schoolData?.classId);
                 const expected = cls?.feeAmount ?? branding.standardFeeAmount;
                 const status = computeStudentFeeStatus(stFees, expected);
@@ -1942,6 +1950,7 @@ function FeeModal({
     };
 
     const newId = await db.fees.add(record);
+    void flushPendingCloudMutations();
     await db.auditLogs.add({
       timestamp: nowIso,
       actorId: recordedById,
@@ -2143,6 +2152,7 @@ function IndividualEditModal({
       amount: numAmt,
       status: finalStatus,
     });
+    void flushPendingCloudMutations();
     await db.auditLogs.add({
       timestamp: new Date().toISOString(),
       actorId,

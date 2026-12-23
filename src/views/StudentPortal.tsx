@@ -13,7 +13,6 @@ import {
   CheckCircle2,
   X,
   MessageSquare,
-  RefreshCw,
   Lock,
   Wifi,
   WifiOff,
@@ -26,6 +25,7 @@ import {
   downloadAttachment,
   formatFileSize,
   computeStudentFeeStatus,
+  getStudentLedgerFees,
 } from '../utils/grading';
 import {
   generateSyncId,
@@ -121,9 +121,11 @@ export default function StudentPortal() {
   );
 
   const fees = useLiveQuery(async () => {
-    if (!student?.id) return [];
-    return db.fees.where('studentId').equals(student.id).toArray();
-  }, [student?.id]) || [];
+    if (!student) return [];
+    const allFees = await db.fees.toArray();
+    const scoped = allFees.filter((f) => !f.schoolId || f.schoolId === activeSchoolId);
+    return getStudentLedgerFees(student, scoped);
+  }, [student?.id, student?.fullName, student?.schoolId, activeSchoolId]) || [];
 
   const attendanceRecords = useLiveQuery(async () => {
     if (!student?.id) return [];
@@ -278,23 +280,6 @@ export default function StudentPortal() {
     return stop;
   }, [activeSchoolId, student?.schoolData?.classId, student?.id]);
 
-  const handleManualRefresh = async () => {
-    setSyncStatus((prev) => ({ ...prev, syncing: true, error: undefined }));
-    const res = await pullCloudTruth({
-      schoolId: activeSchoolId,
-      forceFull: true,
-    });
-    setSyncStatus({
-      online: res.online,
-      offline: res.offline,
-      noBackend: res.noBackend,
-      syncing: false,
-      lastSyncedAt: res.syncedAt,
-      error: res.error,
-      authRequired: res.authRequired,
-    });
-  };
-
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     setUploadError('');
     const files: File[] = e.target.files ? Array.from(e.target.files) : [];
@@ -416,19 +401,8 @@ export default function StudentPortal() {
                   ? 'No network connection detected right now. Your device is retrying automatically every 20 seconds.'
                   : syncStatus.error
                     ? `Cloud sync notice: ${syncStatus.error}`
-                    : 'No student profile matched this account on the cloud database yet. Ensure your School Administrator has linked your login credentials in the Students section, then tap Sync Now.'}
+                    : 'No student profile matched this account on the cloud database yet. Your portal updates automatically as soon as your School Administrator links or confirms your profile.'}
         </p>
-        <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
-          <button
-            type="button"
-            onClick={() => void handleManualRefresh()}
-            disabled={syncStatus.syncing}
-            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-primary text-white text-sm font-extrabold cursor-pointer disabled:opacity-60"
-          >
-            <RefreshCw className={`w-4 h-4 ${syncStatus.syncing ? 'animate-spin' : ''}`} />
-            {syncStatus.syncing ? 'Syncing...' : 'Sync Now from Cloud'}
-          </button>
-        </div>
       </div>
     );
   }
@@ -534,14 +508,38 @@ export default function StudentPortal() {
         </div>
 
         <div className="bg-white dark:bg-slate-900 border border-gray-200 dark:border-cyan-900/30 p-6 rounded-2xl shadow-sm text-center">
-          <div className="w-14 h-14 bg-amber-50 dark:bg-amber-500/10 text-amber-600 rounded-2xl mx-auto flex items-center justify-center mb-3">
+          <div className={`w-14 h-14 rounded-2xl mx-auto flex items-center justify-center mb-3 ${
+            feeStatus === 'Paid'
+              ? 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600'
+              : feeStatus === 'Part Paid'
+                ? 'bg-amber-50 dark:bg-amber-500/10 text-amber-600'
+                : 'bg-rose-50 dark:bg-rose-500/10 text-rose-600'
+          }`}>
             <DollarSign className="w-7 h-7" />
           </div>
           <span className="text-xs text-gray-400 uppercase font-bold block">Fee Status</span>
-          <span className="text-2xl font-black text-gray-900 dark:text-white mt-1 block">{feeStatus}</span>
+          <span className={`text-2xl font-black mt-1 block ${
+            feeStatus === 'Paid'
+              ? 'text-emerald-600 dark:text-emerald-400'
+              : feeStatus === 'Part Paid'
+                ? 'text-amber-600 dark:text-amber-400'
+                : 'text-gray-900 dark:text-white'
+          }`}>{feeStatus}</span>
           <span className="text-xs text-slate-500 mt-1 block">
             {currency} {totalFeePaid.toFixed(0)} paid / {currency} {expectedFee.toFixed(0)}
           </span>
+          {(() => {
+            const latestPaid = fees
+              .filter((f) => f.reversalStatus !== 'Reversed' && (f.status === 'Paid' || f.status === 'Partial'))
+              .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))[0];
+            if (!latestPaid) return null;
+            return (
+              <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 mt-1.5 block">
+                {latestPaid.termOrMonth ? `${latestPaid.termOrMonth} — ` : ''}
+                {latestPaid.receiptNumber ? `Receipt #${latestPaid.receiptNumber}` : 'Cleared in Ledger'}
+              </span>
+            );
+          })()}
         </div>
       </div>
 
@@ -673,15 +671,6 @@ export default function StudentPortal() {
                       ? 'D1 Live'
                       : 'Offline Cache'}
             </span>
-            <button
-              type="button"
-              onClick={() => void handleManualRefresh()}
-              disabled={syncStatus.syncing}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 hover:border-primary cursor-pointer disabled:opacity-60"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${syncStatus.syncing ? 'animate-spin' : ''}`} />
-              Refresh
-            </button>
           </div>
         </div>
 

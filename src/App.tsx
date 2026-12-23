@@ -63,7 +63,6 @@ const STUDENT_ALLOWED_VIEWS = new Set<ViewType>([
   'school-ai',
   'school-website',
   'notices',
-  'sync-centre',
   'settings',
 ]);
 
@@ -71,7 +70,6 @@ const PARENT_ALLOWED_VIEWS = new Set<ViewType>([
   'parent-portal',
   'school-website',
   'notices',
-  'sync-centre',
   'settings',
 ]);
 
@@ -681,6 +679,12 @@ export default function App() {
 
   const isStudent = session.role === 'Student';
   const isParent = session.role === 'Parent';
+  const canUseSyncCentre =
+    session.role === 'PlatformOwner' ||
+    session.role === 'TenantAdmin' ||
+    session.role === 'HeadTeacher' ||
+    session.role === 'Teacher' ||
+    session.role === 'Bursar';
   const defaultView = getDefaultViewForRole(session.role);
   const effectiveView: ViewType = isViewAllowedForRole(currentView, session.role)
     ? currentView
@@ -821,78 +825,80 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2 sm:gap-3">
-            <button
-              type="button"
-              onClick={handleManualSyncRefresh}
-              disabled={syncStatus.state === 'syncing'}
-              title={
-                syncStatus.state === 'syncing'
-                  ? 'Syncing with cloud database...'
-                  : syncStatus.authRequired
-                    ? 'Online session verification needed — tap to sign in and connect to live D1 sync'
-                    : syncStatus.lastError
-                      ? `${syncStatus.lastError} — tap to retry`
-                      : syncStatus.noBackend
-                        ? 'Internet active, but this preview URL has no Cloudflare Worker API attached — tap to configure Worker URL'
+            {canUseSyncCentre && (
+              <button
+                type="button"
+                onClick={handleManualSyncRefresh}
+                disabled={syncStatus.state === 'syncing'}
+                title={
+                  syncStatus.state === 'syncing'
+                    ? 'Syncing with cloud database...'
+                    : syncStatus.authRequired
+                      ? 'Online session verification needed — tap to sign in and connect to live D1 sync'
+                      : syncStatus.lastError
+                        ? `${syncStatus.lastError} — tap to retry`
+                        : syncStatus.noBackend
+                          ? 'Internet active, but this preview URL has no Cloudflare Worker API attached — tap to configure Worker URL'
+                          : syncStatus.pendingCount > 0
+                            ? `${syncStatus.pendingCount} pending change(s) queued — tap to sync now`
+                            : syncStatus.state === 'offline'
+                              ? 'Offline mode detected (showing cached data) — rechecking on focus & every 20s'
+                              : `Cloud D1 database live (20s + SSE real-time sync active)${syncStatus.lastSyncedAt ? ` — last synced ${new Date(syncStatus.lastSyncedAt).toLocaleTimeString()}` : ''} — tap to refresh now`
+                }
+                className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs font-bold border transition-colors cursor-pointer shrink-0 ${
+                  syncStatus.authRequired || !!syncStatus.lastError
+                    ? 'bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-500/30 hover:bg-rose-100'
+                    : syncStatus.noBackend
+                      ? 'bg-sky-50 dark:bg-sky-500/15 text-sky-800 dark:text-sky-300 border-sky-200 dark:border-sky-500/30 hover:bg-sky-100'
+                      : syncStatus.state === 'offline'
+                        ? 'bg-amber-50 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-500/30 hover:bg-amber-100'
                         : syncStatus.pendingCount > 0
-                          ? `${syncStatus.pendingCount} pending change(s) queued — tap to sync now`
-                          : syncStatus.state === 'offline'
-                            ? 'Offline mode detected (showing cached data) — rechecking on focus & every 20s'
-                            : `Cloud D1 database live (20s + SSE real-time sync active)${syncStatus.lastSyncedAt ? ` — last synced ${new Date(syncStatus.lastSyncedAt).toLocaleTimeString()}` : ''} — tap to refresh now`
-              }
-              className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs font-bold border transition-colors cursor-pointer shrink-0 ${
-                syncStatus.authRequired || !!syncStatus.lastError
-                  ? 'bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-500/30 hover:bg-rose-100'
-                  : syncStatus.noBackend
-                    ? 'bg-sky-50 dark:bg-sky-500/15 text-sky-800 dark:text-sky-300 border-sky-200 dark:border-sky-500/30 hover:bg-sky-100'
-                    : syncStatus.state === 'offline'
-                      ? 'bg-amber-50 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-500/30 hover:bg-amber-100'
-                      : syncStatus.pendingCount > 0
-                        ? 'bg-blue-50 dark:bg-cyan-500/15 text-blue-800 dark:text-cyan-300 border-blue-200 dark:border-cyan-500/30 hover:bg-blue-100'
-                        : 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-500/25 hover:bg-emerald-100'
-              }`}
-            >
-              {syncStatus.state === 'syncing' ? (
-                <>
-                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                  <span>Syncing...</span>
-                </>
-              ) : syncStatus.authRequired ? (
-                <>
-                  <ShieldCheck className="w-3.5 h-3.5" />
-                  <span>Verify Login</span>
-                </>
-              ) : syncStatus.lastError ? (
-                <>
-                  <AlertCircle className="w-3.5 h-3.5" />
-                  <span>Sync Error</span>
-                </>
-              ) : syncStatus.noBackend ? (
-                <>
-                  <Link2 className="w-3.5 h-3.5" />
-                  <span>Local Preview</span>
-                </>
-              ) : syncStatus.state === 'offline' ? (
-                <>
-                  <CloudOff className="w-3.5 h-3.5" />
-                  <span>{syncStatus.pendingCount > 0 ? `Offline (${syncStatus.pendingCount})` : 'Offline Cache'}</span>
-                </>
-              ) : syncStatus.pendingCount > 0 ? (
-                <>
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>{syncStatus.pendingCount} Pending</span>
-                </>
-              ) : (
-                <>
-                  <span className="relative flex h-2 w-2">
-                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
-                    <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500" />
-                  </span>
-                  <Cloud className="w-3.5 h-3.5" />
-                  <span>D1 Live</span>
-                </>
-              )}
-            </button>
+                          ? 'bg-blue-50 dark:bg-cyan-500/15 text-blue-800 dark:text-cyan-300 border-blue-200 dark:border-cyan-500/30 hover:bg-blue-100'
+                          : 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-500/25 hover:bg-emerald-100'
+                }`}
+              >
+                {syncStatus.state === 'syncing' ? (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    <span>Syncing...</span>
+                  </>
+                ) : syncStatus.authRequired ? (
+                  <>
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    <span>Verify Login</span>
+                  </>
+                ) : syncStatus.lastError ? (
+                  <>
+                    <AlertCircle className="w-3.5 h-3.5" />
+                    <span>Sync Error</span>
+                  </>
+                ) : syncStatus.noBackend ? (
+                  <>
+                    <Link2 className="w-3.5 h-3.5" />
+                    <span>Local Preview</span>
+                  </>
+                ) : syncStatus.state === 'offline' ? (
+                  <>
+                    <CloudOff className="w-3.5 h-3.5" />
+                    <span>{syncStatus.pendingCount > 0 ? `Offline (${syncStatus.pendingCount})` : 'Offline Cache'}</span>
+                  </>
+                ) : syncStatus.pendingCount > 0 ? (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>{syncStatus.pendingCount} Pending</span>
+                  </>
+                ) : (
+                  <>
+                    <span className="relative flex h-2 w-2">
+                      <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                      <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500" />
+                    </span>
+                    <Cloud className="w-3.5 h-3.5" />
+                    <span>D1 Live</span>
+                  </>
+                )}
+              </button>
+            )}
 
             {!isStudent && !isParent && (
               <div className="flex-1 max-w-sm lg:max-w-md w-full ml-auto">
@@ -938,16 +944,18 @@ export default function App() {
                   <div className="flex items-center gap-2 text-amber-900 dark:text-amber-200">
                     <WifiOff className="w-4 h-4 shrink-0 text-amber-700 dark:text-amber-400" />
                     <span className="font-bold">
-                      Offline Mode — showing cached data. Offline edits are queued in Sync Centre and will upload when reconnected.
+                      Offline Mode — showing cached data. Changes will upload automatically when reconnected.
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => navigateView('sync-centre')}
-                    className="px-2.5 py-1 rounded-lg bg-amber-600 text-white font-bold hover:bg-amber-700 cursor-pointer shrink-0"
-                  >
-                    Open Sync Centre ({syncStatus.pendingCount})
-                  </button>
+                  {canUseSyncCentre && (
+                    <button
+                      type="button"
+                      onClick={() => navigateView('sync-centre')}
+                      className="px-2.5 py-1 rounded-lg bg-amber-600 text-white font-bold hover:bg-amber-700 cursor-pointer shrink-0"
+                    >
+                      Open Sync Centre ({syncStatus.pendingCount})
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -957,13 +965,15 @@ export default function App() {
                     <ShieldCheck className="w-4 h-4 shrink-0 text-rose-600" />
                     <span className="font-bold">{syncStatus.accessRevokedWarning}</span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => navigateView('sync-centre')}
-                    className="px-2.5 py-1 rounded-lg bg-rose-600 text-white font-bold hover:bg-rose-700 cursor-pointer shrink-0"
-                  >
-                    Review Blocked Actions
-                  </button>
+                  {canUseSyncCentre && (
+                    <button
+                      type="button"
+                      onClick={() => navigateView('sync-centre')}
+                      className="px-2.5 py-1 rounded-lg bg-rose-600 text-white font-bold hover:bg-rose-700 cursor-pointer shrink-0"
+                    >
+                      Review Blocked Actions
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -978,20 +988,24 @@ export default function App() {
                     </span>
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => navigateView('sync-centre')}
-                      className="px-2.5 py-1 rounded-lg border border-rose-300 dark:border-rose-500/40 text-rose-800 dark:text-rose-200 font-bold hover:bg-rose-100 cursor-pointer"
-                    >
-                      Sync Centre
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleManualSyncRefresh}
-                      className="px-2.5 py-1 rounded-lg bg-rose-600 text-white font-bold hover:bg-rose-700 cursor-pointer"
-                    >
-                      Retry
-                    </button>
+                    {canUseSyncCentre && (
+                      <button
+                        type="button"
+                        onClick={() => navigateView('sync-centre')}
+                        className="px-2.5 py-1 rounded-lg border border-rose-300 dark:border-rose-500/40 text-rose-800 dark:text-rose-200 font-bold hover:bg-rose-100 cursor-pointer"
+                      >
+                        Sync Centre
+                      </button>
+                    )}
+                    {canUseSyncCentre && (
+                      <button
+                        type="button"
+                        onClick={handleManualSyncRefresh}
+                        className="px-2.5 py-1 rounded-lg bg-rose-600 text-white font-bold hover:bg-rose-700 cursor-pointer"
+                      >
+                        Retry
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => setSyncErrorDismissed(true)}
@@ -1333,17 +1347,19 @@ export default function App() {
               >
                 Keep Working
               </button>
-              <button
-                type="button"
-                disabled={logoutModal.busy}
-                onClick={() => {
-                  setLogoutModal(null);
-                  navigateView('sync-centre');
-                }}
-                className="px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-bold text-[#111111] dark:text-white cursor-pointer"
-              >
-                Open Sync Centre
-              </button>
+              {canUseSyncCentre && (
+                <button
+                  type="button"
+                  disabled={logoutModal.busy}
+                  onClick={() => {
+                    setLogoutModal(null);
+                    navigateView('sync-centre');
+                  }}
+                  className="px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-bold text-[#111111] dark:text-white cursor-pointer"
+                >
+                  Open Sync Centre
+                </button>
+              )}
               <button
                 type="button"
                 disabled={logoutModal.offlineBlocked || logoutModal.busy}

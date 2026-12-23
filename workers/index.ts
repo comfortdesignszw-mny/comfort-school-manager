@@ -46,6 +46,7 @@ const WEAK_PINS = new Set([
 ]);
 
 const STUDENT_LIST_ROLES = new Set([
+  "PlatformOwner",
   "TenantAdmin",
   "HeadTeacher",
   "Teacher",
@@ -1415,6 +1416,216 @@ async function resolveStudentIdentityFromCloud(
 }
 
 /**
+ * Ensure a Student-role Auth user is linked to exactly ONE student record in D1
+ * (cloud_sync_records table_name='students'). If an enrolled student matches by
+ * explicit link, userId, username, compact nationalId, or normalized fullName,
+ * link and backfill that record (never creating a duplicate). If none matches,
+ * auto-create a student record and link it so the student appears in the Students
+ * section, platform stats, and Student Portal immediately.
+ */
+async function ensureStudentRecordAndLinkInCloud(
+  db: D1Database,
+  schoolId: string,
+  params: {
+    userId: string;
+    username: string;
+    fullName: string;
+    linkedStudentIds?: number[];
+  }
+): Promise<number[]> {
+  const myUserId = String(params.userId || "").trim();
+  const myUsername = normalizeNameForMatch(params.username);
+  const myCompactUser = normalizeCompactId(params.username);
+  const myFullName = normalizeNameForMatch(params.fullName);
+  const explicitIds = new Set<number>(
+    Array.isArray(params.linkedStudentIds)
+      ? params.linkedStudentIds.map((v) => Number(v)).filter((n) => Number.isFinite(n) && n > 0)
+      : []
+  );
+
+  const studentRows = await db
+    .prepare(
+      `SELECT record_id, payload, version FROM cloud_sync_records
+       WHERE LOWER(school_id) = LOWER(?) AND table_name = 'students' AND deleted_at IS NULL`
+    )
+    .bind(schoolId)
+    .all<{ record_id: string; payload: string; version: number | null }>();
+
+  const parsed: Array<{
+    recordId: string;
+    version: number;
+    data: Record<string, unknown>;
+    numId: number;
+  }> = [];
+  let maxNumId = 0;
+
+  for (const row of studentRows.results || []) {
+    try {
+      const data = JSON.parse(row.payload) as Record<string, unknown>;
+      if (!data || typeof data !== "object") continue;
+      const numId = Number(data.id ?? row.record_id);
+      if (Number.isFinite(numId) && numId > maxNumId) maxNumId = numId;
+      parsed.push({
+        recordId: String(row.record_id),
+        version: Number(row.version ?? 1),
+        data,
+        numId: Number.isFinite(numId) && numId > 0 ? numId : 0,
+      });
+    } catch {
+      // ignore malformed payload
+    }
+  }
+
+  let matched =
+    (explicitIds.size > 0
+      ? parsed.find((s) => s.numId > 0 && explicitIds.has(s.numId))
+      : undefined) ||
+    parsed.find((s) => myUserId && String(s.data.userId || "").trim() === myUserId) ||
+    parsed.find((s) => {
+      const uid = String(s.data.userId || "").trim();
+      if (uid && uid !== myUserId) return false;
+      const uname = normalizeNameForMatch(s.data.username);
+      const compactNat = normalizeCompactId(s.data.nationalId);
+      const natId = normalizeNameForMatch(s.data.nationalId);
+      return (
+        (!!myUsername && (uname === myUsername || natId === myUsername)) ||
+        (!!myCompactUser && myCompactUser.length >= 3 && compactNat === myCompactUser)
+      );
+    }) ||
+    parsed.find((s) => {
+      const uid = String(s.data.userId || "").trim();
+      if (uid && uid !== myUserId) return false;
+      const fullName = normalizeNameForMatch(s.data.fullName);
+      return !!myFullName && fullName === myFullName;
+    });
+
+  const ts = nowIso();
+
+  if (matched) {
+    const resolvedId = matched.numId > 0 ? matched.numId : Number(matched.recordId) || 0;
+    const idsSet = new Set<number>(explicitIds);
+    if (resolvedId > 0) idsSet.add(resolvedId);
+    const idsArr = Array.from(idsSet);
+
+    const needsBackfill =
+      String(matched.data.userId || "").trim() !== myUserId ||
+      (!String(matched.data.username || "").trim() && !!params.username);
+    const needsUserUpdate =
+      explicitIds.size === 0 || (resolvedId > 0 && !explicitIds.has(resolvedId));
+
+    const stmts: D1PreparedStatement[] = [];
+    if (needsBackfill) {
+      const updatedPayload = {
+        ...matched.data,
+        userId: myUserId,
+        username: String(matched.data.username || params.username || "").trim(),
+        updatedAt: ts,
+      };
+      stmts.push(
+        db
+          .prepare(
+            `UPDATE cloud_sync_records
+             SET payload = ?, updated_at = ?, updated_by = ?, server_time = ?, version = COALESCE(version, 1) + 1
+             WHERE LOWER(school_id) = LOWER(?) AND table_name = 'students' AND record_id = ? AND deleted_at IS NULL`
+          )
+          .bind(JSON.stringify(updatedPayload), ts, myUserId, ts, schoolId, matched.recordId)
+      );
+      stmts.push(
+        appendChangeLogStmt(db, {
+          schoolId,
+          entity: "students",
+          recordId: matched.recordId,
+          operation: "upsert",
+          time: ts,
+          updatedBy: myUserId,
+        })
+      );
+    }
+    if (needsUserUpdate && idsArr.length > 0) {
+      stmts.push(
+        db
+          .prepare(
+            `UPDATE users
+             SET linked_student_ids_json = ?, updated_at = ?, version = COALESCE(version, 1) + 1
+             WHERE id = ? AND deleted_at IS NULL`
+          )
+          .bind(JSON.stringify(idsArr), ts, myUserId)
+      );
+    }
+    if (stmts.length > 0) {
+      try {
+        await db.batch(stmts);
+      } catch {
+        // non-fatal best-effort link backfill
+      }
+    }
+    return idsArr;
+  }
+
+  // No matching enrolled student exists yet — auto-create a linked Student record
+  const nextId = maxNumId > 0 ? maxNumId + 1 : 1001;
+  const recordId = String(nextId);
+  const displayName = String(params.fullName || params.username || `Student ${nextId}`).trim();
+  const newStudentPayload = {
+    id: nextId,
+    schoolId,
+    userId: myUserId,
+    username: String(params.username || "").trim(),
+    fullName: displayName,
+    nationalId: "",
+    enrollmentNo: `STU-${String(nextId).padStart(5, "0")}`,
+    gender: "Other",
+    dob: "",
+    status: "Active",
+    subjects: [],
+    guardianData: [],
+    schoolData: {
+      subjects: [],
+    },
+    autoEnrolledFromAuth: true,
+    createdAt: ts,
+    updatedAt: ts,
+  };
+  const idsArr = [nextId];
+
+  try {
+    await db.batch([
+      db
+        .prepare(
+          `INSERT INTO cloud_sync_records (school_id, table_name, record_id, payload, updated_at, deleted_at, updated_by, version, device_time, server_time)
+           VALUES (?, 'students', ?, ?, ?, NULL, ?, 1, ?, ?)
+           ON CONFLICT(school_id, table_name, record_id) DO UPDATE SET
+             payload = excluded.payload,
+             updated_at = excluded.updated_at,
+             deleted_at = NULL,
+             updated_by = excluded.updated_by,
+             server_time = excluded.server_time,
+             version = COALESCE(cloud_sync_records.version, 1) + 1`
+        )
+        .bind(schoolId, recordId, JSON.stringify(newStudentPayload), ts, myUserId, ts, ts),
+      appendChangeLogStmt(db, {
+        schoolId,
+        entity: "students",
+        recordId,
+        operation: "upsert",
+        time: ts,
+        updatedBy: myUserId,
+      }),
+      db
+        .prepare(
+          `UPDATE users
+           SET linked_student_ids_json = ?, updated_at = ?, version = COALESCE(version, 1) + 1
+           WHERE id = ? AND deleted_at IS NULL`
+        )
+        .bind(JSON.stringify(idsArr), ts, myUserId),
+    ]);
+  } catch {
+    return Array.from(explicitIds);
+  }
+  return idsArr;
+}
+
+/**
  * Resolve all Student IDs and record IDs linked strictly to an authenticated Parent user.
  */
 async function resolveParentStudentIdsFromCloud(
@@ -2155,22 +2366,13 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         const sessionCookie = buildSessionCookie(token, maxAgeSeconds, request, url);
 
         let linkedStudentIds = parseLinkedStudentIds(userRow.linked_student_ids_json);
-        if (role === "Student" && resolvedSchoolId && (!linkedStudentIds || linkedStudentIds.length === 0)) {
-          const idt = await resolveStudentIdentityFromCloud(env.DB, resolvedSchoolId, {
-            id: "",
-            user_id: userRow.id,
-            active_school_id: resolvedSchoolId,
-            role,
-            is_platform_owner: userRow.is_platform_owner,
+        if (role === "Student" && resolvedSchoolId) {
+          linkedStudentIds = await ensureStudentRecordAndLinkInCloud(env.DB, resolvedSchoolId, {
+            userId: userRow.id,
             username: userRow.username,
-            full_name: userRow.full_name,
-            linked_student_ids_json: userRow.linked_student_ids_json,
-            expires_at: new Date(expiresAt).toISOString(),
-            mfa_verified: 0,
+            fullName: userRow.full_name,
+            linkedStudentIds,
           });
-          if (idt.studentIds.size > 0) {
-            linkedStudentIds = Array.from(idt.studentIds);
-          }
         }
 
         return noStoreJson(
@@ -2223,11 +2425,13 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           return noStoreJson({ error: "Unauthorized" }, 401);
         }
         let linkedStudentIds = parseLinkedStudentIds(session.linked_student_ids_json);
-        if (session.role === "Student" && session.active_school_id && (!linkedStudentIds || linkedStudentIds.length === 0)) {
-          const idt = await resolveStudentIdentityFromCloud(env.DB, session.active_school_id, session);
-          if (idt.studentIds.size > 0) {
-            linkedStudentIds = Array.from(idt.studentIds);
-          }
+        if (session.role === "Student" && session.active_school_id) {
+          linkedStudentIds = await ensureStudentRecordAndLinkInCloud(env.DB, session.active_school_id, {
+            userId: session.user_id,
+            username: session.username,
+            fullName: session.full_name,
+            linkedStudentIds,
+          });
         }
         return noStoreJson({
           user: {
@@ -2471,16 +2675,23 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         const [schoolsRes, usersRes, syncRowsRes] = await Promise.all([
           env.DB.prepare(`SELECT id, status FROM schools WHERE deleted_at IS NULL`).all<{ id: string; status: string }>(),
           env.DB.prepare(
-            `SELECT u.id, m.school_id
+            `SELECT u.id, u.username, u.full_name, u.linked_student_ids_json, m.school_id, m.role
              FROM users u
              LEFT JOIN user_school_memberships m ON m.user_id = u.id AND m.is_active = 1 AND m.deleted_at IS NULL
              WHERE u.deleted_at IS NULL`
-          ).all<{ id: string; school_id: string | null }>(),
+          ).all<{
+            id: string;
+            username: string;
+            full_name: string;
+            linked_student_ids_json: string | null;
+            school_id: string | null;
+            role: string | null;
+          }>(),
           env.DB.prepare(
-            `SELECT school_id, table_name, payload
+            `SELECT school_id, table_name, record_id, payload
              FROM cloud_sync_records
              WHERE deleted_at IS NULL AND table_name IN ('students', 'classes', 'staff', 'fees')`
-          ).all<{ school_id: string; table_name: string; payload: string }>(),
+          ).all<{ school_id: string; table_name: string; record_id: string; payload: string }>(),
         ]);
 
         const bySchool: Record<
@@ -2501,6 +2712,10 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
 
         let totalUsers = 0;
         const seenUserIds = new Set<string>();
+        const studentUsersBySchool = new Map<
+          string,
+          Array<{ id: string; username: string; fullName: string; linkedStudentIds: number[] }>
+        >();
         for (const u of usersRes.results || []) {
           if (!seenUserIds.has(u.id)) {
             seenUserIds.add(u.id);
@@ -2508,19 +2723,69 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           }
           if (u.school_id) {
             ensureSchoolBucket(u.school_id).users += 1;
+            if (u.role === "Student") {
+              const skey = u.school_id.toLowerCase();
+              const arr = studentUsersBySchool.get(skey) || [];
+              arr.push({
+                id: u.id,
+                username: u.username,
+                fullName: u.full_name,
+                linkedStudentIds: parseLinkedStudentIds(u.linked_student_ids_json) || [],
+              });
+              studentUsersBySchool.set(skey, arr);
+            }
           }
         }
 
-        let totalStudents = 0;
         let totalClasses = 0;
         let totalStaff = 0;
         let totalFeesCollected = 0;
+        const seenStudentKeysBySchool = new Map<string, Array<{ id: string; userId: string; username: string; nationalId: string; fullName: string }>>();
 
         for (const r of syncRowsRes.results || []) {
+          const skey = r.school_id.toLowerCase();
           const bucket = ensureSchoolBucket(r.school_id);
           if (r.table_name === "students") {
-            bucket.students += 1;
-            totalStudents += 1;
+            try {
+              const s = JSON.parse(r.payload) as Record<string, unknown>;
+              const list = seenStudentKeysBySchool.get(skey) || [];
+              const entry = {
+                id: String(s.id ?? r.record_id),
+                userId: typeof s.userId === "string" ? s.userId : "",
+                username: normalizeCompactId(s.username),
+                nationalId: normalizeCompactId(s.nationalId),
+                fullName: normalizeNameForMatch(s.fullName),
+              };
+              const isDup = list.some(
+                (ex) =>
+                  (entry.id && ex.id === entry.id) ||
+                  (entry.userId && ex.userId && ex.userId === entry.userId) ||
+                  (entry.username && ex.username && ex.username === entry.username) ||
+                  (entry.nationalId && ex.nationalId && ex.nationalId === entry.nationalId) ||
+                  (entry.nationalId && ex.username && ex.username === entry.nationalId) ||
+                  (entry.username && ex.nationalId && ex.nationalId === entry.username) ||
+                  (entry.fullName && ex.fullName && ex.fullName === entry.fullName && (!entry.userId || !ex.userId || entry.userId === ex.userId))
+              );
+              if (!isDup) {
+                list.push(entry);
+                seenStudentKeysBySchool.set(skey, list);
+              } else {
+                // Backfill missing fields onto existing entry so subsequent checks match cleanly
+                const existing = list.find(
+                  (ex) =>
+                    (entry.id && ex.id === entry.id) ||
+                    (entry.userId && ex.userId && ex.userId === entry.userId) ||
+                    (entry.fullName && ex.fullName === entry.fullName)
+                );
+                if (existing) {
+                  if (!existing.userId && entry.userId) existing.userId = entry.userId;
+                  if (!existing.username && entry.username) existing.username = entry.username;
+                  if (!existing.nationalId && entry.nationalId) existing.nationalId = entry.nationalId;
+                }
+              }
+            } catch {
+              // ignore invalid JSON
+            }
           } else if (r.table_name === "classes") {
             bucket.classes += 1;
             totalClasses += 1;
@@ -2543,6 +2808,34 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
               // ignore invalid fee JSON
             }
           }
+        }
+
+        // Compute deduplicated totalStudents per school including any unlinked Student Auth accounts
+        let totalStudents = 0;
+        const allSchoolKeys = new Set<string>([
+          ...Object.keys(bySchool),
+          ...Array.from(seenStudentKeysBySchool.keys()),
+          ...Array.from(studentUsersBySchool.keys()),
+        ]);
+        for (const skey of allSchoolKeys) {
+          const list = seenStudentKeysBySchool.get(skey) || [];
+          const studentUsers = studentUsersBySchool.get(skey) || [];
+          let extra = 0;
+          for (const su of studentUsers) {
+            const uComp = normalizeCompactId(su.username);
+            const uName = normalizeNameForMatch(su.fullName);
+            const matched = list.some(
+              (ex) =>
+                (ex.userId && ex.userId === su.id) ||
+                su.linkedStudentIds.includes(Number(ex.id)) ||
+                (uComp && (ex.username === uComp || ex.nationalId === uComp)) ||
+                (uName && ex.fullName === uName)
+            );
+            if (!matched) extra += 1;
+          }
+          const count = list.length + extra;
+          ensureSchoolBucket(skey).students = count;
+          totalStudents += count;
         }
 
         return noStoreJson({
@@ -2744,6 +3037,16 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           .bind(crypto.randomUUID(), targetSchoolId, userId, role, ts, ts)
           .run();
 
+        let finalLinkedStudentIds = linkedStudentIds;
+        if (role === "Student") {
+          finalLinkedStudentIds = await ensureStudentRecordAndLinkInCloud(env.DB, targetSchoolId, {
+            userId,
+            username,
+            fullName,
+            linkedStudentIds,
+          });
+        }
+
         await writeAudit(env, {
           schoolId: targetSchoolId,
           actorId: session.user_id,
@@ -2766,7 +3069,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
               phone: body?.phone?.trim() || undefined,
               role,
               mustChangePin: true,
-              linkedStudentIds,
+              linkedStudentIds: finalLinkedStudentIds,
             },
           },
           { status: 201 }

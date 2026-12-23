@@ -4,15 +4,24 @@ import { Users, GraduationCap, BookOpen, Banknote, CheckCircle2, AlertCircle, Pe
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import DashboardCalendar from '../components/DashboardCalendar';
 import SystemHealth from '../components/SystemHealth';
+import { countUnifiedStudents, dedupeStudents } from '../utils/studentStats';
+import { computeStudentFeeStatus, getStudentLedgerFees } from '../utils/grading';
 
 export default function Dashboard() {
   const session = getCurrentSession();
   const activeSchoolId = session?.schoolId || 'comfort-academy';
 
-  const studentsList = useLiveQuery(async () => {
+  const rawStudentsList = useLiveQuery(async () => {
     const all = await db.students.toArray();
     return all.filter((s) => (s.schoolId || 'comfort-academy') === activeSchoolId);
   }, [activeSchoolId]) || [];
+  const studentUsers = useLiveQuery(async () => {
+    const all = await db.users.toArray();
+    return all.filter((u) => (u.schoolId || 'comfort-academy') === activeSchoolId && u.role === 'Student');
+  }, [activeSchoolId]) || [];
+  const schoolRecord = useLiveQuery(async () => {
+    return db.schools.get(activeSchoolId);
+  }, [activeSchoolId]);
   const classesList = useLiveQuery(async () => {
     const all = await db.classes.toArray();
     return all.filter((c) => (c.schoolId || 'comfort-academy') === activeSchoolId);
@@ -30,23 +39,32 @@ export default function Dashboard() {
     return all.filter((n) => (n.schoolId || 'comfort-academy') === activeSchoolId).slice(0, 5);
   }, [activeSchoolId]) || [];
 
-  const studentsCount = studentsList.length;
+  const studentsList = dedupeStudents(rawStudentsList);
+  const studentsCount = countUnifiedStudents(rawStudentsList, studentUsers);
   const classesCount = classesList.length;
   const staffCount = staffList.length;
 
-  const paidTransactions = fees.filter(f => f.status === 'Paid');
-  const unpaidTransactions = fees.filter(f => f.status === 'Unpaid');
+  const activeFees = fees.filter((f) => f.reversalStatus !== 'Reversed');
+  const paidTransactions = activeFees.filter((f) => f.status === 'Paid' || f.status === 'Partial');
+  const unpaidTransactions = activeFees.filter((f) => f.status === 'Unpaid');
 
-  const totalPaidSum = paidTransactions.reduce((sum, f) => sum + f.amount, 0);
-  const totalUnpaidSum = unpaidTransactions.reduce((sum, f) => sum + f.amount, 0);
+  const totalPaidSum = paidTransactions.reduce((sum, f) => sum + (f.amount || 0), 0);
+  const totalUnpaidSum = unpaidTransactions.reduce((sum, f) => sum + (f.amount || 0), 0);
 
-  // percentage paid against total students
-  const actualPaidStudentsCount = studentsList.filter(s => {
-    return fees.some(f => f.status === 'Paid' && (f.studentId === s.id || f.studentName.toLowerCase() === s.fullName.toLowerCase()));
+  const defaultExpectedFeeAmount = schoolRecord?.standardFeeAmount ?? 0;
+
+  // percentage paid against deduplicated enrolled students using unified Ledger matching
+  const actualPaidStudentsCount = studentsList.filter((s) => {
+    const studentFees = getStudentLedgerFees(s, activeFees);
+    const stClass = s.schoolData?.classId
+      ? classesList.find((c) => c.id === s.schoolData?.classId)
+      : undefined;
+    const expected = stClass?.feeAmount ?? defaultExpectedFeeAmount;
+    return computeStudentFeeStatus(studentFees, expected) === 'Paid';
   }).length;
 
   const percentagePaidCoverage = studentsCount > 0 ? Math.round((actualPaidStudentsCount / studentsCount) * 100) : 0;
-  const financialProgress = fees.length > 0 ? Math.round((paidTransactions.length / fees.length) * 100) : 0;
+  const financialProgress = activeFees.length > 0 ? Math.round((paidTransactions.length / activeFees.length) * 100) : 0;
 
   // Process data for chart
   const processChartData = () => {
@@ -54,11 +72,11 @@ export default function Dashboard() {
     const currentYear = new Date().getFullYear();
     const data = months.map(month => ({ name: month, intake: 0 }));
 
-    fees.forEach(fee => {
+    activeFees.forEach(fee => {
       const date = new Date(fee.date);
-      if (date.getFullYear() === currentYear && fee.status !== 'Unpaid') {
+      if (date.getFullYear() === currentYear && (fee.status === 'Paid' || fee.status === 'Partial')) {
         const monthIndex = date.getMonth();
-        data[monthIndex].intake += fee.amount;
+        data[monthIndex].intake += fee.amount || 0;
       }
     });
 

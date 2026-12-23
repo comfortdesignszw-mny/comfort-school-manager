@@ -26,6 +26,7 @@ import {
   computeStudentFeeStatus,
   downloadAttachment,
   formatFileSize,
+  getStudentLedgerFees,
   readFileAsAttachment,
   validateAttachmentFile,
 } from '../utils/grading';
@@ -178,10 +179,10 @@ export default function ParentPortal() {
   }, [currentChild?.schoolData?.classId]);
 
   const fees = useLiveQuery(async () => {
-    if (!currentChild?.id) return [];
-    const rows = await db.fees.where('studentId').equals(currentChild.id).toArray();
-    return rows.filter((r) => !r.schoolId || r.schoolId === activeSchoolId);
-  }, [currentChild?.id, activeSchoolId]) || [];
+    if (!currentChild) return [];
+    const rows = await db.fees.toArray();
+    return getStudentLedgerFees(currentChild, rows.filter((r) => !r.schoolId || r.schoolId === activeSchoolId));
+  }, [currentChild?.id, currentChild?.fullName, currentChild?.schoolId, activeSchoolId]) || [];
 
   const proofs = useLiveQuery(async () => {
     if (!currentChild?.id) return [];

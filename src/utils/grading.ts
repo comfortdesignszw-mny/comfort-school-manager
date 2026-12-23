@@ -194,16 +194,50 @@ export function formatOrdinal(n: number): string {
   return n + (s[(v - 20) % 10] || s[v] || s[0]);
 }
 
+/**
+ * Match all Ledger fee transactions belonging to a student by studentId OR normalized studentName
+ * (within the same school when schoolId is present), preventing mismatches after sync or manual ledger entry.
+ */
+export function getStudentLedgerFees(
+  student: Pick<Student, 'id' | 'fullName' | 'schoolId'> | null | undefined,
+  allFees: FeeTransaction[]
+): FeeTransaction[] {
+  if (!student) return [];
+  const targetSchool = (student.schoolId || '').trim().toLowerCase();
+  const targetName = (student.fullName || '').trim().toLowerCase().replace(/\s+/g, ' ');
+
+  return allFees.filter((f) => {
+    const feeSchool = (f.schoolId || '').trim().toLowerCase();
+    if (targetSchool && feeSchool && targetSchool !== feeSchool) return false;
+    if (student.id !== undefined && f.studentId === student.id) return true;
+    const feeName = (f.studentName || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    if (targetName && feeName && targetName === feeName) return true;
+    return false;
+  });
+}
+
 export function computeStudentFeeStatus(
   studentFees: FeeTransaction[],
   expectedAmount: number
 ): 'Paid' | 'Part Paid' | 'Not Paid' {
   const active = studentFees.filter((f) => f.reversalStatus !== 'Reversed');
-  const paidSum = active
-    .filter((f) => f.status === 'Paid' || f.status === 'Partial')
-    .reduce((sum, f) => sum + (f.amount || 0), 0);
+  const paidOrPartial = active.filter((f) => f.status === 'Paid' || f.status === 'Partial');
+  const paidSum = paidOrPartial.reduce((sum, f) => sum + (Number(f.amount) || 0), 0);
 
   if (paidSum <= 0) return 'Not Paid';
+
+  // If the student has an explicitly Paid ledger entry covering its own expected amount and no unpaid balance entry remains
+  const hasFullPaidEntry = active.some((f) => {
+    if (f.status !== 'Paid') return false;
+    const amt = Number(f.amount) || 0;
+    const entryExpected = Number(f.expectedAmount) || 0;
+    if (amt <= 0) return false;
+    if (entryExpected > 0 && amt >= entryExpected) return true;
+    return expectedAmount > 0 ? amt >= expectedAmount : true;
+  });
+  const hasUnpaidEntry = active.some((f) => f.status === 'Unpaid');
+
+  if (hasFullPaidEntry && !hasUnpaidEntry) return 'Paid';
   if (expectedAmount > 0 && paidSum < expectedAmount) return 'Part Paid';
   return 'Paid';
 }
