@@ -18,7 +18,6 @@ import {
 } from 'lucide-react';
 import type { Staff as StaffType, UserAccount, UserRole, Class } from '../types';
 import { apiFetch, ensureCloudSession } from '../services/apiClient';
-import { enqueueSyncAction } from '../services/syncService';
 import { hashSecret } from '../utils/authCrypto';
 
 const ALLOWED_ADMIN_ROLES = new Set<UserRole>(['TenantAdmin', 'HeadTeacher', 'PlatformOwner']);
@@ -139,18 +138,19 @@ async function createLoginForStaff(params: {
     tempPin: params.tempPin,
   };
 
-  let offlineSaved = false;
-  if (await ensureCloudSession()) {
-    const res = await apiFetch('/api/users', {
-      method: 'POST',
-      body: apiPayload,
-    });
-    if (!res.ok && !res.offline) {
-      return { ok: false, error: res.error || 'Could not create user account on the server.' };
-    }
-    offlineSaved = res.offline;
-  } else {
-    offlineSaved = true;
+  const hasCloud = await ensureCloudSession();
+  if (!hasCloud) {
+    return { ok: false, error: 'Needs internet: creating a staff login requires an active online connection.' };
+  }
+  const res = await apiFetch('/api/users', {
+    method: 'POST',
+    body: apiPayload,
+  });
+  if (res.offline) {
+    return { ok: false, error: 'Needs internet: creating a staff login requires an active online connection.' };
+  }
+  if (!res.ok) {
+    return { ok: false, error: res.error || 'Could not create user account on the server.' };
   }
 
   const hashedPin = await hashSecret(params.tempPin);
@@ -188,13 +188,9 @@ async function createLoginForStaff(params: {
       actorName: params.actorName,
       schoolId: params.schoolId,
       action: 'STAFF_LOGIN_CREATED',
-      details: `Created login "@${normalizedUsername}" (${params.role}) for staff member "${params.fullName.trim()}".${offlineSaved ? ' Queued for D1 sync.' : ' Synced to D1.'}`,
+      details: `Created login "@${normalizedUsername}" (${params.role}) for staff member "${params.fullName.trim()}". Synced to D1.`,
     });
   });
-
-  if (offlineSaved) {
-    await enqueueSyncAction('create_user', apiPayload, params.schoolId);
-  }
 
   return {
     ok: true,
@@ -205,7 +201,7 @@ async function createLoginForStaff(params: {
       role: newUser.role,
       pin: params.tempPin,
       isReset: false,
-      offlineSaved,
+      offlineSaved: false,
     },
   };
 }
@@ -283,21 +279,24 @@ export default function StaffView() {
   const handleResetPin = async (member: StaffType, user: UserAccount) => {
     if (!canManageLogins || !session) return;
     setNotice(null);
-    const newPin = generateSixDigitPin();
-    let offlineSaved = false;
+    const hasCloud = await ensureCloudSession();
+    if (!hasCloud) {
+      setNotice({ type: 'error', text: 'Needs internet: resetting a staff PIN requires an active online connection.' });
+      return;
+    }
 
-    if (await ensureCloudSession()) {
-      const res = await apiFetch(`/api/users/${encodeURIComponent(user.id)}/reset-pin`, {
-        method: 'POST',
-        body: { newPin },
-      });
-      if (!res.ok && !res.offline) {
-        setNotice({ type: 'error', text: res.error || 'Could not reset PIN on the server.' });
-        return;
-      }
-      offlineSaved = res.offline;
-    } else {
-      offlineSaved = true;
+    const newPin = generateSixDigitPin();
+    const res = await apiFetch(`/api/users/${encodeURIComponent(user.id)}/reset-pin`, {
+      method: 'POST',
+      body: { newPin },
+    });
+    if (res.offline) {
+      setNotice({ type: 'error', text: 'Needs internet: resetting a staff PIN requires an active online connection.' });
+      return;
+    }
+    if (!res.ok) {
+      setNotice({ type: 'error', text: res.error || 'Could not reset PIN on the server.' });
+      return;
     }
 
     const hashedPin = await hashSecret(newPin);
@@ -315,13 +314,9 @@ export default function StaffView() {
         actorName: session.fullName,
         schoolId: activeSchoolId,
         action: 'USER_PIN_RESET',
-        details: `Issued a new temporary 6-digit PIN for staff user "@${user.username}".${offlineSaved ? ' Queued for D1 sync.' : ''}`,
+        details: `Issued a new temporary 6-digit PIN for staff user "@${user.username}". Synced to D1.`,
       });
     });
-
-    if (offlineSaved) {
-      await enqueueSyncAction('reset_pin', { userId: user.id, newPin }, user.schoolId || activeSchoolId);
-    }
 
     setIssuedCreds({
       fullName: user.fullName,
@@ -330,7 +325,7 @@ export default function StaffView() {
       role: user.role,
       pin: newPin,
       isReset: true,
-      offlineSaved,
+      offlineSaved: false,
     });
   };
 
@@ -340,19 +335,24 @@ export default function StaffView() {
     setNotice(null);
 
     if (deleteLinkedUser && linkedUser && linkedUser.id !== session.userId && canManageLogins) {
-      let offlineSaved = false;
-      if (await ensureCloudSession()) {
-        const res = await apiFetch(`/api/users/${encodeURIComponent(linkedUser.id)}`, {
-          method: 'DELETE',
-        });
-        if (!res.ok && !res.offline && res.status !== 404) {
-          setNotice({ type: 'error', text: res.error || 'Could not remove linked login account.' });
-          setStaffToDelete(null);
-          return;
-        }
-        offlineSaved = res.offline;
-      } else {
-        offlineSaved = true;
+      const hasCloud = await ensureCloudSession();
+      if (!hasCloud) {
+        setNotice({ type: 'error', text: 'Needs internet: deleting a linked user account requires an active online connection.' });
+        setStaffToDelete(null);
+        return;
+      }
+      const res = await apiFetch(`/api/users/${encodeURIComponent(linkedUser.id)}`, {
+        method: 'DELETE',
+      });
+      if (res.offline) {
+        setNotice({ type: 'error', text: 'Needs internet: deleting a linked user account requires an active online connection.' });
+        setStaffToDelete(null);
+        return;
+      }
+      if (!res.ok && res.status !== 404) {
+        setNotice({ type: 'error', text: res.error || 'Could not remove linked login account.' });
+        setStaffToDelete(null);
+        return;
       }
 
       await db.transaction('rw', [db.staff, db.users, db.auditLogs], async () => {
@@ -367,10 +367,6 @@ export default function StaffView() {
           details: `Removed staff member "${member.fullName}" and linked login "@${linkedUser.username}".`,
         });
       });
-
-      if (offlineSaved) {
-        await enqueueSyncAction('delete_user', { userId: linkedUser.id }, linkedUser.schoolId || activeSchoolId);
-      }
     } else {
       await db.staff.delete(member.id!);
     }

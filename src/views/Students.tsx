@@ -29,7 +29,6 @@ import AttendanceTracker from './AttendanceTracker';
 import StudentIDCard from '../components/StudentIDCard';
 import { apiFetch, ensureCloudSession } from '../services/apiClient';
 import { flushPendingCloudMutations } from '../services/cloudSyncService';
-import { enqueueSyncAction } from '../services/syncService';
 import { hashSecret } from '../utils/authCrypto';
 
 const ALLOWED_ADMIN_ROLES = new Set<UserRole>(['TenantAdmin', 'HeadTeacher', 'PlatformOwner']);
@@ -126,18 +125,25 @@ async function createLoginForStudent(params: {
     linkedStudentIds: [params.studentId],
   };
 
-  let offlineSaved = false;
-  if (await ensureCloudSession()) {
-    const res = await apiFetch('/api/users', {
-      method: 'POST',
-      body: apiPayload,
-    });
-    if (!res.ok && !res.offline) {
-      return { ok: false, error: res.error || 'Could not create student user account on the server.' };
-    }
-    offlineSaved = res.offline;
-  } else {
-    offlineSaved = true;
+  const hasCloudSession = await ensureCloudSession();
+  if (!hasCloudSession) {
+    return {
+      ok: false,
+      error: 'Needs internet: creating a student user login requires an active online connection.',
+    };
+  }
+  const res = await apiFetch('/api/users', {
+    method: 'POST',
+    body: apiPayload,
+  });
+  if (res.offline) {
+    return {
+      ok: false,
+      error: 'Needs internet: creating a student user login requires an active online connection.',
+    };
+  }
+  if (!res.ok) {
+    return { ok: false, error: res.error || 'Could not create student user account on the server.' };
   }
 
   const hashedPin = await hashSecret(params.tempPin);
@@ -166,13 +172,10 @@ async function createLoginForStudent(params: {
       actorName: params.actorName,
       schoolId: params.schoolId,
       action: 'STUDENT_LOGIN_CREATED',
-      details: `Created Student login "@${normalizedUsername}" for "${params.fullName.trim()}".${offlineSaved ? ' Queued for D1 sync.' : ' Synced to D1.'}`,
+      details: `Created Student login "@${normalizedUsername}" for "${params.fullName.trim()}". Synced to D1.`,
     });
   });
 
-  if (offlineSaved) {
-    await enqueueSyncAction('create_user', apiPayload, params.schoolId);
-  }
   void flushPendingCloudMutations();
 
   return {
@@ -183,7 +186,7 @@ async function createLoginForStudent(params: {
       schoolCode: params.schoolId,
       pin: params.tempPin,
       isReset: false,
-      offlineSaved,
+      offlineSaved: false,
     },
   };
 }
@@ -253,19 +256,19 @@ async function resetPinForStudent(params: {
   actorName: string;
 }): Promise<{ ok: boolean; creds?: IssuedStudentCreds; error?: string }> {
   const newPin = generateSixDigitPin();
-  let offlineSaved = false;
-
-  if (await ensureCloudSession()) {
-    const res = await apiFetch(`/api/users/${encodeURIComponent(params.user.id)}/reset-pin`, {
-      method: 'POST',
-      body: { newPin },
-    });
-    if (!res.ok && !res.offline) {
-      return { ok: false, error: res.error || 'Could not reset student PIN on the server.' };
-    }
-    offlineSaved = res.offline;
-  } else {
-    offlineSaved = true;
+  const hasCloudSession = await ensureCloudSession();
+  if (!hasCloudSession) {
+    return { ok: false, error: 'Needs internet: resetting a student PIN requires an active online connection.' };
+  }
+  const res = await apiFetch(`/api/users/${encodeURIComponent(params.user.id)}/reset-pin`, {
+    method: 'POST',
+    body: { newPin },
+  });
+  if (res.offline) {
+    return { ok: false, error: 'Needs internet: resetting a student PIN requires an active online connection.' };
+  }
+  if (!res.ok) {
+    return { ok: false, error: res.error || 'Could not reset student PIN on the server.' };
   }
 
   const pinHash = await hashSecret(newPin);
@@ -276,12 +279,8 @@ async function resetPinForStudent(params: {
     actorName: params.actorName,
     schoolId: params.schoolId,
     action: 'STUDENT_PIN_RESET',
-    details: `Reset 6-digit PIN for student "${params.student.fullName}" (@${params.user.username}).${offlineSaved ? ' Queued for D1 sync.' : ' Synced to D1.'}`,
+    details: `Reset 6-digit PIN for student "${params.student.fullName}" (@${params.user.username}). Synced to D1.`,
   });
-
-  if (offlineSaved) {
-    await enqueueSyncAction('reset_pin', { userId: params.user.id, newPin }, params.user.schoolId || params.schoolId);
-  }
 
   return {
     ok: true,
@@ -291,7 +290,7 @@ async function resetPinForStudent(params: {
       schoolCode: params.user.schoolId || params.schoolId,
       pin: newPin,
       isReset: true,
-      offlineSaved,
+      offlineSaved: false,
     },
   };
 }
@@ -688,7 +687,7 @@ export default function Students() {
       downloadPDF(html, `${(settings.schoolName || 'School').replace(/\s+/g, '_')}_Student_Directory.pdf`);
     } catch (error) {
       console.error("Print generation crashed:", error);
-      alert("Failed to compile the student directory table. Ensure records are correct.");
+      setActionError("Failed to compile the student directory table. Ensure records are correct.");
     }
   };
 
@@ -997,16 +996,9 @@ export default function Students() {
                     onClick={() => {
                       const el = document.getElementById('preview-student-id-card');
                       if (el) {
-                        const win = window.open('', '_blank');
-                        if (win) {
-                          win.document.write('<html><head><title>Print ID Card</title>');
-                          win.document.write('<style>@media print { body { margin: 0; display: flex; justify-content: center; align-items: center; height: 100vh; } } body { display: flex; justify-content: center; padding: 20px; background: #f0f0f0; }</style>');
-                          win.document.write('</head><body>');
-                          win.document.write(el.outerHTML);
-                          win.document.write('<script>setTimeout(function() { window.print(); window.close(); }, 500);</script>');
-                          win.document.write('</body></html>');
-                          win.document.close();
-                        }
+                        const studentName = students.find(s => s.id === previewStudentId)?.fullName || 'Student';
+                        const html = `<html><head><title>${studentName} ID Card</title><style>body{margin:0;display:flex;justify-content:center;padding:24px;background:#fff;}</style></head><body>${el.outerHTML}</body></html>`;
+                        downloadPDF(html, `${studentName}_Print_ID.pdf`);
                       }
                     }}
                     className="flex items-center gap-2 px-4 py-3 bg-slate-800 text-white rounded-xl font-bold shadow hover:bg-slate-900 transition-colors"

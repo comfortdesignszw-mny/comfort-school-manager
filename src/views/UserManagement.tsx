@@ -16,9 +16,9 @@ import {
 } from 'lucide-react';
 import { db, getCurrentSession } from '../db';
 import type { UserAccount, UserRole } from '../types';
-import { apiFetch, ensureCloudSession } from '../services/apiClient';
+import { apiFetch, canCallCloudApi, ensureCloudSession } from '../services/apiClient';
 import { flushPendingCloudMutations, subscribeCloudDataUpdated } from '../services/cloudSyncService';
-import { cacheUserFromServer, enqueueSyncAction } from '../services/syncService';
+import { cacheUserFromServer, getSyncStatus, subscribeSyncStatus, type SyncStatusState } from '../services/syncService';
 import { hashSecret } from '../utils/authCrypto';
 
 const ALLOWED_MANAGER_ROLES = new Set<UserRole>(['TenantAdmin', 'HeadTeacher', 'PlatformOwner']);
@@ -110,9 +110,14 @@ export default function UserManagement() {
   const [copiedCreds, setCopiedCreds] = useState(false);
   const [syncNotice, setSyncNotice] = useState<{ type: 'info' | 'error'; text: string } | null>(null);
   const [isSaving, setIsSaving] = useState(false);
+  const [syncStatus, setSyncStatus] = useState<SyncStatusState>(() => getSyncStatus());
 
   // Delete confirmation modal
   const [userToDelete, setUserToDelete] = useState<UserAccount | null>(null);
+
+  useEffect(() => subscribeSyncStatus(setSyncStatus), []);
+
+  const isOfflineBlocked = syncStatus.state === 'offline' || !!syncStatus.noBackend || !canCallCloudApi();
 
   useEffect(() => {
     if (!canManageUsers) return;
@@ -126,14 +131,20 @@ export default function UserManagement() {
           username: string;
           fullName: string;
           role: UserRole;
+          status?: 'Active' | 'Disabled';
           mustChangePin?: boolean;
           email?: string;
           phone?: string;
+          assignedClassIds?: number[];
+          linkedStudentIds?: number[];
         }>;
       }>('/api/users');
       if (cancelled || !res.ok || !res.data?.users) return;
       for (const u of res.data.users) {
         await cacheUserFromServer(u);
+        if (u.status) {
+          await db.users.update(u.id, { status: u.status });
+        }
       }
     };
     void loadCloudUsers();
@@ -144,7 +155,7 @@ export default function UserManagement() {
       if (!document.hidden && navigator.onLine) {
         void loadCloudUsers();
       }
-    }, 2500);
+    }, 20000);
     return () => {
       cancelled = true;
       unsub();
@@ -244,32 +255,41 @@ export default function UserManagement() {
 
     setIsSaving(true);
     try {
-      let offlineSaved = false;
+      if (isOfflineBlocked || !(await ensureCloudSession())) {
+        setFormError('Needs internet: User creation must execute directly on the Cloudflare D1 server.');
+        return;
+      }
 
-      if (await ensureCloudSession()) {
-        const res = await apiFetch<{
-          user: {
-            id: string;
-            schoolId: string;
-            username: string;
-            fullName: string;
-            role: UserRole;
-            mustChangePin?: boolean;
-            email?: string;
-            phone?: string;
-          };
-        }>('/api/users', {
-          method: 'POST',
-          body: apiPayload,
+      const res = await apiFetch<{
+        user: {
+          id: string;
+          schoolId: string;
+          username: string;
+          fullName: string;
+          role: UserRole;
+          mustChangePin?: boolean;
+          email?: string;
+          phone?: string;
+        };
+      }>('/api/users', {
+        method: 'POST',
+        body: { ...apiPayload, assignedClassIds: role === 'Teacher' ? assignedClassIds : undefined },
+      });
+
+      if (!res.ok) {
+        setFormError(
+          res.offline
+            ? 'Needs internet: User creation cannot be queued offline.'
+            : res.error || 'Could not create user account.'
+        );
+        return;
+      }
+
+      if (role === 'Teacher' && assignedClassIds.length > 0) {
+        await apiFetch(`/api/users/${encodeURIComponent(newId)}/classes`, {
+          method: 'PATCH',
+          body: { assignedClassIds },
         });
-
-        if (!res.ok && !res.offline) {
-          setFormError(res.error || 'Could not create user account.');
-          return;
-        }
-        offlineSaved = res.offline;
-      } else {
-        offlineSaved = true;
       }
 
       const hashedPin = await hashSecret(tempPin);
@@ -279,6 +299,7 @@ export default function UserManagement() {
         username: normalizedUsername,
         pinHash: hashedPin,
         mustChangePin: true,
+        status: 'Active',
         role,
         fullName: fullName.trim(),
         email: email.trim() || undefined,
@@ -306,20 +327,12 @@ export default function UserManagement() {
           actorName: session.fullName,
           schoolId: schoolCodeToUse,
           action: 'USER_CREATED',
-          details: `Created user "${normalizedUsername}" with role ${role}.${offlineSaved ? ' Queued for D1 sync.' : ' Synced to D1.'}`,
+          details: `Created user "${normalizedUsername}" with role ${role}. Synced to D1.`,
         });
       });
 
       if (role === 'Student' && linkedStudentIds.length > 0) {
         void flushPendingCloudMutations();
-      }
-
-      if (offlineSaved) {
-        await enqueueSyncAction('create_user', apiPayload, schoolCodeToUse);
-        setSyncNotice({
-          type: 'info',
-          text: `Saved "@${normalizedUsername}" offline. It will sync to Cloudflare D1 automatically when connected.`,
-        });
       }
 
       setIsCreateOpen(false);
@@ -330,7 +343,7 @@ export default function UserManagement() {
         role: newUser.role,
         pin: tempPin,
         isReset: false,
-        offlineSaved,
+        offlineSaved: false,
       });
     } finally {
       setIsSaving(false);
@@ -339,21 +352,22 @@ export default function UserManagement() {
 
   const handleResetPin = async (user: UserAccount) => {
     setSyncNotice(null);
-    const newPin = generateSixDigitPin();
-    let offlineSaved = false;
+    if (isOfflineBlocked || !(await ensureCloudSession())) {
+      setSyncNotice({ type: 'error', text: 'Needs internet: PIN resets must run live on the server.' });
+      return;
+    }
 
-    if (await ensureCloudSession()) {
-      const res = await apiFetch(`/api/users/${encodeURIComponent(user.id)}/reset-pin`, {
-        method: 'POST',
-        body: { newPin },
+    const newPin = generateSixDigitPin();
+    const res = await apiFetch(`/api/users/${encodeURIComponent(user.id)}/reset-pin`, {
+      method: 'POST',
+      body: { newPin },
+    });
+    if (!res.ok) {
+      setSyncNotice({
+        type: 'error',
+        text: res.offline ? 'Needs internet: PIN resets cannot be queued offline.' : res.error || 'Could not reset PIN on the server.',
       });
-      if (!res.ok && !res.offline) {
-        setSyncNotice({ type: 'error', text: res.error || 'Could not reset PIN on the server.' });
-        return;
-      }
-      offlineSaved = res.offline;
-    } else {
-      offlineSaved = true;
+      return;
     }
 
     const hashedPin = await hashSecret(newPin);
@@ -368,13 +382,9 @@ export default function UserManagement() {
         actorName: session.fullName,
         schoolId: user.schoolId || activeSchoolId,
         action: 'USER_PIN_RESET',
-        details: `Issued a new temporary 6-digit PIN for "${user.username}".${offlineSaved ? ' Queued for D1 sync.' : ''}`,
+        details: `Issued a new temporary 6-digit PIN for "${user.username}".`,
       });
     });
-
-    if (offlineSaved) {
-      await enqueueSyncAction('reset_pin', { userId: user.id, newPin }, user.schoolId || activeSchoolId);
-    }
 
     setIssuedCreds({
       fullName: user.fullName,
@@ -383,7 +393,30 @@ export default function UserManagement() {
       role: user.role,
       pin: newPin,
       isReset: true,
-      offlineSaved,
+      offlineSaved: false,
+    });
+  };
+
+  const handleToggleUserStatus = async (user: UserAccount) => {
+    if (user.id === session.userId) return;
+    setSyncNotice(null);
+    if (isOfflineBlocked || !(await ensureCloudSession())) {
+      setSyncNotice({ type: 'error', text: 'Needs internet: Enabling or disabling accounts requires a live connection.' });
+      return;
+    }
+    const nextStatus = user.status === 'Disabled' ? 'Active' : 'Disabled';
+    const res = await apiFetch(`/api/users/${encodeURIComponent(user.id)}/status`, {
+      method: 'POST',
+      body: { status: nextStatus },
+    });
+    if (!res.ok) {
+      setSyncNotice({ type: 'error', text: res.error || 'Could not update user status.' });
+      return;
+    }
+    await db.users.update(user.id, { status: nextStatus });
+    setSyncNotice({
+      type: 'info',
+      text: `${user.fullName} is now ${nextStatus}. Active sessions on other devices have been ${nextStatus === 'Disabled' ? 'revoked' : 'restored'}.`,
     });
   };
 
@@ -395,20 +428,19 @@ export default function UserManagement() {
     }
 
     setSyncNotice(null);
-    let offlineSaved = false;
+    if (isOfflineBlocked || !(await ensureCloudSession())) {
+      setSyncNotice({ type: 'error', text: 'Needs internet: Deleting user accounts must run online.' });
+      setUserToDelete(null);
+      return;
+    }
 
-    if (await ensureCloudSession()) {
-      const res = await apiFetch(`/api/users/${encodeURIComponent(userToDelete.id)}`, {
-        method: 'DELETE',
-      });
-      if (!res.ok && !res.offline && res.status !== 404) {
-        setSyncNotice({ type: 'error', text: res.error || 'Could not delete user on the server.' });
-        setUserToDelete(null);
-        return;
-      }
-      offlineSaved = res.offline;
-    } else {
-      offlineSaved = true;
+    const res = await apiFetch(`/api/users/${encodeURIComponent(userToDelete.id)}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok && res.status !== 404) {
+      setSyncNotice({ type: 'error', text: res.error || 'Could not delete user on the server.' });
+      setUserToDelete(null);
+      return;
     }
 
     await db.transaction('rw', [db.users, db.auditLogs], async () => {
@@ -419,17 +451,9 @@ export default function UserManagement() {
         actorName: session.fullName,
         schoolId: userToDelete.schoolId || activeSchoolId,
         action: 'USER_DELETED',
-        details: `Deleted user account "${userToDelete.username}" (${userToDelete.role}).${offlineSaved ? ' Queued for D1 sync.' : ''}`,
+        details: `Deleted user account "${userToDelete.username}" (${userToDelete.role}).`,
       });
     });
-
-    if (offlineSaved) {
-      await enqueueSyncAction('delete_user', { userId: userToDelete.id }, userToDelete.schoolId || activeSchoolId);
-      setSyncNotice({
-        type: 'info',
-        text: `Removed "@${userToDelete.username}" locally. The deletion will sync to Cloudflare D1 once connected.`,
-      });
-    }
 
     setUserToDelete(null);
   };
@@ -460,6 +484,18 @@ export default function UserManagement() {
 
   const handleSaveTeacherClasses = async () => {
     if (!assigningTeacher) return;
+    if (isOfflineBlocked || !(await ensureCloudSession())) {
+      setSyncNotice({ type: 'error', text: 'Needs internet: Teacher class assignments must be saved online.' });
+      return;
+    }
+    const res = await apiFetch(`/api/users/${encodeURIComponent(assigningTeacher.id)}/classes`, {
+      method: 'PATCH',
+      body: { assignedClassIds: editTeacherClassIds },
+    });
+    if (!res.ok) {
+      setSyncNotice({ type: 'error', text: res.error || 'Could not update teacher class assignments.' });
+      return;
+    }
     await db.users.update(assigningTeacher.id, { assignedClassIds: editTeacherClassIds });
     await db.auditLogs.add({
       timestamp: new Date().toISOString(),
@@ -475,18 +511,20 @@ export default function UserManagement() {
 
   const handleToggleSuperAdmin = async (user: UserAccount) => {
     if (session.role !== 'PlatformOwner' || user.id === session.userId) return;
+    if (isOfflineBlocked || !(await ensureCloudSession())) {
+      setSyncNotice({ type: 'error', text: 'Needs internet: Role changes require a live connection.' });
+      return;
+    }
     const promote = user.role !== 'PlatformOwner';
     const nextRole: UserRole = promote ? 'PlatformOwner' : 'TenantAdmin';
 
-    if (await ensureCloudSession()) {
-      const res = await apiFetch(`/api/users/${encodeURIComponent(user.id)}/platform-owner`, {
-        method: 'PATCH',
-        body: { isPlatformOwner: promote },
-      });
-      if (!res.ok && !res.offline) {
-        setSyncNotice({ type: 'error', text: res.error || 'Could not update Super Admin status.' });
-        return;
-      }
+    const res = await apiFetch(`/api/users/${encodeURIComponent(user.id)}/platform-owner`, {
+      method: 'PATCH',
+      body: { isPlatformOwner: promote },
+    });
+    if (!res.ok) {
+      setSyncNotice({ type: 'error', text: res.error || 'Could not update Super Admin status.' });
+      return;
     }
 
     await db.users.update(user.id, { role: nextRole });
@@ -515,16 +553,17 @@ export default function UserManagement() {
             User Accounts &amp; Access
           </h2>
           <p className="text-base text-slate-600 dark:text-slate-300 mt-1">
-            Create logins for teachers, bursars, parents, and students with a temporary 6-digit PIN. They will be asked to set a long password on their first login.
+            Online-only account management. Create logins, reset temporary PINs, assign classes, or disable accounts.
           </p>
         </div>
         <button
           type="button"
+          disabled={isOfflineBlocked}
           onClick={openCreateModal}
-          className="min-h-[48px] px-5 py-3 bg-primary text-white font-extrabold text-base rounded-2xl shadow-sm hover:opacity-95 transition-opacity flex items-center justify-center gap-2 shrink-0 cursor-pointer"
+          className="min-h-[48px] px-5 py-3 bg-primary text-white font-extrabold text-base rounded-2xl shadow-sm hover:opacity-95 transition-opacity flex items-center justify-center gap-2 shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
         >
           <UserPlus className="w-5 h-5" />
-          <span>Create New User</span>
+          <span>{isOfflineBlocked ? 'Needs internet' : 'Create New User'}</span>
         </button>
       </div>
 
@@ -627,6 +666,11 @@ export default function UserManagement() {
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 text-sm">
+                    {user.status === 'Disabled' && (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-100 dark:bg-rose-950/60 text-rose-800 dark:text-rose-200 font-extrabold text-xs border border-rose-300 dark:border-rose-700">
+                        Disabled
+                      </span>
+                    )}
                     {user.mustChangePin ? (
                       <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-50 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 font-bold text-xs border border-amber-200 dark:border-amber-500/30">
                         <KeyRound className="w-3.5 h-3.5" />
@@ -645,47 +689,65 @@ export default function UserManagement() {
                 <div className="flex flex-wrap gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
                   <button
                     type="button"
+                    disabled={isOfflineBlocked}
                     onClick={() => handleResetPin(user)}
-                    className="flex-1 min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-[#111111] dark:text-white font-bold text-sm flex items-center justify-center gap-2 cursor-pointer"
+                    className="flex-1 min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-[#111111] dark:text-white font-bold text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     <RefreshCw className="w-4 h-4" />
-                    <span>Reset PIN</span>
+                    <span>{isOfflineBlocked ? 'Needs internet' : 'Reset PIN'}</span>
                   </button>
                   {user.role === 'Teacher' && (
                     <button
                       type="button"
+                      disabled={isOfflineBlocked}
                       onClick={() => {
                         setAssigningTeacher(user);
                         setEditTeacherClassIds(user.assignedClassIds || []);
                       }}
-                      className="min-h-[44px] px-3 py-2 rounded-xl border border-primary/30 bg-primary/5 text-primary dark:text-cyan-400 font-bold text-sm flex items-center justify-center gap-1.5 cursor-pointer"
+                      className="min-h-[44px] px-3 py-2 rounded-xl border border-primary/30 bg-primary/5 text-primary dark:text-cyan-400 font-bold text-sm flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       <BookOpen className="w-4 h-4" />
-                      <span>Classes ({user.assignedClassIds?.length || 0})</span>
+                      <span>{isOfflineBlocked ? 'Needs internet' : `Classes (${user.assignedClassIds?.length || 0})`}</span>
+                    </button>
+                  )}
+                  {!isSelf && (
+                    <button
+                      type="button"
+                      disabled={isOfflineBlocked}
+                      onClick={() => void handleToggleUserStatus(user)}
+                      className={`min-h-[44px] px-3 py-2 rounded-xl border font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                        user.status === 'Disabled'
+                          ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                          : 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                      }`}
+                    >
+                      <span>{isOfflineBlocked ? 'Needs internet' : user.status === 'Disabled' ? 'Enable' : 'Disable'}</span>
                     </button>
                   )}
                   {session.role === 'PlatformOwner' && !isSelf && (user.role === 'TenantAdmin' || user.role === 'PlatformOwner') && (
                     <button
                       type="button"
+                      disabled={isOfflineBlocked}
                       onClick={() => handleToggleSuperAdmin(user)}
-                      className={`min-h-[44px] px-3 py-2 rounded-xl border font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer ${
+                      className={`min-h-[44px] px-3 py-2 rounded-xl border font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                         user.role === 'PlatformOwner'
                           ? 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'
                           : 'border-indigo-300 bg-indigo-50 text-indigo-800 hover:bg-indigo-100'
                       }`}
                     >
                       <ShieldCheck className="w-4 h-4" />
-                      <span>{user.role === 'PlatformOwner' ? 'Revoke Super Admin' : 'Make Super Admin'}</span>
+                      <span>{isOfflineBlocked ? 'Needs internet' : user.role === 'PlatformOwner' ? 'Revoke Super Admin' : 'Make Super Admin'}</span>
                     </button>
                   )}
                   {!isSelf && (
                     <button
                       type="button"
+                      disabled={isOfflineBlocked}
                       onClick={() => setUserToDelete(user)}
-                      className="min-h-[44px] px-4 py-2 rounded-xl border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/40 hover:bg-red-600 hover:text-white text-red-700 dark:text-red-300 font-bold text-sm flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                      className="min-h-[44px] px-4 py-2 rounded-xl border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/40 hover:bg-red-600 hover:text-white text-red-700 dark:text-red-300 font-bold text-sm flex items-center justify-center gap-2 cursor-pointer transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       <Trash2 className="w-4 h-4" />
-                      <span>Delete</span>
+                      <span>{isOfflineBlocked ? 'Needs internet' : 'Delete'}</span>
                     </button>
                   )}
                 </div>

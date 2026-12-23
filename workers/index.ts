@@ -1,6 +1,10 @@
+import { GoogleGenAI } from "@google/genai";
+
 interface Env {
   ASSETS: Fetcher;
   DB: D1Database;
+  FILES_BUCKET?: R2Bucket;
+  GEMINI_API_KEY?: string;
 }
 
 interface SessionRow {
@@ -10,7 +14,9 @@ interface SessionRow {
   full_name: string;
   is_platform_owner: number;
   linked_student_ids_json?: string | null;
+  assigned_class_ids_json?: string | null;
   active_school_id: string | null;
+  mfa_verified: number;
   expires_at: string;
   revoked_at: string | null;
   role: string;
@@ -243,6 +249,11 @@ const CORE_AUTH_TABLES = [
   "assignments",
   "assignment_submissions",
   "cloud_sync_records",
+  "change_log",
+  "outbox_receipts",
+  "conflicts",
+  "file_assets",
+  "payment_approvals",
 ];
 
 const REQUIRED_COLUMNS: Record<string, Array<{ name: string; ddl: string }>> = {
@@ -293,6 +304,7 @@ const REQUIRED_COLUMNS: Record<string, Array<{ name: string; ddl: string }>> = {
     { name: "linked_student_ids_json", ddl: "TEXT" },
     { name: "mfa_enabled", ddl: "INTEGER NOT NULL DEFAULT 0" },
     { name: "mfa_secret_encrypted", ddl: "TEXT" },
+    { name: "assigned_class_ids_json", ddl: "TEXT" },
     { name: "email_verified_at", ddl: "TEXT" },
     { name: "phone_verified_at", ddl: "TEXT" },
     { name: "status", ddl: "TEXT NOT NULL DEFAULT 'Active'" },
@@ -351,6 +363,7 @@ const REQUIRED_COLUMNS: Record<string, Array<{ name: string; ddl: string }>> = {
     { name: "teacher_id", ddl: "TEXT NOT NULL DEFAULT ''" },
     { name: "teacher_name", ddl: "TEXT NOT NULL DEFAULT ''" },
     { name: "attachments_json", ddl: "TEXT NOT NULL DEFAULT '[]'" },
+    { name: "version", ddl: "INTEGER NOT NULL DEFAULT 1" },
     { name: "created_at", ddl: "TEXT NOT NULL DEFAULT ''" },
     { name: "updated_at", ddl: "TEXT NOT NULL DEFAULT ''" },
     { name: "deleted_at", ddl: "TEXT" },
@@ -365,14 +378,23 @@ const REQUIRED_COLUMNS: Record<string, Array<{ name: string; ddl: string }>> = {
     { name: "answer_text", ddl: "TEXT NOT NULL DEFAULT ''" },
     { name: "attachments_json", ddl: "TEXT NOT NULL DEFAULT '[]'" },
     { name: "submitted_at", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "device_time", ddl: "TEXT" },
+    { name: "server_time", ddl: "TEXT" },
+    { name: "is_late_offline", ddl: "INTEGER NOT NULL DEFAULT 0" },
     { name: "score", ddl: "REAL" },
     { name: "max_score", ddl: "REAL" },
     { name: "grade", ddl: "TEXT" },
     { name: "feedback", ddl: "TEXT" },
     { name: "graded_by", ddl: "TEXT" },
     { name: "graded_at", ddl: "TEXT" },
+    { name: "version", ddl: "INTEGER NOT NULL DEFAULT 1" },
     { name: "updated_at", ddl: "TEXT NOT NULL DEFAULT ''" },
     { name: "deleted_at", ddl: "TEXT" },
+  ],
+  cloud_sync_records: [
+    { name: "version", ddl: "INTEGER NOT NULL DEFAULT 1" },
+    { name: "device_time", ddl: "TEXT" },
+    { name: "server_time", ddl: "TEXT" },
   ],
 };
 
@@ -741,9 +763,144 @@ async function ensureCoreSchema(db: D1Database): Promise<void> {
       updated_at TEXT NOT NULL,
       deleted_at TEXT,
       updated_by TEXT,
+      version INTEGER NOT NULL DEFAULT 1,
+      device_time TEXT,
+      server_time TEXT,
       PRIMARY KEY (school_id, table_name, record_id)
     )`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS change_log (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      school_id TEXT NOT NULL,
+      entity TEXT NOT NULL,
+      record_id TEXT NOT NULL,
+      operation TEXT NOT NULL CHECK (operation IN ('upsert', 'delete')),
+      time TEXT NOT NULL,
+      updated_by TEXT
+    )`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS outbox_receipts (
+      client_uuid TEXT PRIMARY KEY,
+      school_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      entity TEXT NOT NULL,
+      record_id TEXT,
+      status TEXT NOT NULL,
+      official_receipt_number TEXT,
+      duplicate_warning TEXT,
+      conflict_id TEXT,
+      processed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    )`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS conflicts (
+      id TEXT PRIMARY KEY,
+      school_id TEXT NOT NULL,
+      entity TEXT NOT NULL,
+      record_id TEXT NOT NULL,
+      client_uuid TEXT,
+      base_version INTEGER,
+      server_version INTEGER,
+      incoming_payload TEXT NOT NULL,
+      current_payload TEXT NOT NULL,
+      submitted_by TEXT NOT NULL,
+      submitted_by_name TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'Open' CHECK (status IN ('Open', 'ResolvedIncoming', 'ResolvedCurrent', 'Dismissed')),
+      resolution_note TEXT,
+      resolved_by TEXT,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      resolved_at TEXT
+    )`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS file_assets (
+      id TEXT PRIMARY KEY,
+      school_id TEXT NOT NULL,
+      r2_key TEXT NOT NULL UNIQUE,
+      file_name TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      uploaded_by TEXT NOT NULL,
+      entity_type TEXT,
+      entity_id TEXT,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    )`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS payment_approvals (
+      id TEXT PRIMARY KEY,
+      school_id TEXT NOT NULL,
+      payment_id TEXT NOT NULL,
+      action TEXT NOT NULL CHECK (action IN ('Approve', 'Verify', 'Reject', 'Reverse')),
+      actor_id TEXT NOT NULL,
+      actor_name TEXT NOT NULL,
+      reason TEXT,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    )`),
   ]);
+
+  // Ensure legacy file_assets / outbox_receipts / conflicts tables have expected online-first columns
+  try {
+    const outboxInfo = await db.prepare(`PRAGMA table_info(outbox_receipts)`).all<{ name: string }>();
+    const outboxCols = new Set((outboxInfo.results || []).map((c) => c.name.toLowerCase()));
+    if (outboxCols.size > 0 && !outboxCols.has("client_uuid")) {
+      await db.prepare(`DROP TABLE IF EXISTS outbox_receipts`).run();
+      await db.prepare(
+        `CREATE TABLE outbox_receipts (
+          client_uuid TEXT PRIMARY KEY,
+          school_id TEXT NOT NULL,
+          user_id TEXT NOT NULL,
+          entity TEXT NOT NULL,
+          record_id TEXT,
+          status TEXT NOT NULL,
+          official_receipt_number TEXT,
+          duplicate_warning TEXT,
+          conflict_id TEXT,
+          processed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        )`
+      ).run();
+    }
+    const conflictInfo = await db.prepare(`PRAGMA table_info(conflicts)`).all<{ name: string }>();
+    const conflictCols = new Set((conflictInfo.results || []).map((c) => c.name.toLowerCase()));
+    if (conflictCols.size > 0 && !conflictCols.has("server_version")) {
+      await db.prepare(`DROP TABLE IF EXISTS conflicts`).run();
+      await db.prepare(
+        `CREATE TABLE conflicts (
+          id TEXT PRIMARY KEY,
+          school_id TEXT NOT NULL,
+          entity TEXT NOT NULL,
+          record_id TEXT NOT NULL,
+          client_uuid TEXT,
+          base_version INTEGER,
+          server_version INTEGER,
+          incoming_payload TEXT NOT NULL,
+          current_payload TEXT NOT NULL,
+          submitted_by TEXT NOT NULL,
+          submitted_by_name TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'Open' CHECK (status IN ('Open', 'ResolvedIncoming', 'ResolvedCurrent', 'Dismissed')),
+          resolution_note TEXT,
+          resolved_by TEXT,
+          created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+          resolved_at TEXT
+        )`
+      ).run();
+    }
+    const fileInfo = await db.prepare(`PRAGMA table_info(file_assets)`).all<{ name: string }>();
+    const fileCols = new Set((fileInfo.results || []).map((c) => c.name.toLowerCase()));
+    if (fileCols.size > 0 && !fileCols.has("r2_key")) {
+      await db.prepare(`PRAGMA foreign_keys = OFF`).run();
+      await db.prepare(`DROP TABLE IF EXISTS file_assets`).run();
+      await db.prepare(
+        `CREATE TABLE file_assets (
+          id TEXT PRIMARY KEY,
+          school_id TEXT NOT NULL,
+          r2_key TEXT NOT NULL UNIQUE,
+          file_name TEXT NOT NULL,
+          mime_type TEXT NOT NULL,
+          size_bytes INTEGER NOT NULL DEFAULT 0,
+          uploaded_by TEXT NOT NULL,
+          entity_type TEXT,
+          entity_id TEXT,
+          created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        )`
+      ).run();
+      await db.prepare(`PRAGMA foreign_keys = ON`).run();
+    }
+  } catch (upgradeErr) {
+    console.error("Online-first table upgrade check skipped:", upgradeErr);
+  }
 
   // Upgrade legacy assignments / assignment_submissions from 0001_initial_schema.sql cleanly
   await upgradeLegacyAssignmentsTablesIfNeeded(db);
@@ -788,6 +945,10 @@ async function ensureCoreSchema(db: D1Database): Promise<void> {
     await db.prepare(`CREATE INDEX IF NOT EXISTS idx_submissions_student_updated ON assignment_submissions(school_id, student_id, updated_at)`).run();
     await db.prepare(`CREATE INDEX IF NOT EXISTS idx_cloud_sync_delta ON cloud_sync_records(school_id, updated_at)`).run();
     await db.prepare(`CREATE INDEX IF NOT EXISTS idx_cloud_sync_table ON cloud_sync_records(school_id, table_name, updated_at)`).run();
+    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_change_log_school_seq ON change_log(school_id, seq)`).run();
+    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_conflicts_school_status ON conflicts(school_id, status, created_at)`).run();
+    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_file_assets_school ON file_assets(school_id, created_at)`).run();
+    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_payment_approvals_payment ON payment_approvals(school_id, payment_id, created_at)`).run();
   } catch (idxErr) {
     console.error("Assignment index check skipped:", idxErr);
   }
@@ -923,8 +1084,8 @@ async function getAuthenticatedSession(
   const tokenHash = await sha256Hex(token);
   const session = await env.DB.prepare(
     `SELECT s.id AS session_id, s.user_id, u.username, u.full_name, u.is_platform_owner,
-            u.linked_student_ids_json,
-            s.active_school_id, s.expires_at, s.revoked_at,
+            u.linked_student_ids_json, u.assigned_class_ids_json,
+            s.active_school_id, s.mfa_verified, s.expires_at, s.revoked_at,
             COALESCE(m.role, CASE WHEN u.is_platform_owner = 1 THEN 'PlatformOwner' ELSE '' END) AS role
      FROM user_sessions s
      INNER JOIN users u ON u.id = s.user_id AND u.deleted_at IS NULL AND u.status = 'Active'
@@ -1244,6 +1405,234 @@ async function resolveParentStudentIdsFromCloud(
   }
 
   return { studentIds, recordIds };
+}
+
+function appendChangeLogStmt(
+  db: D1Database,
+  params: {
+    schoolId: string;
+    entity: string;
+    recordId: string;
+    operation: "upsert" | "delete";
+    time: string;
+    updatedBy?: string | null;
+  }
+): D1PreparedStatement {
+  return db
+    .prepare(
+      `INSERT INTO change_log (school_id, entity, record_id, operation, time, updated_by)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    )
+    .bind(
+      params.schoolId,
+      params.entity,
+      params.recordId,
+      params.operation,
+      params.time,
+      params.updatedBy ?? null
+    );
+}
+
+function writeAuditStmt(
+  db: D1Database,
+  params: {
+    schoolId: string | null;
+    actorId: string | null;
+    actorName: string;
+    action: string;
+    entityType?: string;
+    entityId?: string;
+    details: string;
+    request?: Request;
+    time?: string;
+  }
+): D1PreparedStatement {
+  const ip = params.request?.headers.get("CF-Connecting-IP") || null;
+  return db
+    .prepare(
+      `INSERT INTO audit_logs (id, school_id, actor_id, actor_name, action, entity_type, entity_id, details, ip_address, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .bind(
+      crypto.randomUUID(),
+      params.schoolId ?? null,
+      params.actorId ?? null,
+      params.actorName,
+      params.action,
+      params.entityType ?? null,
+      params.entityId ?? null,
+      params.details,
+      ip,
+      params.time || nowIso()
+    );
+}
+
+/**
+ * Resolve assigned class IDs strictly for an authenticated Teacher.
+ */
+async function resolveTeacherClassIdsFromCloud(
+  db: D1Database,
+  schoolId: string,
+  session: SessionRow
+): Promise<Set<number>> {
+  const classIds = new Set<number>(parseLinkedStudentIds(session.assigned_class_ids_json) || []);
+  const myName = normalizeNameForMatch(session.full_name);
+
+  const classRows = await db
+    .prepare(
+      `SELECT record_id, payload FROM cloud_sync_records
+       WHERE LOWER(school_id) = LOWER(?) AND table_name = 'classes' AND deleted_at IS NULL`
+    )
+    .bind(schoolId)
+    .all<{ record_id: string; payload: string }>();
+
+  for (const row of classRows.results || []) {
+    try {
+      const data = JSON.parse(row.payload) as Record<string, unknown>;
+      if (!data || typeof data !== "object") continue;
+      const cid = Number(data.id ?? row.record_id);
+      if (!Number.isFinite(cid) || cid <= 0) continue;
+
+      if (String(data.teacherId || "") === session.user_id) {
+        classIds.add(cid);
+        continue;
+      }
+      if (myName && normalizeNameForMatch(data.assignedTeacherName) === myName) {
+        classIds.add(cid);
+        continue;
+      }
+      const subjectTeachers = Array.isArray(data.subjectTeachers)
+        ? (data.subjectTeachers as Array<Record<string, unknown>>)
+        : [];
+      if (myName && subjectTeachers.some((st) => normalizeNameForMatch(st.teacherName) === myName)) {
+        classIds.add(cid);
+        continue;
+      }
+      const courses = Array.isArray(data.courses)
+        ? (data.courses as Array<Record<string, unknown>>)
+        : [];
+      if (myName && courses.some((co) => normalizeNameForMatch(co.lecturer) === myName)) {
+        classIds.add(cid);
+      }
+    } catch {
+      // ignore invalid class JSON
+    }
+  }
+
+  return classIds;
+}
+
+function noticeVisibleToUser(
+  noticeData: Record<string, unknown>,
+  role: string,
+  studentIds?: Set<number>
+): boolean {
+  const audience = String(noticeData.audience || "All");
+  const isStaffAdmin = role === "PlatformOwner" || role === "TenantAdmin" || role === "HeadTeacher";
+  if (!isStaffAdmin) {
+    if (role === "Teacher" && audience !== "All" && audience !== "Teachers") return false;
+    if (role === "Bursar" && audience !== "All" && audience !== "Teachers") return false;
+    if (role === "Admissions" && audience !== "All" && audience !== "Teachers") return false;
+    if (role === "Student" && audience !== "All" && audience !== "Students") return false;
+    if (role === "Parent" && audience !== "All" && audience !== "Parents") return false;
+  }
+  const targetStudents = Array.isArray(noticeData.targetStudentIds)
+    ? noticeData.targetStudentIds.map((x) => Number(x)).filter((n) => Number.isFinite(n))
+    : [];
+  if ((role === "Student" || role === "Parent") && targetStudents.length > 0 && studentIds) {
+    return targetStudents.some((id) => studentIds.has(id));
+  }
+  return true;
+}
+
+async function generateOfficialReceiptNumber(db: D1Database, schoolId: string): Promise<string> {
+  const year = new Date().getUTCFullYear();
+  const { results } = await db
+    .prepare(
+      `SELECT payload FROM cloud_sync_records
+       WHERE LOWER(school_id) = LOWER(?) AND table_name IN ('fees', 'paymentProofs') AND deleted_at IS NULL`
+    )
+    .bind(schoolId)
+    .all<{ payload: string }>();
+
+  const used = new Set<string>();
+  let maxSeq = 0;
+  for (const r of results || []) {
+    try {
+      const p = JSON.parse(r.payload) as Record<string, unknown>;
+      const candidates = [String(p.receiptNumber || ""), String(p.officialReceiptNumber || "")];
+      for (const c of candidates) {
+        if (!c) continue;
+        used.add(c);
+        const m = c.match(/^REC-\d{4}-(\d+)$/i);
+        if (m) {
+          const num = parseInt(m[1], 10);
+          if (Number.isFinite(num) && num > maxSeq) maxSeq = num;
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  let next = maxSeq + 1;
+  while (true) {
+    const candidate = `REC-${year}-${String(next).padStart(4, "0")}`;
+    if (!used.has(candidate)) return candidate;
+    next += 1;
+  }
+}
+
+async function findDuplicatePaymentWarning(
+  db: D1Database,
+  schoolId: string,
+  params: {
+    reference?: string;
+    studentId?: number;
+    amount?: number;
+    date?: string;
+    excludeRecordId?: string;
+  }
+): Promise<string | undefined> {
+  const ref = normalizeNameForMatch(params.reference);
+  const studentId = Number(params.studentId || 0);
+  const amount = Number(params.amount || 0);
+  const dateStr = String(params.date || "").slice(0, 10);
+
+  const { results } = await db
+    .prepare(
+      `SELECT table_name, record_id, payload FROM cloud_sync_records
+       WHERE LOWER(school_id) = LOWER(?) AND table_name IN ('fees', 'paymentProofs') AND deleted_at IS NULL`
+    )
+    .bind(schoolId)
+    .all<{ table_name: string; record_id: string; payload: string }>();
+
+  for (const r of results || []) {
+    if (params.excludeRecordId && r.record_id === params.excludeRecordId) continue;
+    try {
+      const p = JSON.parse(r.payload) as Record<string, unknown>;
+      if (p.reversalStatus === "Reversed" || p.status === "Rejected") continue;
+      const existingRef = normalizeNameForMatch(p.reference || p.paymentReference);
+      if (ref && existingRef && ref === existingRef) {
+        return `Duplicate reference "${params.reference}" already exists on ${r.table_name} #${r.record_id}.`;
+      }
+      const exStudent = Number(p.studentId || 0);
+      const exAmount = Number(p.amount || 0);
+      const exDate = String(p.date || "").slice(0, 10);
+      if (
+        studentId > 0 &&
+        amount > 0 &&
+        dateStr &&
+        exStudent === studentId &&
+        Math.abs(exAmount - amount) < 0.01 &&
+        exDate === dateStr
+      ) {
+        return `Possible duplicate: ${p.studentName || `Student #${studentId}`} already has a ${amount} payment on ${dateStr}.`;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return undefined;
 }
 
 async function computeSchoolSyncVersion(db: D1Database, schoolId: string): Promise<string> {
@@ -1667,7 +2056,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
       }
 
       // -------------------------------------------------------------
-      // LOGOUT
+      // LOGOUT (ONLINE-ONLY)
       // -------------------------------------------------------------
       if (url.pathname === "/api/auth/logout" && request.method === "POST") {
         const token = extractToken(request);
@@ -1700,9 +2089,158 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
             fullName: session.full_name,
             role: session.role,
             isPlatformOwner: session.is_platform_owner === 1,
+            mfaVerified: session.mfa_verified === 1,
+            expiresAt: Date.parse(session.expires_at),
             linkedStudentIds: parseLinkedStudentIds(session.linked_student_ids_json),
+            assignedClassIds: parseLinkedStudentIds(session.assigned_class_ids_json),
           },
         });
+      }
+
+      // -------------------------------------------------------------
+      // SECOND-STEP SIGN-IN VERIFICATION (ONLINE-ONLY)
+      // -------------------------------------------------------------
+      if (url.pathname === "/api/auth/second-step" && request.method === "POST") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session) {
+          return noStoreJson({ error: "Unauthorized" }, 401);
+        }
+        const body = await readJson<{ recoveryCode?: string; pin?: string }>(request);
+        const recoveryCode = (body?.recoveryCode || "").trim().toUpperCase();
+        const pin = body?.pin || "";
+
+        if (!recoveryCode && !pin) {
+          return noStoreJson({ error: "Provide a recovery code or confirm your PIN/password." }, 400);
+        }
+
+        let verified = false;
+        const ts = nowIso();
+        if (recoveryCode) {
+          const codeHash = await sha256Hex(recoveryCode);
+          const match = await env.DB.prepare(
+            `SELECT id FROM recovery_codes WHERE user_id = ? AND code_hash = ? AND used_at IS NULL LIMIT 1`
+          )
+            .bind(session.user_id, codeHash)
+            .first<{ id: string }>();
+          if (match) {
+            await env.DB.prepare(`UPDATE recovery_codes SET used_at = ? WHERE id = ?`)
+              .bind(ts, match.id)
+              .run();
+            verified = true;
+          }
+        } else if (pin) {
+          const userRow = await env.DB.prepare(`SELECT password_hash FROM users WHERE id = ? LIMIT 1`)
+            .bind(session.user_id)
+            .first<{ password_hash: string }>();
+          if (userRow) {
+            verified = await verifyPassword(pin, userRow.password_hash);
+          }
+        }
+
+        if (!verified) {
+          return noStoreJson({ error: "Second-step verification failed." }, 401);
+        }
+
+        await env.DB.prepare(`UPDATE user_sessions SET mfa_verified = 1 WHERE id = ?`)
+          .bind(session.session_id)
+          .run();
+
+        await writeAudit(env, {
+          schoolId: session.active_school_id,
+          actorId: session.user_id,
+          actorName: session.full_name,
+          action: "SECOND_STEP_VERIFIED",
+          entityType: "session",
+          entityId: session.session_id,
+          details: `Verified second-step challenge for "@${session.username}".`,
+          request,
+        });
+
+        return noStoreJson({ ok: true, mfaVerified: true });
+      }
+
+      // -------------------------------------------------------------
+      // ACTIVE SESSIONS & REMOTE SIGN-OUT (ONLINE-ONLY)
+      // -------------------------------------------------------------
+      if (url.pathname === "/api/auth/sessions" && request.method === "GET") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session) return noStoreJson({ error: "Unauthorized" }, 401);
+
+        const ts = nowIso();
+        const { results } = await env.DB.prepare(
+          `SELECT id, active_school_id, ip_address, user_agent, mfa_verified, created_at, expires_at
+           FROM user_sessions
+           WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ?
+           ORDER BY created_at DESC
+           LIMIT 50`
+        )
+          .bind(session.user_id, ts)
+          .all<Record<string, unknown>>();
+
+        return noStoreJson({
+          sessions: (results || []).map((r) => ({
+            id: r.id,
+            activeSchoolId: r.active_school_id || null,
+            ipAddress: r.ip_address || null,
+            userAgent: r.user_agent || null,
+            mfaVerified: Number(r.mfa_verified) === 1,
+            createdAt: r.created_at,
+            expiresAt: r.expires_at,
+            isCurrent: r.id === session.session_id,
+          })),
+        });
+      }
+
+      if (url.pathname === "/api/auth/sessions/revoke-others" && request.method === "POST") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session) return noStoreJson({ error: "Unauthorized" }, 401);
+
+        const ts = nowIso();
+        await env.DB.prepare(
+          `UPDATE user_sessions SET revoked_at = ? WHERE user_id = ? AND id != ? AND revoked_at IS NULL`
+        )
+          .bind(ts, session.user_id, session.session_id)
+          .run();
+
+        await writeAudit(env, {
+          schoolId: session.active_school_id,
+          actorId: session.user_id,
+          actorName: session.full_name,
+          action: "REMOTE_SESSIONS_REVOKED",
+          entityType: "user",
+          entityId: session.user_id,
+          details: `Signed out all other active sessions for "@${session.username}".`,
+          request,
+        });
+
+        return noStoreJson({ ok: true });
+      }
+
+      const revokeSessionMatch = url.pathname.match(/^\/api\/auth\/sessions\/([^/]+)\/revoke$/);
+      if (revokeSessionMatch && request.method === "POST") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session) return noStoreJson({ error: "Unauthorized" }, 401);
+
+        const targetSessionId = decodeURIComponent(revokeSessionMatch[1]);
+        const ts = nowIso();
+        await env.DB.prepare(
+          `UPDATE user_sessions SET revoked_at = ? WHERE id = ? AND user_id = ? AND revoked_at IS NULL`
+        )
+          .bind(ts, targetSessionId, session.user_id)
+          .run();
+
+        await writeAudit(env, {
+          schoolId: session.active_school_id,
+          actorId: session.user_id,
+          actorName: session.full_name,
+          action: "REMOTE_SESSION_REVOKED",
+          entityType: "session",
+          entityId: targetSessionId,
+          details: `Remotely signed out session ${targetSessionId}.`,
+          request,
+        });
+
+        return noStoreJson({ ok: true, id: targetSessionId, revokedCurrent: targetSessionId === session.session_id });
       }
 
       // -------------------------------------------------------------
@@ -1890,28 +2428,36 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         }
 
         const ts = nowIso();
-        await env.DB.prepare(
-          `UPDATE schools
-           SET status = ?, approved_at = CASE WHEN ? = 'Approved' THEN ? ELSE approved_at END,
-               approved_by = CASE WHEN ? = 'Approved' THEN ? ELSE approved_by END,
-               updated_at = ?, version = version + 1
-           WHERE id = ? AND deleted_at IS NULL`
-        )
-          .bind(body.status, body.status, ts, body.status, session.user_id, ts, schoolId)
-          .run();
+        await env.DB.batch([
+          env.DB.prepare(
+            `UPDATE schools
+             SET status = ?, approved_at = CASE WHEN ? = 'Approved' THEN ? ELSE approved_at END,
+                 approved_by = CASE WHEN ? = 'Approved' THEN ? ELSE approved_by END,
+                 updated_at = ?, version = version + 1
+             WHERE id = ? AND deleted_at IS NULL`
+          ).bind(body.status, body.status, ts, body.status, session.user_id, ts, schoolId),
+          appendChangeLogStmt(env.DB, {
+            schoolId,
+            entity: "school",
+            recordId: schoolId,
+            operation: "upsert",
+            time: ts,
+            updatedBy: session.user_id,
+          }),
+          writeAuditStmt(env.DB, {
+            schoolId,
+            actorId: session.user_id,
+            actorName: session.full_name,
+            action: "SCHOOL_STATUS_UPDATED",
+            entityType: "school",
+            entityId: schoolId,
+            details: `Updated school "${schoolId}" status to ${body.status}.`,
+            request,
+            time: ts,
+          }),
+        ]);
 
-        await writeAudit(env, {
-          schoolId,
-          actorId: session.user_id,
-          actorName: session.full_name,
-          action: "SCHOOL_STATUS_UPDATED",
-          entityType: "school",
-          entityId: schoolId,
-          details: `Updated school "${schoolId}" status to ${body.status}.`,
-          request,
-        });
-
-        return Response.json({ ok: true, id: schoolId, status: body.status });
+        return noStoreJson({ ok: true, id: schoolId, status: body.status });
       }
 
       // -------------------------------------------------------------
@@ -1928,7 +2474,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           session.role === "PlatformOwner"
             ? env.DB.prepare(
                 `SELECT u.id, u.username, u.full_name, u.email, u.phone,
-                        u.must_change_password, u.is_platform_owner, u.linked_student_ids_json, u.status,
+                        u.must_change_password, u.is_platform_owner, u.linked_student_ids_json, u.assigned_class_ids_json, u.status,
                         m.school_id, m.role
                  FROM users u
                  LEFT JOIN user_school_memberships m
@@ -1939,7 +2485,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
               )
             : env.DB.prepare(
                 `SELECT u.id, u.username, u.full_name, u.email, u.phone,
-                        u.must_change_password, u.is_platform_owner, u.linked_student_ids_json, u.status,
+                        u.must_change_password, u.is_platform_owner, u.linked_student_ids_json, u.assigned_class_ids_json, u.status,
                         m.school_id, m.role
                  FROM users u
                  INNER JOIN user_school_memberships m
@@ -1950,7 +2496,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
               ).bind(session.active_school_id);
 
         const { results } = await query.all<Record<string, unknown>>();
-        return Response.json({
+        return noStoreJson({
           users: results.map((r) => ({
             id: r.id,
             schoolId: r.school_id || session.active_school_id,
@@ -1959,8 +2505,10 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
             email: r.email || undefined,
             phone: r.phone || undefined,
             role: r.is_platform_owner === 1 ? "PlatformOwner" : r.role,
+            status: String(r.status || "Active"),
             mustChangePin: r.must_change_password === 1,
             linkedStudentIds: parseLinkedStudentIds(r.linked_student_ids_json),
+            assignedClassIds: parseLinkedStudentIds(r.assigned_class_ids_json),
           })),
         });
       }
@@ -2106,7 +2654,107 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           .bind(linkedStudentIds ? JSON.stringify(linkedStudentIds) : null, ts, targetUserId)
           .run();
 
-        return Response.json({ ok: true, id: targetUserId, linkedStudentIds: linkedStudentIds || [] });
+        return noStoreJson({ ok: true, id: targetUserId, linkedStudentIds: linkedStudentIds || [] });
+      }
+
+      const assignClassesMatch = url.pathname.match(/^\/api\/users\/([^/]+)\/classes$/);
+      if (assignClassesMatch && request.method === "PATCH") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session) return noStoreJson({ error: "Unauthorized" }, 401);
+        if (!USER_MANAGER_ROLES.has(session.role)) {
+          return noStoreJson({ error: "Forbidden" }, 403);
+        }
+
+        const targetUserId = decodeURIComponent(assignClassesMatch[1]);
+        const body = await readJson<{ assignedClassIds?: number[] }>(request);
+        const assignedClassIds = parseLinkedStudentIds(body?.assignedClassIds);
+
+        if (session.role !== "PlatformOwner") {
+          const belongs = await env.DB.prepare(
+            `SELECT id FROM user_school_memberships
+             WHERE user_id = ? AND LOWER(school_id) = LOWER(?) AND is_active = 1 AND deleted_at IS NULL LIMIT 1`
+          )
+            .bind(targetUserId, session.active_school_id)
+            .first();
+          if (!belongs) return noStoreJson({ error: "User not found in your school." }, 404);
+        }
+
+        const ts = nowIso();
+        await env.DB.batch([
+          env.DB.prepare(
+            `UPDATE users SET assigned_class_ids_json = ?, updated_at = ?, version = version + 1 WHERE id = ? AND deleted_at IS NULL`
+          ).bind(assignedClassIds ? JSON.stringify(assignedClassIds) : null, ts, targetUserId),
+          writeAuditStmt(env.DB, {
+            schoolId: session.active_school_id,
+            actorId: session.user_id,
+            actorName: session.full_name,
+            action: "USER_CLASSES_ASSIGNED",
+            entityType: "user",
+            entityId: targetUserId,
+            details: `Updated assigned class IDs (${(assignedClassIds || []).join(", ") || "none"}) for user ${targetUserId}.`,
+            request,
+            time: ts,
+          }),
+        ]);
+
+        return noStoreJson({ ok: true, id: targetUserId, assignedClassIds: assignedClassIds || [] });
+      }
+
+      const userStatusMatch = url.pathname.match(/^\/api\/users\/([^/]+)\/status$/);
+      if (userStatusMatch && request.method === "POST") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session) return noStoreJson({ error: "Unauthorized" }, 401);
+        if (!USER_MANAGER_ROLES.has(session.role)) {
+          return noStoreJson({ error: "Forbidden" }, 403);
+        }
+
+        const targetUserId = decodeURIComponent(userStatusMatch[1]);
+        if (targetUserId === session.user_id) {
+          return noStoreJson({ error: "You cannot disable your own signed-in account." }, 400);
+        }
+
+        const body = await readJson<{ status?: string }>(request);
+        if (!body?.status || !["Active", "Disabled"].includes(body.status)) {
+          return noStoreJson({ error: "Status must be 'Active' or 'Disabled'." }, 400);
+        }
+
+        if (session.role !== "PlatformOwner") {
+          const belongs = await env.DB.prepare(
+            `SELECT id FROM user_school_memberships
+             WHERE user_id = ? AND LOWER(school_id) = LOWER(?) AND is_active = 1 AND deleted_at IS NULL LIMIT 1`
+          )
+            .bind(targetUserId, session.active_school_id)
+            .first();
+          if (!belongs) return noStoreJson({ error: "User not found in your school." }, 404);
+        }
+
+        const ts = nowIso();
+        const stmts: D1PreparedStatement[] = [
+          env.DB.prepare(
+            `UPDATE users SET status = ?, updated_at = ?, version = version + 1 WHERE id = ? AND deleted_at IS NULL`
+          ).bind(body.status, ts, targetUserId),
+          writeAuditStmt(env.DB, {
+            schoolId: session.active_school_id,
+            actorId: session.user_id,
+            actorName: session.full_name,
+            action: body.status === "Disabled" ? "USER_DISABLED" : "USER_ENABLED",
+            entityType: "user",
+            entityId: targetUserId,
+            details: `Set account ${targetUserId} status to ${body.status}.`,
+            request,
+            time: ts,
+          }),
+        ];
+        if (body.status === "Disabled") {
+          stmts.push(
+            env.DB.prepare(
+              `UPDATE user_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`
+            ).bind(ts, targetUserId)
+          );
+        }
+        await env.DB.batch(stmts);
+
+        return noStoreJson({ ok: true, id: targetUserId, status: body.status });
       }
 
       const resetPinMatch = url.pathname.match(/^\/api\/users\/([^/]+)\/reset-pin$/);
@@ -2221,21 +2869,21 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         }>(request);
 
         const ts = nowIso();
-        await env.DB.prepare(
-          `UPDATE schools
-           SET name = COALESCE(?, name),
-               motto = COALESCE(?, motto),
-               phone = COALESCE(?, phone),
-               email = COALESCE(?, email),
-               website = COALESCE(?, website),
-               physical_address = COALESCE(?, physical_address),
-               currency_code = COALESCE(?, currency_code),
-               logo_url = COALESCE(?, logo_url),
-               updated_at = ?,
-               version = version + 1
-           WHERE id = ? AND deleted_at IS NULL`
-        )
-          .bind(
+        await env.DB.batch([
+          env.DB.prepare(
+            `UPDATE schools
+             SET name = COALESCE(?, name),
+                 motto = COALESCE(?, motto),
+                 phone = COALESCE(?, phone),
+                 email = COALESCE(?, email),
+                 website = COALESCE(?, website),
+                 physical_address = COALESCE(?, physical_address),
+                 currency_code = COALESCE(?, currency_code),
+                 logo_url = COALESCE(?, logo_url),
+                 updated_at = ?,
+                 version = version + 1
+             WHERE id = ? AND deleted_at IS NULL`
+          ).bind(
             body?.name?.trim() || null,
             body?.motto?.trim() || null,
             body?.phone?.trim() || null,
@@ -2246,21 +2894,29 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
             body?.logo && body.logo.length < 500000 ? body.logo : null,
             ts,
             schoolId
-          )
-          .run();
+          ),
+          appendChangeLogStmt(env.DB, {
+            schoolId,
+            entity: "school",
+            recordId: schoolId,
+            operation: "upsert",
+            time: ts,
+            updatedBy: session.user_id,
+          }),
+          writeAuditStmt(env.DB, {
+            schoolId,
+            actorId: session.user_id,
+            actorName: session.full_name,
+            action: "SCHOOL_PROFILE_UPDATED",
+            entityType: "school",
+            entityId: schoolId,
+            details: `Updated school profile settings for "${schoolId}".`,
+            request,
+            time: ts,
+          }),
+        ]);
 
-        await writeAudit(env, {
-          schoolId,
-          actorId: session.user_id,
-          actorName: session.full_name,
-          action: "SCHOOL_PROFILE_UPDATED",
-          entityType: "school",
-          entityId: schoolId,
-          details: `Updated school profile settings for "${schoolId}".`,
-          request,
-        });
-
-        return Response.json({ ok: true, id: schoolId });
+        return noStoreJson({ ok: true, id: schoolId });
       }
 
       const deleteUserMatch = url.pathname.match(/^\/api\/users\/([^/]+)$/);
@@ -2371,6 +3027,36 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         }
       };
 
+      // Helper: resolve enrolled classIds for Student or Parent
+      const resolveEnrolledClassIds = async (
+        schoolId: string,
+        studentIds: Set<number>,
+        recordIds: Set<string>
+      ): Promise<Set<number>> => {
+        const classIds = new Set<number>();
+        if (studentIds.size === 0 && recordIds.size === 0) return classIds;
+        const { results } = await env.DB.prepare(
+          `SELECT record_id, payload FROM cloud_sync_records
+           WHERE LOWER(school_id) = LOWER(?) AND table_name = 'students' AND deleted_at IS NULL`
+        )
+          .bind(schoolId)
+          .all<{ record_id: string; payload: string }>();
+        for (const r of results || []) {
+          try {
+            const p = JSON.parse(r.payload) as Record<string, unknown>;
+            const sid = Number(p.id ?? r.record_id);
+            if (recordIds.has(r.record_id) || (Number.isFinite(sid) && studentIds.has(sid))) {
+              const sd = p.schoolData as Record<string, unknown> | undefined;
+              const cid = Number(sd?.classId ?? p.classId);
+              if (Number.isFinite(cid) && cid > 0) classIds.add(cid);
+            }
+          } catch {
+            // ignore
+          }
+        }
+        return classIds;
+      };
+
       // GET /api/assignments?classId=...&since=...&schoolId=...
       if (url.pathname === "/api/assignments" && request.method === "GET") {
         const session = await getAuthenticatedSession(request, env);
@@ -2389,10 +3075,32 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         const conditions: string[] = ["LOWER(school_id) = LOWER(?)"];
         const bindings: unknown[] = [schoolId];
 
-        if (classIdParam && /^\d+$/.test(classIdParam)) {
-          conditions.push("class_id = ?");
-          bindings.push(Number(classIdParam));
+        let allowedClassIds: Set<number> | null = null;
+        if (session.role === "Teacher") {
+          allowedClassIds = await resolveTeacherClassIdsFromCloud(env.DB, schoolId, session);
+        } else if (session.role === "Student") {
+          const idt = await resolveStudentIdentityFromCloud(env.DB, schoolId, session);
+          allowedClassIds = await resolveEnrolledClassIds(schoolId, idt.studentIds, idt.recordIds);
+        } else if (session.role === "Parent") {
+          const idt = await resolveParentStudentIdsFromCloud(env.DB, schoolId, session);
+          allowedClassIds = await resolveEnrolledClassIds(schoolId, idt.studentIds, idt.recordIds);
+        } else if (session.role === "Bursar" || session.role === "Admissions") {
+          return noStoreJson({ serverTime, assignments: [] });
         }
+
+        if (classIdParam && /^\d+$/.test(classIdParam)) {
+          const requestedCid = Number(classIdParam);
+          if (allowedClassIds && !allowedClassIds.has(requestedCid)) {
+            return noStoreJson({ serverTime, assignments: [] });
+          }
+          conditions.push("class_id = ?");
+          bindings.push(requestedCid);
+        } else if (allowedClassIds) {
+          if (allowedClassIds.size === 0 && !since) {
+            return noStoreJson({ serverTime, assignments: [] });
+          }
+        }
+
         if (since) {
           conditions.push("updated_at > ?");
           bindings.push(subtractMsIso(since, 250));
@@ -2402,7 +3110,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
 
         const { results } = await env.DB.prepare(
           `SELECT id, school_id, class_id, subject, title, instructions, due_date,
-                  max_score, teacher_id, teacher_name, attachments_json,
+                  max_score, teacher_id, teacher_name, attachments_json, version,
                   created_at, updated_at, deleted_at
            FROM assignments
            WHERE ${conditions.join(" AND ")}
@@ -2412,9 +3120,15 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           .bind(...bindings)
           .all<Record<string, unknown>>();
 
+        const filtered = (results || []).filter((r) => {
+          if (r.deleted_at) return true;
+          if (!allowedClassIds) return true;
+          return allowedClassIds.has(Number(r.class_id));
+        });
+
         return noStoreJson({
           serverTime,
-          assignments: results.map((r) => ({
+          assignments: filtered.map((r) => ({
             syncId: r.id,
             schoolId: r.school_id,
             classId: Number(r.class_id),
@@ -2426,6 +3140,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
             teacherId: r.teacher_id,
             teacherName: r.teacher_name,
             attachments: safeParseAttachments(r.attachments_json),
+            version: Number(r.version || 1),
             createdAt: r.created_at,
             updatedAt: r.updated_at,
             deletedAt: r.deleted_at || undefined,
@@ -2463,7 +3178,14 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         }
 
         if (!body?.classId || !body.title?.trim() || !body.subject?.trim()) {
-          return Response.json({ error: "Class, subject, and assignment title are required." }, { status: 400 });
+          return noStoreJson({ error: "Class, subject, and assignment title are required." }, 400);
+        }
+
+        if (session.role === "Teacher") {
+          const teacherClassIds = await resolveTeacherClassIdsFromCloud(env.DB, schoolId, session);
+          if (!teacherClassIds.has(Number(body.classId))) {
+            return noStoreJson({ error: "You can only publish assignments for your assigned classes." }, 403);
+          }
         }
 
         const syncId = body.syncId?.trim() || `asg-${crypto.randomUUID()}`;
@@ -2473,28 +3195,29 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         const attachmentsJson = JSON.stringify(Array.isArray(body.attachments) ? body.attachments : []);
 
         if (attachmentsJson.length > 16_000_000) {
-          return Response.json({ error: "Attachments exceed the maximum allowed size." }, { status: 413 });
+          return noStoreJson({ error: "Attachments exceed the maximum allowed size." }, 413);
         }
 
-        await env.DB.prepare(
-          `INSERT INTO assignments (
-             id, school_id, class_id, subject, title, instructions, due_date,
-             max_score, teacher_id, teacher_name, attachments_json, created_at, updated_at, deleted_at
-           )
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
-           ON CONFLICT(id) DO UPDATE SET
-             class_id = excluded.class_id,
-             subject = excluded.subject,
-             title = excluded.title,
-             instructions = excluded.instructions,
-             due_date = excluded.due_date,
-             max_score = excluded.max_score,
-             attachments_json = excluded.attachments_json,
-             updated_at = excluded.updated_at,
-             deleted_at = NULL
-           WHERE assignments.school_id = excluded.school_id`
-        )
-          .bind(
+        await env.DB.batch([
+          env.DB.prepare(
+            `INSERT INTO assignments (
+               id, school_id, class_id, subject, title, instructions, due_date,
+               max_score, teacher_id, teacher_name, attachments_json, version, created_at, updated_at, deleted_at
+             )
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, NULL)
+             ON CONFLICT(id) DO UPDATE SET
+               class_id = excluded.class_id,
+               subject = excluded.subject,
+               title = excluded.title,
+               instructions = excluded.instructions,
+               due_date = excluded.due_date,
+               max_score = excluded.max_score,
+               attachments_json = excluded.attachments_json,
+               version = COALESCE(assignments.version, 1) + 1,
+               updated_at = excluded.updated_at,
+               deleted_at = NULL
+             WHERE assignments.school_id = excluded.school_id`
+          ).bind(
             syncId,
             schoolId,
             Number(body.classId),
@@ -2508,21 +3231,29 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
             attachmentsJson,
             createdAt,
             ts
-          )
-          .run();
+          ),
+          appendChangeLogStmt(env.DB, {
+            schoolId,
+            entity: "assignments",
+            recordId: syncId,
+            operation: "upsert",
+            time: ts,
+            updatedBy: session.user_id,
+          }),
+          writeAuditStmt(env.DB, {
+            schoolId,
+            actorId: session.user_id,
+            actorName: session.full_name,
+            action: "ASSIGNMENT_PUBLISHED",
+            entityType: "assignment",
+            entityId: syncId,
+            details: `Published "${body.title.trim()}" (${body.subject.trim()}) to class #${body.classId}.`,
+            request,
+            time: ts,
+          }),
+        ]);
 
-        await writeAudit(env, {
-          schoolId,
-          actorId: session.user_id,
-          actorName: session.full_name,
-          action: "ASSIGNMENT_PUBLISHED",
-          entityType: "assignment",
-          entityId: syncId,
-          details: `Published "${body.title.trim()}" (${body.subject.trim()}) to class #${body.classId}.`,
-          request,
-        });
-
-        return Response.json({ ok: true, syncId, updatedAt: ts }, { status: 201 });
+        return noStoreJson({ ok: true, syncId, updatedAt: ts }, 201);
       }
 
       // DELETE /api/assignments/:syncId
@@ -2540,14 +3271,35 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           return noStoreJson({ error: "No active school bound to this session." }, 400);
         }
         const syncId = decodeURIComponent(deleteAsgMatch[1]);
+
+        if (session.role === "Teacher") {
+          const existingAsg = await env.DB.prepare(
+            `SELECT class_id FROM assignments WHERE id = ? AND LOWER(school_id) = LOWER(?) LIMIT 1`
+          )
+            .bind(syncId, schoolId)
+            .first<{ class_id: number }>();
+          const teacherClassIds = await resolveTeacherClassIdsFromCloud(env.DB, schoolId, session);
+          if (existingAsg && !teacherClassIds.has(Number(existingAsg.class_id))) {
+            return noStoreJson({ error: "You can only delete assignments in your assigned classes." }, 403);
+          }
+        }
+
         const ts = nowIso();
         await env.DB.batch([
           env.DB.prepare(
-            `UPDATE assignments SET deleted_at = ?, updated_at = ? WHERE id = ? AND LOWER(school_id) = LOWER(?)`
+            `UPDATE assignments SET deleted_at = ?, updated_at = ?, version = COALESCE(version, 1) + 1 WHERE id = ? AND LOWER(school_id) = LOWER(?)`
           ).bind(ts, ts, syncId, schoolId),
           env.DB.prepare(
-            `UPDATE assignment_submissions SET deleted_at = ?, updated_at = ? WHERE assignment_sync_id = ? AND LOWER(school_id) = LOWER(?)`
+            `UPDATE assignment_submissions SET deleted_at = ?, updated_at = ?, version = COALESCE(version, 1) + 1 WHERE assignment_sync_id = ? AND LOWER(school_id) = LOWER(?)`
           ).bind(ts, ts, syncId, schoolId),
+          appendChangeLogStmt(env.DB, {
+            schoolId,
+            entity: "assignments",
+            recordId: syncId,
+            operation: "delete",
+            time: ts,
+            updatedBy: session.user_id,
+          }),
         ]);
         return noStoreJson({ ok: true, syncId, updatedAt: ts });
       }
@@ -2571,9 +3323,9 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
 
         const conditions: string[] = ["LOWER(school_id) = LOWER(?)"];
         const bindings: unknown[] = [schoolId];
+        let teacherClassIds: Set<number> | null = null;
 
         if (session.role === "Student") {
-          // Strict privacy: a student can ONLY ever read their own private submissions
           const identity = await resolveStudentIdentityFromCloud(env.DB, schoolId, session);
           const idList = Array.from(identity.studentIds);
           const nameList = Array.from(identity.studentNames).filter(Boolean);
@@ -2594,7 +3346,6 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           }
           conditions.push(`(${orParts.join(" OR ")})`);
         } else if (session.role === "Parent") {
-          // Strict RLS: Parents may ONLY read submissions belonging to their verified linked children
           const parentIdentity = await resolveParentStudentIdsFromCloud(env.DB, schoolId, session);
           if (parentIdentity.studentIds.size === 0) {
             return noStoreJson({ serverTime, submissions: [] });
@@ -2602,7 +3353,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           if (studentIdParam && /^\d+$/.test(studentIdParam)) {
             const requestedId = Number(studentIdParam);
             if (!parentIdentity.studentIds.has(requestedId)) {
-              return noStoreJson({ serverTime, submissions: [] });
+              return noStoreJson({ error: "Forbidden: student is not linked to your account." }, 403);
             }
             conditions.push("student_id = ?");
             bindings.push(requestedId);
@@ -2613,14 +3364,23 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           }
         } else if (!ASSIGNMENT_WRITE_ROLES.has(session.role)) {
           return noStoreJson({ error: "Forbidden" }, 403);
-        } else if (studentIdParam && /^\d+$/.test(studentIdParam)) {
-          conditions.push("student_id = ?");
-          bindings.push(Number(studentIdParam));
+        } else {
+          if (session.role === "Teacher") {
+            teacherClassIds = await resolveTeacherClassIdsFromCloud(env.DB, schoolId, session);
+          }
+          if (studentIdParam && /^\d+$/.test(studentIdParam)) {
+            conditions.push("student_id = ?");
+            bindings.push(Number(studentIdParam));
+          }
         }
 
         if (classIdParam && /^\d+$/.test(classIdParam)) {
+          const requestedCid = Number(classIdParam);
+          if (teacherClassIds && !teacherClassIds.has(requestedCid)) {
+            return noStoreJson({ serverTime, submissions: [] });
+          }
           conditions.push("class_id = ?");
-          bindings.push(Number(classIdParam));
+          bindings.push(requestedCid);
         }
         if (assignmentSyncId) {
           conditions.push("assignment_sync_id = ?");
@@ -2636,6 +3396,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         const { results } = await env.DB.prepare(
           `SELECT id, school_id, assignment_sync_id, class_id, student_id, student_user_id,
                   student_name, answer_text, attachments_json, submitted_at,
+                  device_time, server_time, is_late_offline, version,
                   score, max_score, grade, feedback, graded_by, graded_at, updated_at, deleted_at
            FROM assignment_submissions
            WHERE ${conditions.join(" AND ")}
@@ -2645,9 +3406,15 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           .bind(...bindings)
           .all<Record<string, unknown>>();
 
+        const filteredSubs = (results || []).filter((r) => {
+          if (r.deleted_at) return true;
+          if (!teacherClassIds) return true;
+          return teacherClassIds.has(Number(r.class_id));
+        });
+
         return noStoreJson({
           serverTime,
-          submissions: results.map((r) => ({
+          submissions: filteredSubs.map((r) => ({
             syncId: r.id,
             schoolId: r.school_id,
             assignmentSyncId: r.assignment_sync_id,
@@ -2658,6 +3425,10 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
             answerText: r.answer_text || "",
             attachments: safeParseAttachments(r.attachments_json),
             submittedAt: r.submitted_at,
+            deviceTime: r.device_time || undefined,
+            serverTime: r.server_time || undefined,
+            isLateOffline: r.is_late_offline === 1,
+            version: Number(r.version || 1),
             score: r.score !== null && r.score !== undefined ? Number(r.score) : undefined,
             maxScore: r.max_score !== null && r.max_score !== undefined ? Number(r.max_score) : undefined,
             grade: r.grade || undefined,
@@ -2691,6 +3462,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           attachments?: unknown[];
           maxScore?: number;
           submittedAt?: string;
+          deviceTime?: string;
         }>(request);
 
         const schoolId = resolveSchoolIdForSession(session, body?.schoolId || url.searchParams.get("schoolId"));
@@ -2699,25 +3471,44 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         }
 
         if (!body?.assignmentSyncId || !body.studentId || !body.classId) {
-          return Response.json({ error: "Assignment, student, and class details are required." }, { status: 400 });
+          return noStoreJson({ error: "Assignment, student, and class details are required." }, 400);
+        }
+
+        if (session.role === "Student") {
+          const identity = await resolveStudentIdentityFromCloud(env.DB, schoolId, session);
+          if (identity.studentIds.size > 0 && !identity.studentIds.has(Number(body.studentId))) {
+            return noStoreJson({ error: "You can only submit work under your own student ID." }, 403);
+          }
+        } else if (session.role === "Teacher") {
+          const teacherClassIds = await resolveTeacherClassIdsFromCloud(env.DB, schoolId, session);
+          if (!teacherClassIds.has(Number(body.classId))) {
+            return noStoreJson({ error: "Forbidden: class not assigned to you." }, 403);
+          }
         }
 
         const ts = nowIso();
+        const deviceTime = body.deviceTime || body.submittedAt || ts;
         const submittedAt = body.submittedAt || ts;
         const syncId = body.syncId?.trim() || `sub-${crypto.randomUUID()}`;
         const attachmentsJson = JSON.stringify(Array.isArray(body.attachments) ? body.attachments : []);
 
         if (attachmentsJson.length > 16_000_000) {
-          return Response.json({ error: "Attachments exceed the maximum allowed size." }, { status: 413 });
+          return noStoreJson({ error: "Attachments exceed the maximum allowed size." }, 413);
         }
 
-        // Prevent a student from overwriting another student's submission
-        const existing = await env.DB.prepare(
-          `SELECT id, student_user_id FROM assignment_submissions
-           WHERE school_id = ? AND assignment_sync_id = ? AND student_id = ? LIMIT 1`
-        )
-          .bind(schoolId, body.assignmentSyncId, Number(body.studentId))
-          .first<{ id: string; student_user_id: string | null }>();
+        const [existing, assignmentRow] = await Promise.all([
+          env.DB.prepare(
+            `SELECT id, student_user_id FROM assignment_submissions
+             WHERE school_id = ? AND assignment_sync_id = ? AND student_id = ? LIMIT 1`
+          )
+            .bind(schoolId, body.assignmentSyncId, Number(body.studentId))
+            .first<{ id: string; student_user_id: string | null }>(),
+          env.DB.prepare(
+            `SELECT due_date FROM assignments WHERE id = ? AND LOWER(school_id) = LOWER(?) LIMIT 1`
+          )
+            .bind(body.assignmentSyncId, schoolId)
+            .first<{ due_date: string }>(),
+        ]);
 
         if (
           existing &&
@@ -2725,29 +3516,37 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           existing.student_user_id &&
           existing.student_user_id !== session.user_id
         ) {
-          return Response.json({ error: "You can only update your own submission." }, { status: 403 });
+          return noStoreJson({ error: "You can only update your own submission." }, 403);
         }
+
+        const dueCutoff = assignmentRow?.due_date ? `${assignmentRow.due_date.slice(0, 10)}T23:59:59.999Z` : null;
+        const isLateOffline = dueCutoff && (deviceTime > dueCutoff || ts > dueCutoff) ? 1 : 0;
 
         const finalSyncId = existing?.id || syncId;
         const studentUserId = session.role === "Student" ? session.user_id : existing?.student_user_id || null;
 
-        await env.DB.prepare(
-          `INSERT INTO assignment_submissions (
-             id, school_id, assignment_sync_id, class_id, student_id, student_user_id,
-             student_name, answer_text, attachments_json, submitted_at, max_score, updated_at, deleted_at
-           )
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
-           ON CONFLICT(school_id, assignment_sync_id, student_id) DO UPDATE SET
-             student_user_id = COALESCE(excluded.student_user_id, assignment_submissions.student_user_id),
-             student_name = excluded.student_name,
-             answer_text = excluded.answer_text,
-             attachments_json = excluded.attachments_json,
-             submitted_at = excluded.submitted_at,
-             max_score = COALESCE(excluded.max_score, assignment_submissions.max_score),
-             updated_at = excluded.updated_at,
-             deleted_at = NULL`
-        )
-          .bind(
+        await env.DB.batch([
+          env.DB.prepare(
+            `INSERT INTO assignment_submissions (
+               id, school_id, assignment_sync_id, class_id, student_id, student_user_id,
+               student_name, answer_text, attachments_json, submitted_at, device_time, server_time,
+               is_late_offline, max_score, version, updated_at, deleted_at
+             )
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, NULL)
+             ON CONFLICT(school_id, assignment_sync_id, student_id) DO UPDATE SET
+               student_user_id = COALESCE(excluded.student_user_id, assignment_submissions.student_user_id),
+               student_name = excluded.student_name,
+               answer_text = excluded.answer_text,
+               attachments_json = excluded.attachments_json,
+               submitted_at = excluded.submitted_at,
+               device_time = excluded.device_time,
+               server_time = excluded.server_time,
+               is_late_offline = excluded.is_late_offline,
+               max_score = COALESCE(excluded.max_score, assignment_submissions.max_score),
+               version = COALESCE(assignment_submissions.version, 1) + 1,
+               updated_at = excluded.updated_at,
+               deleted_at = NULL`
+          ).bind(
             finalSyncId,
             schoolId,
             body.assignmentSyncId,
@@ -2758,23 +3557,34 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
             (body.answerText || "").trim(),
             attachmentsJson,
             submittedAt,
+            deviceTime,
+            ts,
+            isLateOffline,
             body.maxScore ? Number(body.maxScore) : 100,
             ts
-          )
-          .run();
+          ),
+          appendChangeLogStmt(env.DB, {
+            schoolId,
+            entity: "assignmentSubmissions",
+            recordId: finalSyncId,
+            operation: "upsert",
+            time: ts,
+            updatedBy: session.user_id,
+          }),
+          writeAuditStmt(env.DB, {
+            schoolId,
+            actorId: session.user_id,
+            actorName: session.full_name,
+            action: "ASSIGNMENT_SUBMITTED",
+            entityType: "assignment_submission",
+            entityId: finalSyncId,
+            details: `Private submission recorded for assignment ${body.assignmentSyncId} by ${body.studentName?.trim() || session.full_name}${isLateOffline ? " [late offline/server]" : ""}.`,
+            request,
+            time: ts,
+          }),
+        ]);
 
-        await writeAudit(env, {
-          schoolId,
-          actorId: session.user_id,
-          actorName: session.full_name,
-          action: "ASSIGNMENT_SUBMITTED",
-          entityType: "assignment_submission",
-          entityId: finalSyncId,
-          details: `Private submission recorded for assignment ${body.assignmentSyncId} by ${body.studentName?.trim() || session.full_name}.`,
-          request,
-        });
-
-        return Response.json({ ok: true, syncId: finalSyncId, submittedAt, updatedAt: ts }, { status: 201 });
+        return noStoreJson({ ok: true, syncId: finalSyncId, submittedAt, deviceTime, serverTime: ts, isLateOffline: isLateOffline === 1, updatedAt: ts }, 201);
       }
 
       // PATCH /api/assignment-submissions/:syncId/grade
@@ -2796,6 +3606,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           feedback?: string;
           gradedBy?: string;
           gradedAt?: string;
+          baseVersion?: number;
         }>(request);
 
         const schoolId = resolveSchoolIdForSession(session, body?.schoolId || url.searchParams.get("schoolId"));
@@ -2803,6 +3614,26 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           return noStoreJson({ error: "No active school bound to this session." }, 400);
         }
 
+        const existingSub = await env.DB.prepare(
+          `SELECT id, class_id, score, max_score, grade, feedback, graded_by, version
+           FROM assignment_submissions
+           WHERE id = ? AND LOWER(school_id) = LOWER(?) AND deleted_at IS NULL LIMIT 1`
+        )
+          .bind(syncId, schoolId)
+          .first<Record<string, unknown>>();
+
+        if (!existingSub) {
+          return noStoreJson({ error: "Submission not found." }, 404);
+        }
+
+        if (session.role === "Teacher") {
+          const teacherClassIds = await resolveTeacherClassIdsFromCloud(env.DB, schoolId, session);
+          if (!teacherClassIds.has(Number(existingSub.class_id))) {
+            return noStoreJson({ error: "You can only grade submissions in your assigned classes." }, 403);
+          }
+        }
+
+        const currentVersion = Number(existingSub.version || 1);
         const maxScore = Math.max(1, Number(body?.maxScore) || 100);
         const numericScore = Math.max(0, Math.min(maxScore, Number(body?.score) || 0));
         const percent = Math.round((numericScore / maxScore) * 100);
@@ -2810,12 +3641,40 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         const ts = nowIso();
         const gradedAt = body?.gradedAt || ts;
 
-        await env.DB.prepare(
-          `UPDATE assignment_submissions
-           SET score = ?, max_score = ?, grade = ?, feedback = ?, graded_by = ?, graded_at = ?, updated_at = ?
-           WHERE id = ? AND LOWER(school_id) = LOWER(?) AND deleted_at IS NULL`
-        )
-          .bind(
+        if (body?.baseVersion !== undefined && currentVersion > Number(body.baseVersion)) {
+          const conflictId = `cnf-${crypto.randomUUID()}`;
+          await env.DB.prepare(
+            `INSERT INTO conflicts (id, school_id, entity, record_id, base_version, server_version, incoming_payload, current_payload, submitted_by, submitted_by_name, status, created_at)
+             VALUES (?, ?, 'assignmentSubmissions', ?, ?, ?, ?, ?, ?, ?, 'Open', ?)`
+          )
+            .bind(
+              conflictId,
+              schoolId,
+              syncId,
+              Number(body.baseVersion),
+              currentVersion,
+              JSON.stringify({ score: numericScore, maxScore, grade, feedback: body.feedback || "" }),
+              JSON.stringify({
+                score: existingSub.score,
+                maxScore: existingSub.max_score,
+                grade: existingSub.grade,
+                feedback: existingSub.feedback,
+                gradedBy: existingSub.graded_by,
+              }),
+              session.user_id,
+              session.full_name,
+              ts
+            )
+            .run();
+          return noStoreJson({ error: "Mark conflict detected. Another grade edit arrived first.", conflictId, serverVersion: currentVersion }, 409);
+        }
+
+        await env.DB.batch([
+          env.DB.prepare(
+            `UPDATE assignment_submissions
+             SET score = ?, max_score = ?, grade = ?, feedback = ?, graded_by = ?, graded_at = ?, updated_at = ?, version = COALESCE(version, 1) + 1
+             WHERE id = ? AND LOWER(school_id) = LOWER(?) AND deleted_at IS NULL`
+          ).bind(
             numericScore,
             maxScore,
             grade,
@@ -2825,21 +3684,29 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
             ts,
             syncId,
             schoolId
-          )
-          .run();
+          ),
+          appendChangeLogStmt(env.DB, {
+            schoolId,
+            entity: "assignmentSubmissions",
+            recordId: syncId,
+            operation: "upsert",
+            time: ts,
+            updatedBy: session.user_id,
+          }),
+          writeAuditStmt(env.DB, {
+            schoolId,
+            actorId: session.user_id,
+            actorName: session.full_name,
+            action: "ASSIGNMENT_GRADED",
+            entityType: "assignment_submission",
+            entityId: syncId,
+            details: `Graded submission ${syncId}: ${numericScore}/${maxScore} (${percent}%, Grade ${grade}).`,
+            request,
+            time: ts,
+          }),
+        ]);
 
-        await writeAudit(env, {
-          schoolId,
-          actorId: session.user_id,
-          actorName: session.full_name,
-          action: "ASSIGNMENT_GRADED",
-          entityType: "assignment_submission",
-          entityId: syncId,
-          details: `Graded submission ${syncId}: ${numericScore}/${maxScore} (${percent}%, Grade ${grade}).`,
-          request,
-        });
-
-        return Response.json({
+        return noStoreJson({
           ok: true,
           syncId,
           score: numericScore,
@@ -2847,11 +3714,12 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           percent,
           grade,
           gradedAt,
+          version: currentVersion + 1,
           updatedAt: ts,
         });
       }
 
-      // GET /api/sync/version — ultra-lightweight version stamp for instant multi-device change detection
+      // GET /api/sync/version — ultra-lightweight version stamp
       if (url.pathname === "/api/sync/version" && request.method === "GET") {
         const session = await getAuthenticatedSession(request, env);
         if (!session) return noStoreJson({ error: "Authentication required." }, 401);
@@ -2867,7 +3735,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         return noStoreJson({ version, serverTime: nowIso(), schoolId });
       }
 
-      // GET /api/sync/stream — real-time Server-Sent Events (SSE) push stream scoped by schoolId
+      // GET /api/sync/stream — Server-Sent Events (SSE) push stream scoped by schoolId
       if (url.pathname === "/api/sync/stream" && request.method === "GET") {
         const session = await getAuthenticatedSession(request, env);
         if (!session) return noStoreJson({ error: "Authentication required." }, 401);
@@ -2906,7 +3774,6 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
                 return;
               }
 
-              // Keep SSE open for ~24s (32 x 750ms) then cleanly close so EventSource reconnects automatically
               for (let i = 0; i < 32 && !closed && !signal.aborted; i++) {
                 await new Promise((resolve) => setTimeout(resolve, 750));
                 if (closed || signal.aborted) break;
@@ -2926,7 +3793,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
                 }
               }
             } catch {
-              // terminate stream cleanly; client EventSource reconnects automatically
+              // terminate stream cleanly
             } finally {
               try {
                 controller.close();
@@ -2948,6 +3815,125 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         });
       }
 
+      // Helper: build RLS filter predicate for cloud_sync_records
+      const buildCloudSyncRlsContext = async (schoolId: string, session: SessionRow) => {
+        const [studentIdentity, parentIdentity, teacherClassIds] = await Promise.all([
+          session.role === "Student" ? resolveStudentIdentityFromCloud(env.DB, schoolId, session) : Promise.resolve(null),
+          session.role === "Parent" ? resolveParentStudentIdsFromCloud(env.DB, schoolId, session) : Promise.resolve(null),
+          session.role === "Teacher" ? resolveTeacherClassIdsFromCloud(env.DB, schoolId, session) : Promise.resolve(null),
+        ]);
+
+        const teacherStudentIds = new Set<number>();
+        if (session.role === "Teacher" && teacherClassIds && teacherClassIds.size > 0) {
+          const sRows = await env.DB.prepare(
+            `SELECT record_id, payload FROM cloud_sync_records
+             WHERE LOWER(school_id) = LOWER(?) AND table_name = 'students' AND deleted_at IS NULL`
+          )
+            .bind(schoolId)
+            .all<{ record_id: string; payload: string }>();
+          for (const sr of sRows.results || []) {
+            try {
+              const p = JSON.parse(sr.payload) as Record<string, unknown>;
+              const sd = p.schoolData as Record<string, unknown> | undefined;
+              const cid = Number(sd?.classId ?? p.classId);
+              if (Number.isFinite(cid) && teacherClassIds.has(cid)) {
+                const sid = Number(p.id ?? sr.record_id);
+                if (Number.isFinite(sid) && sid > 0) teacherStudentIds.add(sid);
+              }
+            } catch {
+              // ignore
+            }
+          }
+        }
+
+        const isRestrictedRole = session.role === "Student" || session.role === "Parent";
+        const publicTables = new Set(["classes", "notices", "calendarEvents", "settings"]);
+        const bursarTables = new Set(["classes", "students", "fees", "paymentProofs", "notices", "calendarEvents", "settings"]);
+        const admissionsTables = new Set(["classes", "students", "notices", "calendarEvents", "settings"]);
+        const teacherTables = new Set(["classes", "students", "staff", "attendance", "notices", "calendarEvents", "settings"]);
+
+        const isVisible = (rec: {
+          table: string;
+          recordId: string;
+          data: Record<string, unknown> | null;
+          deletedAt?: string | null;
+        }): boolean => {
+          if (rec.table === "notices" && !rec.deletedAt && rec.data) {
+            const ids = studentIdentity?.studentIds || parentIdentity?.studentIds;
+            if (!noticeVisibleToUser(rec.data, session.role, ids)) return false;
+          }
+          if (!isRestrictedRole) {
+            if (session.role === "Bursar") return bursarTables.has(rec.table);
+            if (session.role === "Admissions") return admissionsTables.has(rec.table);
+            if (session.role === "Teacher") {
+              if (!teacherTables.has(rec.table)) return false;
+              if (rec.deletedAt) return true;
+              if (!rec.data) return false;
+              if (rec.table === "classes" && teacherClassIds) {
+                const cid = Number(rec.data.id ?? rec.recordId);
+                return teacherClassIds.has(cid);
+              }
+              if (rec.table === "students" && teacherClassIds) {
+                const sd = rec.data.schoolData as Record<string, unknown> | undefined;
+                const cid = Number(sd?.classId ?? rec.data.classId);
+                return teacherClassIds.has(cid);
+              }
+              if (rec.table === "attendance" && teacherClassIds) {
+                const cid = Number(rec.data.classId);
+                const sid = Number(rec.data.studentId);
+                return (
+                  (Number.isFinite(cid) && teacherClassIds.has(cid)) ||
+                  (Number.isFinite(sid) && teacherStudentIds.has(sid))
+                );
+              }
+              return true;
+            }
+            return true;
+          }
+          if (publicTables.has(rec.table)) return true;
+          if (rec.table === "staff") return false;
+          if (rec.deletedAt) return true;
+          if (!rec.data) return false;
+          if (session.role === "Student" && studentIdentity) {
+            if (rec.table === "students") {
+              return studentIdentity.recordIds.has(rec.recordId);
+            }
+            if (rec.table === "fees" || rec.table === "attendance") {
+              const sid = Number(rec.data.studentId);
+              if (Number.isFinite(sid) && studentIdentity.studentIds.has(sid)) return true;
+              const sName = normalizeNameForMatch(rec.data.studentName);
+              return !!sName && studentIdentity.studentNames.has(sName);
+            }
+            return false;
+          }
+          if (session.role === "Parent" && parentIdentity) {
+            if (rec.table === "students") {
+              const sid = Number(rec.data.id ?? rec.recordId);
+              return (
+                parentIdentity.recordIds.has(rec.recordId) ||
+                (Number.isFinite(sid) && parentIdentity.studentIds.has(sid))
+              );
+            }
+            if (rec.table === "paymentProofs") {
+              const sid = Number(rec.data.studentId);
+              const submittedBy = normalizeNameForMatch(rec.data.submittedBy);
+              return (
+                (Number.isFinite(sid) && parentIdentity.studentIds.has(sid)) ||
+                (!!submittedBy && submittedBy === normalizeNameForMatch(session.full_name))
+              );
+            }
+            if (rec.table === "fees" || rec.table === "attendance") {
+              const sid = Number(rec.data.studentId);
+              return Number.isFinite(sid) && parentIdentity.studentIds.has(sid);
+            }
+            return false;
+          }
+          return false;
+        };
+
+        return { isVisible, studentIdentity, parentIdentity, teacherClassIds, teacherStudentIds };
+      };
+
       // GET /api/sync/pull?since=<ISO>&schoolId=<optional for PlatformOwner>
       if (url.pathname === "/api/sync/pull" && request.method === "GET") {
         const session = await getAuthenticatedSession(request, env);
@@ -2955,10 +3941,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
 
         const isOwner = session.is_platform_owner === 1 || session.role === "PlatformOwner";
         const requestedSchool = url.searchParams.get("schoolId")?.trim();
-        const schoolId =
-          isOwner && requestedSchool
-            ? requestedSchool
-            : session.active_school_id;
+        const schoolId = isOwner && requestedSchool ? requestedSchool : session.active_school_id;
         if (!schoolId) {
           return noStoreJson({ error: "No active school bound to this session." }, 400);
         }
@@ -2979,18 +3962,18 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         ]);
 
         const sql = sinceWithOverlap
-          ? `SELECT table_name, record_id, payload, updated_at, deleted_at, updated_by
+          ? `SELECT table_name, record_id, payload, updated_at, deleted_at, updated_by, version
              FROM cloud_sync_records
              WHERE LOWER(school_id) = LOWER(?) AND updated_at > ?
              ORDER BY updated_at ASC
              LIMIT 2500`
-          : `SELECT table_name, record_id, payload, updated_at, deleted_at, updated_by
+          : `SELECT table_name, record_id, payload, updated_at, deleted_at, updated_by, version
              FROM cloud_sync_records
              WHERE LOWER(school_id) = LOWER(?)
              ORDER BY updated_at ASC
              LIMIT 5000`;
 
-        const [rows, version, studentIdentity, parentIdentity] = await Promise.all([
+        const [rows, version, rlsCtx] = await Promise.all([
           sinceWithOverlap
             ? env.DB.prepare(sql).bind(schoolId, sinceWithOverlap).all<{
                 table_name: string;
@@ -2999,6 +3982,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
                 updated_at: string;
                 deleted_at: string | null;
                 updated_by: string | null;
+                version: number | null;
               }>()
             : env.DB.prepare(sql).bind(schoolId).all<{
                 table_name: string;
@@ -3007,21 +3991,11 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
                 updated_at: string;
                 deleted_at: string | null;
                 updated_by: string | null;
+                version: number | null;
               }>(),
           computeSchoolSyncVersion(env.DB, schoolId),
-          session.role === "Student"
-            ? resolveStudentIdentityFromCloud(env.DB, schoolId, session)
-            : Promise.resolve(null),
-          session.role === "Parent"
-            ? resolveParentStudentIdsFromCloud(env.DB, schoolId, session)
-            : Promise.resolve(null),
+          buildCloudSyncRlsContext(schoolId, session),
         ]);
-
-        const isRestrictedRole = session.role === "Student" || session.role === "Parent";
-        const publicTables = new Set(["classes", "notices", "calendarEvents", "settings"]);
-        const bursarTables = new Set(["classes", "students", "fees", "paymentProofs", "notices", "calendarEvents", "settings"]);
-        const admissionsTables = new Set(["classes", "students", "notices", "calendarEvents", "settings"]);
-        const teacherTables = new Set(["classes", "students", "staff", "attendance", "notices", "calendarEvents", "settings"]);
 
         const records = (rows.results || [])
           .filter((row) => ALLOWED_PULL_TABLES.has(row.table_name))
@@ -3036,60 +4010,13 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
               table: row.table_name,
               recordId: row.record_id,
               data,
+              version: Number(row.version || 1),
               updatedAt: row.updated_at,
               deletedAt: row.deleted_at,
               updatedBy: row.updated_by,
             };
           })
-          .filter((rec) => {
-            if (!isRestrictedRole) {
-              if (session.role === "Bursar") return bursarTables.has(rec.table);
-              if (session.role === "Admissions") return admissionsTables.has(rec.table);
-              if (session.role === "Teacher") return teacherTables.has(rec.table);
-              return true;
-            }
-            if (publicTables.has(rec.table)) return true;
-            if (rec.table === "staff") return false;
-            if (rec.deletedAt) return true;
-            if (!rec.data) return false;
-            // Strict privacy: Students only receive their own resolved record, fees, and attendance
-            if (session.role === "Student" && studentIdentity) {
-              if (rec.table === "students") {
-                return studentIdentity.recordIds.has(rec.recordId);
-              }
-              if (rec.table === "fees" || rec.table === "attendance") {
-                const sid = Number(rec.data.studentId);
-                if (Number.isFinite(sid) && studentIdentity.studentIds.has(sid)) return true;
-                const sName = normalizeNameForMatch(rec.data.studentName);
-                return !!sName && studentIdentity.studentNames.has(sName);
-              }
-              return false;
-            }
-            // Strict RLS: Parents only receive school-public data + their own linked children's records & proofs
-            if (session.role === "Parent" && parentIdentity) {
-              if (rec.table === "students") {
-                const sid = Number(rec.data.id ?? rec.recordId);
-                return (
-                  parentIdentity.recordIds.has(rec.recordId) ||
-                  (Number.isFinite(sid) && parentIdentity.studentIds.has(sid))
-                );
-              }
-              if (rec.table === "paymentProofs") {
-                const sid = Number(rec.data.studentId);
-                const submittedBy = normalizeNameForMatch(rec.data.submittedBy);
-                return (
-                  (Number.isFinite(sid) && parentIdentity.studentIds.has(sid)) ||
-                  (!!submittedBy && submittedBy === normalizeNameForMatch(session.full_name))
-                );
-              }
-              if (rec.table === "fees" || rec.table === "attendance") {
-                const sid = Number(rec.data.studentId);
-                return Number.isFinite(sid) && parentIdentity.studentIds.has(sid);
-              }
-              return false;
-            }
-            return false;
-          });
+          .filter((rec) => rlsCtx.isVisible(rec));
 
         return noStoreJson({
           serverTime,
@@ -3113,6 +4040,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
             data?: Record<string, unknown> | null;
             deleted?: boolean;
             updatedAt?: string;
+            deviceTime?: string;
           }>;
         }>(request);
 
@@ -3126,20 +4054,14 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
 
         const isOwner = session.is_platform_owner === 1 || session.role === "PlatformOwner";
         const requestedSchool = body?.schoolId?.trim();
-        const schoolId =
-          isOwner && requestedSchool
-            ? requestedSchool
-            : session.active_school_id;
+        const schoolId = isOwner && requestedSchool ? requestedSchool : session.active_school_id;
         if (!schoolId) {
           return noStoreJson({ error: "No active school bound to this session." }, 400);
         }
-        // Always stamp monotonic serverTime so device clock skew can NEVER hide updates from other devices
         const serverTime = nowIso();
 
         const isAdminRole =
-          isOwner ||
-          session.role === "TenantAdmin" ||
-          session.role === "HeadTeacher";
+          isOwner || session.role === "TenantAdmin" || session.role === "HeadTeacher";
 
         const allowedByRole = new Set<string>(
           isAdminRole
@@ -3155,6 +4077,15 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
                     : []
         );
 
+        const teacherClassIds =
+          session.role === "Teacher"
+            ? await resolveTeacherClassIdsFromCloud(env.DB, schoolId, session)
+            : null;
+        const parentIdentity =
+          session.role === "Parent"
+            ? await resolveParentStudentIdsFromCloud(env.DB, schoolId, session)
+            : null;
+
         const stmts: D1PreparedStatement[] = [];
         let applied = 0;
 
@@ -3163,21 +4094,90 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           const recordId = String(m.recordId || "").trim();
           if (!table || !recordId || !allowedByRole.has(table)) continue;
 
+          const dataObj = m.data && typeof m.data === "object" ? { ...m.data } : {};
+
+          // Enforce row-level write authorization
+          if (session.role === "Teacher" && teacherClassIds && !m.deleted) {
+            if (table === "classes") {
+              const cid = Number(dataObj.id ?? recordId);
+              if (Number.isFinite(cid) && teacherClassIds.size > 0 && !teacherClassIds.has(cid)) continue;
+            }
+            if (table === "students") {
+              const sd = dataObj.schoolData as Record<string, unknown> | undefined;
+              const cid = Number(sd?.classId ?? dataObj.classId);
+              if (Number.isFinite(cid) && !teacherClassIds.has(cid)) continue;
+            }
+            if (table === "attendance") {
+              const cid = Number(dataObj.classId);
+              if (Number.isFinite(cid) && !teacherClassIds.has(cid)) continue;
+            }
+          }
+          if (session.role === "Parent" && parentIdentity && table === "paymentProofs") {
+            const sid = Number(dataObj.studentId);
+            if (!Number.isFinite(sid) || !parentIdentity.studentIds.has(sid)) continue;
+            // Parents cannot self-approve payment proofs
+            dataObj.status = "Pending";
+            dataObj.verificationStatus = "Unverified";
+          }
+
+          if (table === "fees" && !m.deleted) {
+            // Never allow self-approved fees via raw sync/push; approvals happen strictly via /api/payments/:id/approve
+            const method = String(dataObj.paymentMethod || "");
+            if (method === "EcoCash" || method === "BankTransfer") {
+              dataObj.verificationStatus = dataObj.verificationStatus === "Verified" ? "Verified" : "Unverified";
+            }
+            if (!dataObj.receiptNumber || String(dataObj.receiptNumber).startsWith("PENDING-")) {
+              if (dataObj.receiptNumber) dataObj.provisionalReceiptNumber = dataObj.receiptNumber;
+              dataObj.receiptNumber = await generateOfficialReceiptNumber(env.DB, schoolId);
+            }
+            if (!dataObj.approvalStatus) {
+              dataObj.approvalStatus = "Pending";
+            }
+          }
+
           const deletedAt = m.deleted ? serverTime : null;
-          const payloadJson = JSON.stringify(m.data ?? {});
-          if (payloadJson.length > 2_000_000) continue; // skip oversized single records safely
+          const payloadJson = JSON.stringify(dataObj);
+          if (payloadJson.length > 2_000_000) continue;
 
           stmts.push(
             env.DB.prepare(
-              `INSERT INTO cloud_sync_records (school_id, table_name, record_id, payload, updated_at, deleted_at, updated_by)
-               VALUES (?, ?, ?, ?, ?, ?, ?)
+              `INSERT INTO cloud_sync_records (school_id, table_name, record_id, payload, updated_at, deleted_at, updated_by, version, device_time, server_time)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                ON CONFLICT(school_id, table_name, record_id) DO UPDATE SET
                  payload = excluded.payload,
                  updated_at = excluded.updated_at,
                  deleted_at = excluded.deleted_at,
-                 updated_by = excluded.updated_by`
-            ).bind(schoolId, table, recordId, payloadJson, serverTime, deletedAt, session.user_id)
+                 updated_by = excluded.updated_by,
+                 device_time = excluded.device_time,
+                 server_time = excluded.server_time,
+                 version = COALESCE(cloud_sync_records.version, 1) + 1`
+            ).bind(schoolId, table, recordId, payloadJson, serverTime, deletedAt, session.user_id, m.deviceTime || serverTime, serverTime)
           );
+          stmts.push(
+            appendChangeLogStmt(env.DB, {
+              schoolId,
+              entity: table,
+              recordId,
+              operation: m.deleted ? "delete" : "upsert",
+              time: serverTime,
+              updatedBy: session.user_id,
+            })
+          );
+          if (table === "fees" || table === "paymentProofs" || table === "students") {
+            stmts.push(
+              writeAuditStmt(env.DB, {
+                schoolId,
+                actorId: session.user_id,
+                actorName: session.full_name,
+                action: m.deleted ? `SYNC_DELETE_${table.toUpperCase()}` : `SYNC_UPSERT_${table.toUpperCase()}`,
+                entityType: table,
+                entityId: recordId,
+                details: `${m.deleted ? "Deleted" : "Updated"} ${table} #${recordId} via cloud sync.`,
+                request,
+                time: serverTime,
+              })
+            );
+          }
           applied += 1;
         }
 
@@ -3191,6 +4191,1616 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           version: serverTime,
           schoolId,
           applied,
+        });
+      }
+
+      // -------------------------------------------------------------
+      // R2 FILE STORAGE (Assignments & Payment Proof Attachments)
+      // -------------------------------------------------------------
+      if (url.pathname === "/api/files/upload" && request.method === "POST") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session) return noStoreJson({ error: "Unauthorized" }, 401);
+        if (!env.FILES_BUCKET) {
+          return noStoreJson({ error: "R2 file storage bucket is not configured." }, 503);
+        }
+
+        const schoolId = resolveSchoolIdForSession(session, url.searchParams.get("schoolId"));
+        if (!schoolId) return noStoreJson({ error: "Missing active school." }, 400);
+
+        let fileName = "attachment.bin";
+        let mimeType = "application/octet-stream";
+        let bytes: Uint8Array | null = null;
+        let entityType = "general";
+        let entityId = "";
+
+        const contentType = request.headers.get("Content-Type") || "";
+        if (contentType.includes("multipart/form-data")) {
+          const form = await request.formData();
+          const uploaded = form.get("file");
+          entityType = String(form.get("entityType") || "general").slice(0, 60);
+          entityId = String(form.get("entityId") || "").slice(0, 120);
+          if (!(uploaded instanceof File)) {
+            return noStoreJson({ error: "Missing multipart file field." }, 400);
+          }
+          fileName = uploaded.name || "attachment.bin";
+          mimeType = uploaded.type || "application/octet-stream";
+          const buf = await uploaded.arrayBuffer();
+          bytes = new Uint8Array(buf);
+        } else {
+          const body = await readJson<{
+            fileName?: string;
+            mimeType?: string;
+            base64?: string;
+            entityType?: string;
+            entityId?: string;
+          }>(request);
+          if (!body?.base64) {
+            return noStoreJson({ error: "File payload is required." }, 400);
+          }
+          fileName = body.fileName?.trim() || "attachment.bin";
+          mimeType = body.mimeType?.trim() || "application/octet-stream";
+          entityType = String(body.entityType || "general").slice(0, 60);
+          entityId = String(body.entityId || "").slice(0, 120);
+
+          const rawBase64 = body.base64.includes(",") ? body.base64.split(",")[1] : body.base64;
+          const binaryStr = atob(rawBase64);
+          bytes = new Uint8Array(binaryStr.length);
+          for (let i = 0; i < binaryStr.length; i++) {
+            bytes[i] = binaryStr.charCodeAt(i);
+          }
+        }
+
+        if (!bytes || bytes.byteLength === 0) {
+          return noStoreJson({ error: "Empty file cannot be stored." }, 400);
+        }
+        if (bytes.byteLength > 10 * 1024 * 1024) {
+          return noStoreJson({ error: "File exceeds 10 MB limit." }, 413);
+        }
+
+        const safeFileName = fileName.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 80);
+        const fileId = `file-${crypto.randomUUID()}`;
+        const r2Key = `${schoolId}/${entityType}/${fileId}-${safeFileName}`;
+        const ts = nowIso();
+
+        await env.FILES_BUCKET.put(r2Key, bytes, {
+          httpMetadata: { contentType: mimeType },
+          customMetadata: {
+            schoolId,
+            uploadedBy: session.user_id,
+            entityType,
+            entityId,
+          },
+        });
+
+        await env.DB.batch([
+          env.DB.prepare(
+            `INSERT INTO file_assets (id, school_id, r2_key, file_name, mime_type, size_bytes, uploaded_by, entity_type, entity_id, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ).bind(fileId, schoolId, r2Key, safeFileName, mimeType, bytes.byteLength, session.user_id, entityType, entityId || null, ts),
+          writeAuditStmt(env.DB, {
+            schoolId,
+            actorId: session.user_id,
+            actorName: session.full_name,
+            action: "FILE_UPLOADED_R2",
+            entityType,
+            entityId: fileId,
+            details: `Uploaded file "${safeFileName}" (${bytes.byteLength} bytes) to R2.`,
+            request,
+            time: ts,
+          }),
+        ]);
+
+        return noStoreJson(
+          {
+            ok: true,
+            id: fileId,
+            r2Key,
+            fileName: safeFileName,
+            mimeType,
+            sizeBytes: bytes.byteLength,
+            url: `/api/files/${encodeURIComponent(r2Key)}`,
+          },
+          201
+        );
+      }
+
+      if (url.pathname.startsWith("/api/files/") && request.method === "GET") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session) return noStoreJson({ error: "Unauthorized" }, 401);
+        if (!env.FILES_BUCKET) {
+          return noStoreJson({ error: "R2 file storage bucket is not configured." }, 503);
+        }
+
+        const r2Key = decodeURIComponent(url.pathname.slice("/api/files/".length));
+        if (!r2Key) return noStoreJson({ error: "Missing file key." }, 400);
+
+        const asset = await env.DB.prepare(
+          `SELECT id, school_id, r2_key, file_name, mime_type, uploaded_by, entity_type, entity_id
+           FROM file_assets WHERE r2_key = ? LIMIT 1`
+        )
+          .bind(r2Key)
+          .first<{
+            id: string;
+            school_id: string;
+            r2_key: string;
+            file_name: string;
+            mime_type: string;
+            uploaded_by: string;
+            entity_type: string | null;
+            entity_id: string | null;
+          }>();
+
+        if (!asset) {
+          return noStoreJson({ error: "File not found." }, 404);
+        }
+
+        if (
+          session.role !== "PlatformOwner" &&
+          asset.school_id.toLowerCase() !== (session.active_school_id || "").toLowerCase()
+        ) {
+          return noStoreJson({ error: "Forbidden: cross-school file access blocked." }, 403);
+        }
+
+        // Strict Student/Parent file ownership check
+        if (session.role === "Student" || session.role === "Parent") {
+          const isUploader = asset.uploaded_by === session.user_id;
+          if (!isUploader && asset.entity_type !== "assignment") {
+            let allowed = false;
+            if (asset.entity_type === "assignment_submission" && asset.entity_id) {
+              const subRow = await env.DB.prepare(
+                `SELECT student_id, student_user_id FROM assignment_submissions WHERE id = ? AND LOWER(school_id) = LOWER(?) LIMIT 1`
+              )
+                .bind(asset.entity_id, asset.school_id)
+                .first<{ student_id: number; student_user_id: string | null }>();
+              if (subRow) {
+                if (session.role === "Student") {
+                  const idt = await resolveStudentIdentityFromCloud(env.DB, asset.school_id, session);
+                  allowed = subRow.student_user_id === session.user_id || idt.studentIds.has(Number(subRow.student_id));
+                } else {
+                  const pidt = await resolveParentStudentIdsFromCloud(env.DB, asset.school_id, session);
+                  allowed = pidt.studentIds.has(Number(subRow.student_id));
+                }
+              }
+            }
+            if (!allowed) {
+              return noStoreJson({ error: "Forbidden: you cannot access another student's private attachment." }, 403);
+            }
+          }
+        }
+
+        const obj = await env.FILES_BUCKET.get(r2Key);
+        if (!obj) return noStoreJson({ error: "File object missing from R2." }, 404);
+
+        const headers = new Headers();
+        headers.set("Content-Type", asset.mime_type || "application/octet-stream");
+        headers.set("Content-Disposition", `inline; filename="${asset.file_name}"`);
+        headers.set("Cache-Control", "private, max-age=3600");
+        return new Response(obj.body, { status: 200, headers });
+      }
+
+      // -------------------------------------------------------------
+      // ONLINE-ONLY PAYMENT APPROVALS, VERIFICATION & REVERSALS
+      // -------------------------------------------------------------
+      const paymentActionMatch = url.pathname.match(/^\/api\/payments\/([^/]+)\/(approve|verify|reject|reverse)$/);
+      if (paymentActionMatch && request.method === "POST") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session) {
+          return noStoreJson({ error: "Authentication required or session expired." }, 401);
+        }
+
+        const APPROVAL_ROLES = new Set(["PlatformOwner", "TenantAdmin", "HeadTeacher", "Bursar"]);
+        if (!APPROVAL_ROLES.has(session.role)) {
+          return noStoreJson({ error: "Only the Bursar or an authorised Administrator can approve, verify, reject, or reverse payments." }, 403);
+        }
+
+        const paymentId = decodeURIComponent(paymentActionMatch[1]);
+        const rawAction = paymentActionMatch[2];
+        const actionLabel =
+          rawAction === "approve"
+            ? "Approve"
+            : rawAction === "verify"
+              ? "Verify"
+              : rawAction === "reject"
+                ? "Reject"
+                : "Reverse";
+
+        const body = await readJson<{
+          schoolId?: string;
+          reason?: string;
+          notes?: string;
+        }>(request);
+
+        const schoolId = resolveSchoolIdForSession(session, body?.schoolId || url.searchParams.get("schoolId"));
+        if (!schoolId) {
+          return noStoreJson({ error: "No active school bound to this session." }, 400);
+        }
+
+        const reason = (body?.reason || body?.notes || "").trim();
+        if ((rawAction === "reject" || rawAction === "reverse") && reason.length < 3) {
+          return noStoreJson({ error: `A clear reason is required to ${rawAction} a payment.` }, 400);
+        }
+
+        const row = await env.DB.prepare(
+          `SELECT table_name, record_id, payload, version
+           FROM cloud_sync_records
+           WHERE LOWER(school_id) = LOWER(?) AND table_name IN ('fees', 'paymentProofs') AND record_id = ? AND deleted_at IS NULL
+           LIMIT 1`
+        )
+          .bind(schoolId, paymentId)
+          .first<{ table_name: string; record_id: string; payload: string; version: number | null }>();
+
+        if (!row) {
+          return noStoreJson({ error: "Payment record not found." }, 404);
+        }
+
+        let payload: Record<string, unknown> = {};
+        try {
+          payload = JSON.parse(row.payload) as Record<string, unknown>;
+        } catch {
+          payload = {};
+        }
+
+        if (payload.reversalStatus === "Reversed") {
+          return noStoreJson({ error: "This payment has already been reversed." }, 409);
+        }
+
+        if (rawAction === "approve" && (payload.approvalStatus === "Approved" || (row.table_name === "paymentProofs" && payload.status === "Approved"))) {
+          return noStoreJson({ error: "Double approval blocked: this payment is already approved." }, 409);
+        }
+
+        if (rawAction === "verify" && payload.verificationStatus === "Verified") {
+          return noStoreJson({ error: "This payment is already marked Verified." }, 409);
+        }
+
+        const ts = nowIso();
+        let officialReceiptNumber = String(payload.receiptNumber || payload.officialReceiptNumber || "");
+        if ((rawAction === "approve" || rawAction === "verify") && (!officialReceiptNumber || officialReceiptNumber.startsWith("PENDING-"))) {
+          if (officialReceiptNumber) payload.provisionalReceiptNumber = officialReceiptNumber;
+          officialReceiptNumber = await generateOfficialReceiptNumber(env.DB, schoolId);
+          payload.receiptNumber = officialReceiptNumber;
+          payload.officialReceiptNumber = officialReceiptNumber;
+        }
+
+        if (rawAction === "verify") {
+          payload.verificationStatus = "Verified";
+          payload.verifiedBy = session.full_name;
+          payload.verifiedAt = ts;
+          if (reason) payload.notes = reason;
+        } else if (rawAction === "approve") {
+          payload.approvalStatus = "Approved";
+          payload.approvedBy = session.full_name;
+          payload.approvedById = session.user_id;
+          payload.approvedAt = ts;
+          if (reason) payload.approvalReason = reason;
+          if (row.table_name === "paymentProofs") {
+            payload.status = "Approved";
+            payload.reviewedBy = session.full_name;
+            payload.reviewedAt = ts;
+            payload.verificationStatus = "Verified";
+          } else {
+            const method = String(payload.paymentMethod || "");
+            if (method !== "EcoCash" && method !== "BankTransfer") {
+              payload.verificationStatus = "Verified";
+              payload.verifiedBy = session.full_name;
+              payload.verifiedAt = ts;
+            }
+          }
+        } else if (rawAction === "reject") {
+          payload.approvalStatus = "Rejected";
+          payload.status = "Rejected";
+          payload.approvalReason = reason;
+          payload.reviewedBy = session.full_name;
+          payload.reviewedAt = ts;
+        } else if (rawAction === "reverse") {
+          payload.reversalStatus = "Reversed";
+          payload.reversalReason = reason;
+          payload.reversedBy = session.full_name;
+          payload.reversedAt = ts;
+        }
+
+        payload.syncStatus = "Synced";
+        const nextVersion = Number(row.version || 1) + 1;
+        payload.version = nextVersion;
+
+        const approvalId = `pap-${crypto.randomUUID()}`;
+        await env.DB.batch([
+          env.DB.prepare(
+            `UPDATE cloud_sync_records
+             SET payload = ?, updated_at = ?, updated_by = ?, server_time = ?, version = ?
+             WHERE LOWER(school_id) = LOWER(?) AND table_name = ? AND record_id = ?`
+          ).bind(
+            JSON.stringify(payload),
+            ts,
+            session.user_id,
+            ts,
+            nextVersion,
+            schoolId,
+            row.table_name,
+            row.record_id
+          ),
+          env.DB.prepare(
+            `INSERT INTO payment_approvals (id, school_id, payment_id, action, actor_id, actor_name, reason, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+          ).bind(approvalId, schoolId, paymentId, actionLabel, session.user_id, session.full_name, reason || null, ts),
+          appendChangeLogStmt(env.DB, {
+            schoolId,
+            entity: row.table_name,
+            recordId: row.record_id,
+            operation: "upsert",
+            time: ts,
+            updatedBy: session.user_id,
+          }),
+          writeAuditStmt(env.DB, {
+            schoolId,
+            actorId: session.user_id,
+            actorName: session.full_name,
+            action: `PAYMENT_${actionLabel.toUpperCase()}`,
+            entityType: row.table_name,
+            entityId: paymentId,
+            details: `${actionLabel} on ${row.table_name} #${paymentId} (${officialReceiptNumber || "no receipt"}).${reason ? ` Reason: ${reason}` : ""}`,
+            request,
+            time: ts,
+          }),
+        ]);
+
+        return noStoreJson({
+          ok: true,
+          id: paymentId,
+          action: actionLabel,
+          officialReceiptNumber: officialReceiptNumber || undefined,
+          version: nextVersion,
+          payload,
+          updatedAt: ts,
+        });
+      }
+
+      // -------------------------------------------------------------
+      // PAGINATED CHANGE LOG FEED (GET /api/changes?since=cursor)
+      // -------------------------------------------------------------
+      if (url.pathname === "/api/changes" && request.method === "GET") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session) return noStoreJson({ error: "Authentication required." }, 401);
+
+        const isOwner = session.is_platform_owner === 1 || session.role === "PlatformOwner";
+        const requestedSchool = url.searchParams.get("schoolId")?.trim();
+        const schoolId = isOwner && requestedSchool ? requestedSchool : session.active_school_id;
+        if (!schoolId) {
+          return noStoreJson({ error: "No active school bound to this session." }, 400);
+        }
+
+        const sinceParam = url.searchParams.get("since");
+        const sinceCursor = sinceParam && /^\d+$/.test(sinceParam) ? Number(sinceParam) : 0;
+        const limit = Math.max(1, Math.min(250, Number(url.searchParams.get("limit") || 100)));
+        const serverTime = nowIso();
+
+        const [latestRow, rlsCtx] = await Promise.all([
+          env.DB.prepare(
+            `SELECT COALESCE(MAX(seq), 0) AS latestSeq FROM change_log WHERE LOWER(school_id) = LOWER(?)`
+          )
+            .bind(schoolId)
+            .first<{ latestSeq: number }>(),
+          buildCloudSyncRlsContext(schoolId, session),
+        ]);
+
+        const latestSeq = Number(latestRow?.latestSeq || 0);
+
+        // If cursor is 0, return initial cursor + changes fetched from /api/sync/pull snapshot
+        if (sinceCursor === 0) {
+          const allRows = await env.DB.prepare(
+            `SELECT table_name, record_id, payload, updated_at, deleted_at, updated_by, version
+             FROM cloud_sync_records
+             WHERE LOWER(school_id) = LOWER(?)
+             ORDER BY updated_at ASC
+             LIMIT 5000`
+          )
+            .bind(schoolId)
+            .all<{
+              table_name: string;
+              record_id: string;
+              payload: string;
+              updated_at: string;
+              deleted_at: string | null;
+              updated_by: string | null;
+              version: number | null;
+            }>();
+
+          const changes = (allRows.results || [])
+            .map((row) => {
+              let data: Record<string, unknown> | null = null;
+              try {
+                data = JSON.parse(row.payload) as Record<string, unknown>;
+              } catch {
+                data = null;
+              }
+              return {
+                seq: latestSeq,
+                entity: row.table_name,
+                recordId: row.record_id,
+                operation: row.deleted_at ? ("delete" as const) : ("upsert" as const),
+                time: row.updated_at,
+                version: Number(row.version || 1),
+                deletedAt: row.deleted_at,
+                updatedBy: row.updated_by,
+                data,
+              };
+            })
+            .filter((item) =>
+              rlsCtx.isVisible({
+                table: item.entity,
+                recordId: item.recordId,
+                data: item.data,
+                deletedAt: item.deletedAt,
+              })
+            );
+
+          return noStoreJson({
+            serverTime,
+            schoolId,
+            cursor: latestSeq,
+            latestSeq,
+            hasMore: false,
+            fullSnapshot: true,
+            changes,
+          });
+        }
+
+        // Incremental cursor query: seq > sinceCursor
+        const { results: logRows } = await env.DB.prepare(
+          `SELECT seq, school_id, entity, record_id, operation, time, updated_by
+           FROM change_log
+           WHERE LOWER(school_id) = LOWER(?) AND seq > ?
+           ORDER BY seq ASC
+           LIMIT ?`
+        )
+          .bind(schoolId, sinceCursor, limit + 1)
+          .all<{
+            seq: number;
+            school_id: string;
+            entity: string;
+            record_id: string;
+            operation: string;
+            time: string;
+            updated_by: string | null;
+          }>();
+
+        const hasMore = (logRows || []).length > limit;
+        const pageRows = (logRows || []).slice(0, limit);
+        const nextCursor = pageRows.length > 0 ? Number(pageRows[pageRows.length - 1].seq) : sinceCursor;
+
+        // Deduplicate by entity:record_id keeping highest seq in page
+        const latestByKey = new Map<string, (typeof pageRows)[number]>();
+        for (const r of pageRows) {
+          latestByKey.set(`${r.entity}:${r.record_id}`, r);
+        }
+
+        const changes: Array<{
+          seq: number;
+          entity: string;
+          recordId: string;
+          operation: string;
+          time: string;
+          version: number;
+          deletedAt: string | null;
+          updatedBy: string | null;
+          data: Record<string, unknown> | null;
+        }> = [];
+
+        for (const entry of latestByKey.values()) {
+          if (entry.entity === "assignments") {
+            const asg = await env.DB.prepare(
+              `SELECT id, school_id, class_id, subject, title, instructions, due_date,
+                      max_score, teacher_id, teacher_name, attachments_json, version,
+                      created_at, updated_at, deleted_at
+               FROM assignments WHERE id = ? AND LOWER(school_id) = LOWER(?) LIMIT 1`
+            )
+              .bind(entry.record_id, schoolId)
+              .first<Record<string, unknown>>();
+            if (!asg) continue;
+            if (!asg.deleted_at) {
+              if (session.role === "Bursar" || session.role === "Admissions") continue;
+              if (session.role === "Teacher" && rlsCtx.teacherClassIds && !rlsCtx.teacherClassIds.has(Number(asg.class_id))) continue;
+              if ((session.role === "Student" || session.role === "Parent")) {
+                const idt = session.role === "Student" ? rlsCtx.studentIdentity : rlsCtx.parentIdentity;
+                const cids = idt ? await resolveEnrolledClassIds(schoolId, idt.studentIds, idt.recordIds) : new Set<number>();
+                if (!cids.has(Number(asg.class_id))) continue;
+              }
+            }
+            changes.push({
+              seq: Number(entry.seq),
+              entity: "assignments",
+              recordId: entry.record_id,
+              operation: asg.deleted_at ? "delete" : "upsert",
+              time: entry.time,
+              version: Number(asg.version || 1),
+              deletedAt: (asg.deleted_at as string | null) || null,
+              updatedBy: entry.updated_by,
+              data: {
+                syncId: asg.id,
+                schoolId: asg.school_id,
+                classId: Number(asg.class_id),
+                subject: asg.subject,
+                title: asg.title,
+                instructions: asg.instructions || "",
+                dueDate: asg.due_date,
+                maxScore: Number(asg.max_score) || 100,
+                teacherId: asg.teacher_id,
+                teacherName: asg.teacher_name,
+                attachments: safeParseAttachments(asg.attachments_json),
+                createdAt: asg.created_at,
+                updatedAt: asg.updated_at,
+                deletedAt: asg.deleted_at || undefined,
+              },
+            });
+            continue;
+          }
+
+          if (entry.entity === "assignmentSubmissions") {
+            const sub = await env.DB.prepare(
+              `SELECT id, school_id, assignment_sync_id, class_id, student_id, student_user_id,
+                      student_name, answer_text, attachments_json, submitted_at,
+                      device_time, server_time, is_late_offline, version,
+                      score, max_score, grade, feedback, graded_by, graded_at, updated_at, deleted_at
+               FROM assignment_submissions WHERE id = ? AND LOWER(school_id) = LOWER(?) LIMIT 1`
+            )
+              .bind(entry.record_id, schoolId)
+              .first<Record<string, unknown>>();
+            if (!sub) continue;
+            if (!sub.deleted_at) {
+              if (session.role === "Bursar" || session.role === "Admissions") continue;
+              if (session.role === "Teacher" && rlsCtx.teacherClassIds && !rlsCtx.teacherClassIds.has(Number(sub.class_id))) continue;
+              if (session.role === "Student" && rlsCtx.studentIdentity) {
+                const match =
+                  sub.student_user_id === session.user_id ||
+                  rlsCtx.studentIdentity.studentIds.has(Number(sub.student_id));
+                if (!match) continue;
+              }
+              if (session.role === "Parent" && rlsCtx.parentIdentity) {
+                if (!rlsCtx.parentIdentity.studentIds.has(Number(sub.student_id))) continue;
+              }
+            }
+            changes.push({
+              seq: Number(entry.seq),
+              entity: "assignmentSubmissions",
+              recordId: entry.record_id,
+              operation: sub.deleted_at ? "delete" : "upsert",
+              time: entry.time,
+              version: Number(sub.version || 1),
+              deletedAt: (sub.deleted_at as string | null) || null,
+              updatedBy: entry.updated_by,
+              data: {
+                syncId: sub.id,
+                schoolId: sub.school_id,
+                assignmentSyncId: sub.assignment_sync_id,
+                classId: Number(sub.class_id),
+                studentId: Number(sub.student_id),
+                studentUserId: sub.student_user_id || undefined,
+                studentName: sub.student_name,
+                answerText: sub.answer_text || "",
+                attachments: safeParseAttachments(sub.attachments_json),
+                submittedAt: sub.submitted_at,
+                deviceTime: sub.device_time || undefined,
+                serverTime: sub.server_time || undefined,
+                isLateOffline: sub.is_late_offline === 1,
+                score: sub.score !== null && sub.score !== undefined ? Number(sub.score) : undefined,
+                maxScore: sub.max_score !== null && sub.max_score !== undefined ? Number(sub.max_score) : undefined,
+                grade: sub.grade || undefined,
+                feedback: sub.feedback || undefined,
+                gradedBy: sub.graded_by || undefined,
+                gradedAt: sub.graded_at || undefined,
+                updatedAt: sub.updated_at,
+                deletedAt: sub.deleted_at || undefined,
+              },
+            });
+            continue;
+          }
+
+          if (entry.entity === "school") {
+            const sRow = await env.DB.prepare(`SELECT * FROM schools WHERE id = ? LIMIT 1`)
+              .bind(entry.record_id)
+              .first<Record<string, unknown>>();
+            if (sRow) {
+              changes.push({
+                seq: Number(entry.seq),
+                entity: "school",
+                recordId: entry.record_id,
+                operation: entry.operation,
+                time: entry.time,
+                version: Number(sRow.version || 1),
+                deletedAt: (sRow.deleted_at as string | null) || null,
+                updatedBy: entry.updated_by,
+                data: sanitizeSchoolRow(sRow),
+              });
+            }
+            continue;
+          }
+
+          // Standard cloud_sync_records entity
+          const csr = await env.DB.prepare(
+            `SELECT payload, version, updated_at, deleted_at, updated_by
+             FROM cloud_sync_records
+             WHERE LOWER(school_id) = LOWER(?) AND table_name = ? AND record_id = ? LIMIT 1`
+          )
+            .bind(schoolId, entry.entity, entry.record_id)
+            .first<{
+              payload: string;
+              version: number | null;
+              updated_at: string;
+              deleted_at: string | null;
+              updated_by: string | null;
+            }>();
+
+          let data: Record<string, unknown> | null = null;
+          if (csr?.payload) {
+            try {
+              data = JSON.parse(csr.payload) as Record<string, unknown>;
+            } catch {
+              data = null;
+            }
+          }
+
+          const deletedAt = csr?.deleted_at || (entry.operation === "delete" ? entry.time : null);
+          if (
+            !rlsCtx.isVisible({
+              table: entry.entity,
+              recordId: entry.record_id,
+              data,
+              deletedAt,
+            })
+          ) {
+            continue;
+          }
+
+          changes.push({
+            seq: Number(entry.seq),
+            entity: entry.entity,
+            recordId: entry.record_id,
+            operation: deletedAt ? "delete" : "upsert",
+            time: entry.time,
+            version: Number(csr?.version || 1),
+            deletedAt,
+            updatedBy: csr?.updated_by || entry.updated_by,
+            data,
+          });
+        }
+
+        return noStoreJson({
+          serverTime,
+          schoolId,
+          cursor: nextCursor,
+          latestSeq,
+          hasMore,
+          fullSnapshot: false,
+          changes,
+        });
+      }
+
+      // -------------------------------------------------------------
+      // DEPENDENCY-ORDERED, IDEMPOTENT OFFLINE OUTBOX PROCESSOR
+      // -------------------------------------------------------------
+      if (url.pathname === "/api/sync/outbox" && request.method === "POST") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session) return noStoreJson({ error: "Authentication required or account disabled." }, 401);
+
+        const body = await readJson<{
+          schoolId?: string;
+          items?: Array<{
+            uuid?: string;
+            action?: string;
+            actionType?: string;
+            type?: string;
+            table?: string;
+            entity?: string;
+            recordId?: string;
+            operation?: "upsert" | "delete";
+            baseVersion?: number;
+            deviceTime?: string;
+            dependencyOrder?: number;
+            data?: Record<string, unknown> | null;
+          }>;
+        }>(request);
+
+        const rawItems = Array.isArray(body?.items) ? body.items : [];
+        if (rawItems.length === 0) {
+          return noStoreJson({ ok: true, serverTime: nowIso(), results: [] });
+        }
+        if (rawItems.length > 150) {
+          return noStoreJson({ error: "Outbox batch exceeds 150 items." }, 400);
+        }
+
+        const isOwner = session.is_platform_owner === 1 || session.role === "PlatformOwner";
+        const schoolId = resolveSchoolIdForSession(session, body?.schoolId);
+        if (!schoolId) {
+          return noStoreJson({ error: "No active school bound to this session." }, 400);
+        }
+
+        const ONLINE_ONLY_ACTIONS = new Set([
+          "login",
+          "logout",
+          "change_password",
+          "reset_pin",
+          "create_user",
+          "delete_user",
+          "register_school",
+          "update_school_status",
+          "second_step_signin",
+          "approve_payment",
+          "verify_payment",
+          "reject_payment",
+          "reverse_payment",
+          "ai_ask",
+        ]);
+
+        const DEPENDENCY_PRIORITY: Record<string, number> = {
+          classes: 10,
+          students: 20,
+          staff: 25,
+          fees: 30,
+          paymentProofs: 35,
+          notices: 40,
+          attendance: 45,
+          calendarEvents: 50,
+          settings: 55,
+          assignments: 60,
+          assignmentSubmissions: 70,
+        };
+
+        const sortedItems = [...rawItems].sort((a, b) => {
+          const ea = String(a.entity || a.table || "");
+          const eb = String(b.entity || b.table || "");
+          const pa = a.dependencyOrder ?? DEPENDENCY_PRIORITY[ea] ?? 50;
+          const pb = b.dependencyOrder ?? DEPENDENCY_PRIORITY[eb] ?? 50;
+          return pa - pb;
+        });
+
+        const isAdminRole =
+          isOwner || session.role === "TenantAdmin" || session.role === "HeadTeacher";
+        const allowedWriteTables = new Set<string>(
+          isAdminRole
+            ? ["classes", "students", "staff", "fees", "paymentProofs", "notices", "attendance", "calendarEvents", "settings", "assignments", "assignmentSubmissions"]
+            : session.role === "Bursar"
+              ? ["fees", "paymentProofs"]
+              : session.role === "Teacher"
+                ? ["classes", "students", "attendance", "notices", "calendarEvents", "assignments", "assignmentSubmissions"]
+                : session.role === "Admissions"
+                  ? ["students", "classes", "notices"]
+                  : session.role === "Parent"
+                    ? ["paymentProofs"]
+                    : session.role === "Student"
+                      ? ["assignmentSubmissions"]
+                      : []
+        );
+
+        const [teacherClassIds, parentIdentity, studentIdentity] = await Promise.all([
+          session.role === "Teacher" ? resolveTeacherClassIdsFromCloud(env.DB, schoolId, session) : Promise.resolve(null),
+          session.role === "Parent" ? resolveParentStudentIdsFromCloud(env.DB, schoolId, session) : Promise.resolve(null),
+          session.role === "Student" ? resolveStudentIdentityFromCloud(env.DB, schoolId, session) : Promise.resolve(null),
+        ]);
+
+        const results: Array<{
+          uuid: string;
+          entity: string;
+          recordId: string;
+          status: "Synced" | "Failed" | "Conflict";
+          version?: number;
+          officialReceiptNumber?: string;
+          duplicateWarning?: string;
+          conflictId?: string;
+          idempotentDuplicate?: boolean;
+          error?: string;
+        }> = [];
+
+        const serverTime = nowIso();
+
+        for (const item of sortedItems) {
+          const uuid = String(item.uuid || "").trim();
+          const entity = String(item.entity || item.table || "").trim();
+          const recordId = String(item.recordId || "").trim();
+          const action = String(item.action || item.actionType || item.type || "").trim();
+          const operation: "upsert" | "delete" = item.operation === "delete" ? "delete" : "upsert";
+          const deviceTime = item.deviceTime || serverTime;
+
+          if (!uuid) {
+            results.push({ uuid: "", entity, recordId, status: "Failed", error: "Missing idempotency UUID." });
+            continue;
+          }
+
+          if (ONLINE_ONLY_ACTIONS.has(action)) {
+            results.push({
+              uuid,
+              entity,
+              recordId,
+              status: "Failed",
+              error: "ONLINE_ONLY_REQUIRED: This security/approval action requires an active online request and cannot run from the offline outbox.",
+            });
+            continue;
+          }
+
+          // 1. UUID Idempotency check
+          const existingReceipt = await env.DB.prepare(
+            `SELECT client_uuid, entity, record_id, status, official_receipt_number, duplicate_warning, conflict_id
+             FROM outbox_receipts WHERE client_uuid = ? LIMIT 1`
+          )
+            .bind(uuid)
+            .first<{
+              client_uuid: string;
+              entity: string;
+              record_id: string;
+              status: string;
+              official_receipt_number: string | null;
+              duplicate_warning: string | null;
+              conflict_id: string | null;
+            }>();
+
+          if (existingReceipt) {
+            results.push({
+              uuid,
+              entity: existingReceipt.entity,
+              recordId: existingReceipt.record_id,
+              status: (existingReceipt.status as "Synced" | "Failed" | "Conflict") || "Synced",
+              officialReceiptNumber: existingReceipt.official_receipt_number || undefined,
+              duplicateWarning: existingReceipt.duplicate_warning || undefined,
+              conflictId: existingReceipt.conflict_id || undefined,
+              idempotentDuplicate: true,
+            });
+            continue;
+          }
+
+          if (!entity || !recordId || !allowedWriteTables.has(entity)) {
+            results.push({
+              uuid,
+              entity,
+              recordId,
+              status: "Failed",
+              error: `Permission denied: role ${session.role} cannot write ${entity || "unknown"}.`,
+            });
+            continue;
+          }
+
+          const incomingData = item.data && typeof item.data === "object" ? { ...item.data } : {};
+
+          // 2. Fine-grained RLS write check
+          let rlsError: string | null = null;
+          if (session.role === "Teacher" && teacherClassIds && operation === "upsert") {
+            if (entity === "assignments" || entity === "attendance" || entity === "assignmentSubmissions") {
+              const cid = Number(incomingData.classId);
+              if (Number.isFinite(cid) && !teacherClassIds.has(cid)) {
+                rlsError = "Class is not assigned to this teacher.";
+              }
+            } else if (entity === "students") {
+              const sd = incomingData.schoolData as Record<string, unknown> | undefined;
+              const cid = Number(sd?.classId ?? incomingData.classId);
+              if (Number.isFinite(cid) && !teacherClassIds.has(cid)) {
+                rlsError = "Student's class is not assigned to this teacher.";
+              }
+            }
+          } else if (session.role === "Parent" && parentIdentity) {
+            const sid = Number(incomingData.studentId);
+            if (!Number.isFinite(sid) || !parentIdentity.studentIds.has(sid)) {
+              rlsError = "Parent can only submit payment proofs for linked children.";
+            }
+          } else if (session.role === "Student" && studentIdentity) {
+            const sid = Number(incomingData.studentId);
+            if (studentIdentity.studentIds.size > 0 && (!Number.isFinite(sid) || !studentIdentity.studentIds.has(sid))) {
+              rlsError = "Student can only submit their own assignment work.";
+            }
+          }
+
+          if (rlsError) {
+            results.push({ uuid, entity, recordId, status: "Failed", error: rlsError });
+            continue;
+          }
+
+          // 3. Special handling for assignmentSubmissions
+          if (entity === "assignmentSubmissions") {
+            const asgSyncId = String(incomingData.assignmentSyncId || "");
+            const studentId = Number(incomingData.studentId || 0);
+            const classId = Number(incomingData.classId || 0);
+            if (!asgSyncId || !studentId || !classId) {
+              results.push({ uuid, entity, recordId, status: "Failed", error: "Missing assignment submission keys." });
+              continue;
+            }
+            const [existingSub, asgRow] = await Promise.all([
+              env.DB.prepare(
+                `SELECT id, student_user_id, score, max_score, grade, feedback, graded_by, version
+                 FROM assignment_submissions
+                 WHERE LOWER(school_id) = LOWER(?) AND (id = ? OR (assignment_sync_id = ? AND student_id = ?)) LIMIT 1`
+              )
+                .bind(schoolId, recordId, asgSyncId, studentId)
+                .first<Record<string, unknown>>(),
+              env.DB.prepare(
+                `SELECT due_date FROM assignments WHERE id = ? AND LOWER(school_id) = LOWER(?) LIMIT 1`
+              )
+                .bind(asgSyncId, schoolId)
+                .first<{ due_date: string }>(),
+            ]);
+
+            if (existingSub && item.baseVersion !== undefined && Number(existingSub.version || 1) > Number(item.baseVersion)) {
+              // Two offline edits to marks/submission raise a conflict instead of last-write-wins
+              const conflictId = `cnf-${crypto.randomUUID()}`;
+              await env.DB.batch([
+                env.DB.prepare(
+                  `INSERT INTO conflicts (id, school_id, entity, record_id, client_uuid, base_version, server_version, incoming_payload, current_payload, submitted_by, submitted_by_name, status, created_at)
+                   VALUES (?, ?, 'assignmentSubmissions', ?, ?, ?, ?, ?, ?, ?, ?, 'Open', ?)`
+                ).bind(
+                  conflictId,
+                  schoolId,
+                  String(existingSub.id),
+                  uuid,
+                  Number(item.baseVersion),
+                  Number(existingSub.version || 1),
+                  JSON.stringify(incomingData),
+                  JSON.stringify(existingSub),
+                  session.user_id,
+                  session.full_name,
+                  serverTime
+                ),
+                env.DB.prepare(
+                  `INSERT INTO outbox_receipts (client_uuid, school_id, user_id, entity, record_id, status, conflict_id, processed_at)
+                   VALUES (?, ?, ?, 'assignmentSubmissions', ?, 'Conflict', ?, ?)`
+                ).bind(uuid, schoolId, session.user_id, String(existingSub.id), conflictId, serverTime),
+              ]);
+              results.push({
+                uuid,
+                entity,
+                recordId: String(existingSub.id),
+                status: "Conflict",
+                conflictId,
+                error: "Version conflict: server record was modified since you edited it offline.",
+              });
+              continue;
+            }
+
+            const finalId = String(existingSub?.id || recordId);
+            const dueCutoff = asgRow?.due_date ? `${asgRow.due_date.slice(0, 10)}T23:59:59.999Z` : null;
+            const isLateOffline = dueCutoff && (deviceTime > dueCutoff || serverTime > dueCutoff) ? 1 : 0;
+            const nextVer = existingSub ? Number(existingSub.version || 1) + 1 : 1;
+
+            await env.DB.batch([
+              env.DB.prepare(
+                `INSERT INTO assignment_submissions (
+                   id, school_id, assignment_sync_id, class_id, student_id, student_user_id,
+                   student_name, answer_text, attachments_json, submitted_at, device_time, server_time,
+                   is_late_offline, max_score, score, grade, feedback, graded_by, graded_at, version, updated_at, deleted_at
+                 )
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(school_id, assignment_sync_id, student_id) DO UPDATE SET
+                   student_name = excluded.student_name,
+                   answer_text = excluded.answer_text,
+                   attachments_json = excluded.attachments_json,
+                   submitted_at = excluded.submitted_at,
+                   device_time = excluded.device_time,
+                   server_time = excluded.server_time,
+                   is_late_offline = excluded.is_late_offline,
+                   score = COALESCE(excluded.score, assignment_submissions.score),
+                   max_score = COALESCE(excluded.max_score, assignment_submissions.max_score),
+                   grade = COALESCE(excluded.grade, assignment_submissions.grade),
+                   feedback = COALESCE(excluded.feedback, assignment_submissions.feedback),
+                   graded_by = COALESCE(excluded.graded_by, assignment_submissions.graded_by),
+                   graded_at = COALESCE(excluded.graded_at, assignment_submissions.graded_at),
+                   version = COALESCE(assignment_submissions.version, 1) + 1,
+                   updated_at = excluded.updated_at,
+                   deleted_at = excluded.deleted_at`
+              ).bind(
+                finalId,
+                schoolId,
+                asgSyncId,
+                classId,
+                studentId,
+                session.role === "Student" ? session.user_id : (existingSub?.student_user_id as string | null) || null,
+                String(incomingData.studentName || session.full_name),
+                String(incomingData.answerText || ""),
+                JSON.stringify(Array.isArray(incomingData.attachments) ? incomingData.attachments : []),
+                String(incomingData.submittedAt || deviceTime),
+                deviceTime,
+                serverTime,
+                isLateOffline,
+                incomingData.maxScore !== undefined ? Number(incomingData.maxScore) : 100,
+                incomingData.score !== undefined ? Number(incomingData.score) : null,
+                incomingData.grade !== undefined ? String(incomingData.grade) : null,
+                incomingData.feedback !== undefined ? String(incomingData.feedback) : null,
+                incomingData.gradedBy !== undefined ? String(incomingData.gradedBy) : null,
+                incomingData.gradedAt !== undefined ? String(incomingData.gradedAt) : null,
+                nextVer,
+                serverTime,
+                operation === "delete" ? serverTime : null
+              ),
+              appendChangeLogStmt(env.DB, {
+                schoolId,
+                entity: "assignmentSubmissions",
+                recordId: finalId,
+                operation,
+                time: serverTime,
+                updatedBy: session.user_id,
+              }),
+              env.DB.prepare(
+                `INSERT INTO outbox_receipts (client_uuid, school_id, user_id, entity, record_id, status, processed_at)
+                 VALUES (?, ?, ?, 'assignmentSubmissions', ?, 'Synced', ?)`
+              ).bind(uuid, schoolId, session.user_id, finalId, serverTime),
+              writeAuditStmt(env.DB, {
+                schoolId,
+                actorId: session.user_id,
+                actorName: session.full_name,
+                action: "OUTBOX_ASSIGNMENT_SUBMISSION",
+                entityType: "assignment_submission",
+                entityId: finalId,
+                details: `Synced submission ${finalId} from offline outbox.`,
+                request,
+                time: serverTime,
+              }),
+            ]);
+
+            results.push({ uuid, entity, recordId: finalId, status: "Synced", version: nextVer });
+            continue;
+          }
+
+          if (entity === "assignments") {
+            const existingAsg = await env.DB.prepare(
+              `SELECT id, version, title, due_date, max_score FROM assignments WHERE id = ? AND LOWER(school_id) = LOWER(?) LIMIT 1`
+            )
+              .bind(recordId, schoolId)
+              .first<Record<string, unknown>>();
+            const nextVer = existingAsg ? Number(existingAsg.version || 1) + 1 : 1;
+
+            await env.DB.batch([
+              env.DB.prepare(
+                `INSERT INTO assignments (
+                   id, school_id, class_id, subject, title, instructions, due_date,
+                   max_score, teacher_id, teacher_name, attachments_json, version, created_at, updated_at, deleted_at
+                 )
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(id) DO UPDATE SET
+                   class_id = excluded.class_id,
+                   subject = excluded.subject,
+                   title = excluded.title,
+                   instructions = excluded.instructions,
+                   due_date = excluded.due_date,
+                   max_score = excluded.max_score,
+                   attachments_json = excluded.attachments_json,
+                   version = COALESCE(assignments.version, 1) + 1,
+                   updated_at = excluded.updated_at,
+                   deleted_at = excluded.deleted_at`
+              ).bind(
+                recordId,
+                schoolId,
+                Number(incomingData.classId || 0),
+                String(incomingData.subject || "General"),
+                String(incomingData.title || "Untitled"),
+                String(incomingData.instructions || ""),
+                String(incomingData.dueDate || serverTime.slice(0, 10)),
+                Math.max(1, Number(incomingData.maxScore) || 100),
+                session.user_id,
+                String(incomingData.teacherName || session.full_name),
+                JSON.stringify(Array.isArray(incomingData.attachments) ? incomingData.attachments : []),
+                nextVer,
+                String(incomingData.createdAt || deviceTime),
+                serverTime,
+                operation === "delete" ? serverTime : null
+              ),
+              appendChangeLogStmt(env.DB, {
+                schoolId,
+                entity: "assignments",
+                recordId,
+                operation,
+                time: serverTime,
+                updatedBy: session.user_id,
+              }),
+              env.DB.prepare(
+                `INSERT INTO outbox_receipts (client_uuid, school_id, user_id, entity, record_id, status, processed_at)
+                 VALUES (?, ?, ?, 'assignments', ?, 'Synced', ?)`
+              ).bind(uuid, schoolId, session.user_id, recordId, serverTime),
+            ]);
+            results.push({ uuid, entity, recordId, status: "Synced", version: nextVer });
+            continue;
+          }
+
+          // 4. Standard cloud_sync_records with conflict detection & append-only payment rules
+          const existingRow = await env.DB.prepare(
+            `SELECT payload, version, deleted_at, updated_by, updated_at
+             FROM cloud_sync_records
+             WHERE LOWER(school_id) = LOWER(?) AND table_name = ? AND record_id = ? LIMIT 1`
+          )
+            .bind(schoolId, entity, recordId)
+            .first<{
+              payload: string;
+              version: number | null;
+              deleted_at: string | null;
+              updated_by: string | null;
+              updated_at: string;
+            }>();
+
+          const currentVersion = Number(existingRow?.version || 1);
+          const baseVersion = item.baseVersion !== undefined ? Number(item.baseVersion) : undefined;
+          const versionConflictEntities = new Set(["students", "classes", "fees", "attendance"]);
+
+          // Detect version conflict (never silently overwrite marks, fees, enrolment, or existing payment records)
+          if (
+            existingRow &&
+            !existingRow.deleted_at &&
+            versionConflictEntities.has(entity) &&
+            baseVersion !== undefined &&
+            currentVersion > baseVersion
+          ) {
+            const conflictId = `cnf-${crypto.randomUUID()}`;
+            await env.DB.batch([
+              env.DB.prepare(
+                `INSERT INTO conflicts (id, school_id, entity, record_id, client_uuid, base_version, server_version, incoming_payload, current_payload, submitted_by, submitted_by_name, status, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Open', ?)`
+              ).bind(
+                conflictId,
+                schoolId,
+                entity,
+                recordId,
+                uuid,
+                baseVersion,
+                currentVersion,
+                JSON.stringify(incomingData),
+                existingRow.payload,
+                session.user_id,
+                session.full_name,
+                serverTime
+              ),
+              env.DB.prepare(
+                `INSERT INTO outbox_receipts (client_uuid, school_id, user_id, entity, record_id, status, conflict_id, processed_at)
+                 VALUES (?, ?, ?, ?, ?, 'Conflict', ?, ?)`
+              ).bind(uuid, schoolId, session.user_id, entity, recordId, conflictId, serverTime),
+            ]);
+
+            results.push({
+              uuid,
+              entity,
+              recordId,
+              status: "Conflict",
+              conflictId,
+              version: currentVersion,
+              error: `Conflict on ${entity} #${recordId}: server v${currentVersion} is ahead of offline v${baseVersion}. Sent to conflict review.`,
+            });
+            continue;
+          }
+
+          let officialReceiptNumber: string | undefined;
+          let duplicateWarning: string | undefined;
+
+          if (entity === "fees" && operation === "upsert") {
+            // Never allow offline capture to self-approve or bypass EcoCash/Bank manual verification
+            if (incomingData.receiptNumber && String(incomingData.receiptNumber).startsWith("PENDING-")) {
+              incomingData.provisionalReceiptNumber = incomingData.receiptNumber;
+            }
+            if (!existingRow) {
+              officialReceiptNumber = await generateOfficialReceiptNumber(env.DB, schoolId);
+              incomingData.receiptNumber = officialReceiptNumber;
+              incomingData.officialReceiptNumber = officialReceiptNumber;
+              incomingData.approvalStatus = "Pending";
+              incomingData.verificationStatus = "Unverified";
+            } else {
+              // Preserve existing server approval/verification/receipt fields against offline tampering
+              try {
+                const prev = JSON.parse(existingRow.payload) as Record<string, unknown>;
+                officialReceiptNumber = String(prev.officialReceiptNumber || prev.receiptNumber || "");
+                incomingData.receiptNumber = officialReceiptNumber || prev.receiptNumber;
+                incomingData.officialReceiptNumber = officialReceiptNumber || prev.officialReceiptNumber;
+                incomingData.approvalStatus = prev.approvalStatus || "Pending";
+                incomingData.approvedBy = prev.approvedBy;
+                incomingData.approvedAt = prev.approvedAt;
+                incomingData.verificationStatus = prev.verificationStatus || "Unverified";
+              } catch {
+                incomingData.approvalStatus = "Pending";
+                incomingData.verificationStatus = "Unverified";
+              }
+            }
+
+            duplicateWarning = await findDuplicatePaymentWarning(env.DB, schoolId, {
+              reference: String(incomingData.reference || ""),
+              studentId: Number(incomingData.studentId || 0),
+              amount: Number(incomingData.amount || 0),
+              date: String(incomingData.date || ""),
+              excludeRecordId: recordId,
+            });
+            if (duplicateWarning) {
+              incomingData.duplicateWarning = duplicateWarning;
+            }
+          }
+
+          if (entity === "paymentProofs" && operation === "upsert") {
+            incomingData.status = "Pending";
+            incomingData.verificationStatus = "Unverified";
+            duplicateWarning = await findDuplicatePaymentWarning(env.DB, schoolId, {
+              reference: String(incomingData.paymentReference || incomingData.reference || ""),
+              studentId: Number(incomingData.studentId || 0),
+              amount: Number(incomingData.amount || 0),
+              date: String(incomingData.date || ""),
+              excludeRecordId: recordId,
+            });
+            if (duplicateWarning) {
+              incomingData.duplicateWarning = duplicateWarning;
+            }
+          }
+
+          const nextVersion = existingRow ? currentVersion + 1 : 1;
+          incomingData.version = nextVersion;
+          incomingData.syncStatus = "Synced";
+          incomingData.deviceTime = deviceTime;
+          incomingData.serverTime = serverTime;
+
+          const deletedAt = operation === "delete" ? serverTime : null;
+          const payloadJson = JSON.stringify(incomingData);
+          const batchStmts: D1PreparedStatement[] = [
+            env.DB.prepare(
+              `INSERT INTO cloud_sync_records (school_id, table_name, record_id, payload, updated_at, deleted_at, updated_by, version, device_time, server_time)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(school_id, table_name, record_id) DO UPDATE SET
+                 payload = excluded.payload,
+                 updated_at = excluded.updated_at,
+                 deleted_at = excluded.deleted_at,
+                 updated_by = excluded.updated_by,
+                 device_time = excluded.device_time,
+                 server_time = excluded.server_time,
+                 version = COALESCE(cloud_sync_records.version, 1) + 1`
+            ).bind(schoolId, entity, recordId, payloadJson, serverTime, deletedAt, session.user_id, nextVersion, deviceTime, serverTime),
+            appendChangeLogStmt(env.DB, {
+              schoolId,
+              entity,
+              recordId,
+              operation,
+              time: serverTime,
+              updatedBy: session.user_id,
+            }),
+            env.DB.prepare(
+              `INSERT INTO outbox_receipts (client_uuid, school_id, user_id, entity, record_id, status, official_receipt_number, duplicate_warning, processed_at)
+               VALUES (?, ?, ?, ?, ?, 'Synced', ?, ?, ?)`
+            ).bind(uuid, schoolId, session.user_id, entity, recordId, officialReceiptNumber || null, duplicateWarning || null, serverTime),
+          ];
+
+          if (entity === "fees" || entity === "paymentProofs" || entity === "students") {
+            batchStmts.push(
+              writeAuditStmt(env.DB, {
+                schoolId,
+                actorId: session.user_id,
+                actorName: session.full_name,
+                action: `OUTBOX_${operation.toUpperCase()}_${entity.toUpperCase()}`,
+                entityType: entity,
+                entityId: recordId,
+                details: `Outbox ${operation} on ${entity} #${recordId}${officialReceiptNumber ? ` (Official Receipt ${officialReceiptNumber})` : ""}${duplicateWarning ? ` [Warning: ${duplicateWarning}]` : ""}.`,
+                request,
+                time: serverTime,
+              })
+            );
+          }
+
+          await env.DB.batch(batchStmts);
+          results.push({
+            uuid,
+            entity,
+            recordId,
+            status: "Synced",
+            version: nextVersion,
+            officialReceiptNumber,
+            duplicateWarning,
+          });
+        }
+
+        return noStoreJson({ ok: true, serverTime, schoolId, results });
+      }
+
+      // -------------------------------------------------------------
+      // CONFLICTS REVIEW & RESOLUTION (Bursar, Teacher, HeadTeacher, Admin)
+      // -------------------------------------------------------------
+      if (url.pathname === "/api/conflicts" && request.method === "GET") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session) return noStoreJson({ error: "Unauthorized" }, 401);
+        const CONFLICT_ROLES = new Set(["PlatformOwner", "TenantAdmin", "HeadTeacher", "Teacher", "Bursar", "Admissions"]);
+        if (!CONFLICT_ROLES.has(session.role)) {
+          return noStoreJson({ error: "Forbidden" }, 403);
+        }
+        const schoolId = resolveSchoolIdForSession(session, url.searchParams.get("schoolId"));
+        if (!schoolId) return noStoreJson({ error: "No active school." }, 400);
+
+        const { results } = await env.DB.prepare(
+          `SELECT * FROM conflicts WHERE LOWER(school_id) = LOWER(?) ORDER BY created_at DESC LIMIT 100`
+        )
+          .bind(schoolId)
+          .all<Record<string, unknown>>();
+
+        return noStoreJson({
+          conflicts: (results || []).map((r) => ({
+            id: r.id,
+            schoolId: r.school_id,
+            entity: r.entity,
+            recordId: r.record_id,
+            clientUuid: r.client_uuid || undefined,
+            baseVersion: Number(r.base_version),
+            serverVersion: Number(r.server_version),
+            incomingPayload: (() => { try { return JSON.parse(String(r.incoming_payload)); } catch { return {}; } })(),
+            currentPayload: (() => { try { return JSON.parse(String(r.current_payload)); } catch { return {}; } })(),
+            submittedBy: r.submitted_by,
+            submittedByName: r.submitted_by_name,
+            status: r.status,
+            resolutionNote: r.resolution_note || undefined,
+            resolvedBy: r.resolved_by || undefined,
+            createdAt: r.created_at,
+            resolvedAt: r.resolved_at || undefined,
+          })),
+        });
+      }
+
+      const resolveConflictMatch = url.pathname.match(/^\/api\/conflicts\/([^/]+)\/resolve$/);
+      if (resolveConflictMatch && request.method === "POST") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session) return noStoreJson({ error: "Unauthorized" }, 401);
+        const CONFLICT_ROLES = new Set(["PlatformOwner", "TenantAdmin", "HeadTeacher", "Teacher", "Bursar", "Admissions"]);
+        if (!CONFLICT_ROLES.has(session.role)) {
+          return noStoreJson({ error: "Forbidden" }, 403);
+        }
+        const conflictId = decodeURIComponent(resolveConflictMatch[1]);
+        const body = await readJson<{
+          resolution?: "ResolvedIncoming" | "ResolvedCurrent" | "Dismissed";
+          note?: string;
+        }>(request);
+
+        const resolution = body?.resolution || "ResolvedCurrent";
+        if (!["ResolvedIncoming", "ResolvedCurrent", "Dismissed"].includes(resolution)) {
+          return noStoreJson({ error: "Invalid conflict resolution choice." }, 400);
+        }
+
+        const schoolId = resolveSchoolIdForSession(session);
+        if (!schoolId) return noStoreJson({ error: "Missing active school." }, 400);
+
+        const conflictRow = await env.DB.prepare(
+          `SELECT * FROM conflicts WHERE id = ? AND LOWER(school_id) = LOWER(?) LIMIT 1`
+        )
+          .bind(conflictId, schoolId)
+          .first<Record<string, unknown>>();
+        if (!conflictRow) return noStoreJson({ error: "Conflict record not found." }, 404);
+
+        const ts = nowIso();
+        const stmts: D1PreparedStatement[] = [
+          env.DB.prepare(
+            `UPDATE conflicts SET status = ?, resolution_note = ?, resolved_by = ?, resolved_at = ? WHERE id = ?`
+          ).bind(resolution, body?.note?.trim() || null, session.full_name, ts, conflictId),
+          writeAuditStmt(env.DB, {
+            schoolId,
+            actorId: session.user_id,
+            actorName: session.full_name,
+            action: "CONFLICT_RESOLVED",
+            entityType: String(conflictRow.entity),
+            entityId: String(conflictRow.record_id),
+            details: `Resolved conflict ${conflictId} as ${resolution}.`,
+            request,
+            time: ts,
+          }),
+        ];
+
+        if (resolution === "ResolvedIncoming") {
+          const entity = String(conflictRow.entity);
+          const recId = String(conflictRow.record_id);
+          if (entity === "assignmentSubmissions") {
+            let inc: Record<string, unknown> = {};
+            try { inc = JSON.parse(String(conflictRow.incoming_payload)); } catch { inc = {}; }
+            stmts.push(
+              env.DB.prepare(
+                `UPDATE assignment_submissions
+                 SET score = COALESCE(?, score), max_score = COALESCE(?, max_score),
+                     grade = COALESCE(?, grade), feedback = COALESCE(?, feedback),
+                     version = COALESCE(version, 1) + 1, updated_at = ?
+                 WHERE id = ? AND LOWER(school_id) = LOWER(?)`
+              ).bind(
+                inc.score ?? null,
+                inc.maxScore ?? null,
+                inc.grade ?? null,
+                inc.feedback ?? null,
+                ts,
+                recId,
+                schoolId
+              ),
+              appendChangeLogStmt(env.DB, {
+                schoolId,
+                entity: "assignmentSubmissions",
+                recordId: recId,
+                operation: "upsert",
+                time: ts,
+                updatedBy: session.user_id,
+              })
+            );
+          } else {
+            stmts.push(
+              env.DB.prepare(
+                `UPDATE cloud_sync_records
+                 SET payload = ?, updated_at = ?, updated_by = ?, server_time = ?, version = COALESCE(version, 1) + 1
+                 WHERE LOWER(school_id) = LOWER(?) AND table_name = ? AND record_id = ?`
+              ).bind(String(conflictRow.incoming_payload), ts, session.user_id, ts, schoolId, entity, recId),
+              appendChangeLogStmt(env.DB, {
+                schoolId,
+                entity,
+                recordId: recId,
+                operation: "upsert",
+                time: ts,
+                updatedBy: session.user_id,
+              })
+            );
+          }
+        }
+
+        await env.DB.batch(stmts);
+        return noStoreJson({ ok: true, id: conflictId, status: resolution, resolvedAt: ts });
+      }
+
+      // -------------------------------------------------------------
+      // ONLINE-ONLY AI ASSISTANT (RLS-SCOPED READ-ONLY CONTEXT)
+      // -------------------------------------------------------------
+      if (url.pathname === "/api/ai/ask" && request.method === "POST") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session) return noStoreJson({ error: "Authentication required." }, 401);
+
+        const body = await readJson<{
+          prompt?: string;
+          schoolId?: string;
+        }>(request);
+
+        const prompt = (body?.prompt || "").trim();
+        if (!prompt) {
+          return noStoreJson({ error: "Please enter a question for the School Assistant." }, 400);
+        }
+
+        const schoolId = resolveSchoolIdForSession(session, body?.schoolId);
+        if (!schoolId) {
+          return noStoreJson({ error: "No active school bound to this session." }, 400);
+        }
+
+        const [schoolRow, csrRows, asgRows, subRows, rlsCtx] = await Promise.all([
+          env.DB.prepare(`SELECT id, name, motto, currency_code FROM schools WHERE LOWER(id) = LOWER(?) LIMIT 1`)
+            .bind(schoolId)
+            .first<{ id: string; name: string; motto: string | null; currency_code: string | null }>(),
+          env.DB.prepare(
+            `SELECT table_name, record_id, payload FROM cloud_sync_records
+             WHERE LOWER(school_id) = LOWER(?) AND deleted_at IS NULL LIMIT 1000`
+          )
+            .bind(schoolId)
+            .all<{ table_name: string; record_id: string; payload: string }>(),
+          env.DB.prepare(
+            `SELECT class_id, subject, title, due_date, max_score FROM assignments
+             WHERE LOWER(school_id) = LOWER(?) AND deleted_at IS NULL LIMIT 200`
+          )
+            .bind(schoolId)
+            .all<{ class_id: number; subject: string; title: string; due_date: string; max_score: number }>(),
+          env.DB.prepare(
+            `SELECT assignment_sync_id, class_id, student_id, student_user_id, student_name, score, max_score, grade
+             FROM assignment_submissions WHERE LOWER(school_id) = LOWER(?) AND deleted_at IS NULL LIMIT 300`
+          )
+            .bind(schoolId)
+            .all<{
+              assignment_sync_id: string;
+              class_id: number;
+              student_id: number;
+              student_user_id: string | null;
+              student_name: string;
+              score: number | null;
+              max_score: number | null;
+              grade: string | null;
+            }>(),
+          buildCloudSyncRlsContext(schoolId, session),
+        ]);
+
+        // Filter strictly by RLS — the AI can NEVER read records outside what this signed-in user may see
+        const scopedClasses: Array<Record<string, unknown>> = [];
+        const scopedStudents: Array<Record<string, unknown>> = [];
+        const scopedFees: Array<Record<string, unknown>> = [];
+        const scopedNotices: Array<Record<string, unknown>> = [];
+        const scopedAttendance: Array<Record<string, unknown>> = [];
+        const enrolledClassIds = new Set<number>();
+
+        for (const r of csrRows.results || []) {
+          let p: Record<string, unknown> | null = null;
+          try {
+            p = JSON.parse(r.payload) as Record<string, unknown>;
+          } catch {
+            p = null;
+          }
+          if (!p) continue;
+          if (!rlsCtx.isVisible({ table: r.table_name, recordId: r.record_id, data: p, deletedAt: null })) {
+            continue;
+          }
+
+          if (r.table_name === "classes") {
+            scopedClasses.push({ id: p.id, name: p.name, termFee: p.termFee, subjects: p.subjects });
+          } else if (r.table_name === "students") {
+            const sd = (p.schoolData as Record<string, unknown>) || {};
+            if (sd.classId) enrolledClassIds.add(Number(sd.classId));
+            scopedStudents.push({
+              id: p.id,
+              fullName: p.fullName,
+              classId: sd.classId,
+              status: p.status,
+              feesData: p.feesData,
+              academicData: p.academicData,
+            });
+          } else if (r.table_name === "fees") {
+            scopedFees.push({
+              id: p.id,
+              studentId: p.studentId,
+              studentName: p.studentName,
+              amount: p.amount,
+              date: p.date,
+              receiptNumber: p.receiptNumber,
+              approvalStatus: p.approvalStatus,
+              verificationStatus: p.verificationStatus,
+            });
+          } else if (r.table_name === "notices") {
+            scopedNotices.push({ title: p.title, category: p.category, date: p.date, content: p.content });
+          } else if (r.table_name === "attendance") {
+            scopedAttendance.push({
+              studentId: p.studentId,
+              studentName: p.studentName,
+              date: p.date,
+              status: p.status,
+            });
+          }
+        }
+
+        const scopedAssignments = (asgRows.results || []).filter((a) => {
+          if (session.role === "Bursar" || session.role === "Admissions") return false;
+          if (session.role === "Teacher" && rlsCtx.teacherClassIds) return rlsCtx.teacherClassIds.has(Number(a.class_id));
+          if (session.role === "Student" || session.role === "Parent") return enrolledClassIds.has(Number(a.class_id));
+          return true;
+        });
+
+        const scopedSubmissions = (subRows.results || []).filter((s) => {
+          if (session.role === "Bursar" || session.role === "Admissions") return false;
+          if (session.role === "Teacher" && rlsCtx.teacherClassIds) return rlsCtx.teacherClassIds.has(Number(s.class_id));
+          if (session.role === "Student" && rlsCtx.studentIdentity) {
+            return s.student_user_id === session.user_id || rlsCtx.studentIdentity.studentIds.has(Number(s.student_id));
+          }
+          if (session.role === "Parent" && rlsCtx.parentIdentity) {
+            return rlsCtx.parentIdentity.studentIds.has(Number(s.student_id));
+          }
+          return true;
+        });
+
+        const scopedContext = {
+          school: schoolRow ? { id: schoolRow.id, name: schoolRow.name, currency: schoolRow.currency_code || "USD" } : { id: schoolId },
+          viewer: { name: session.full_name, role: session.role },
+          classes: scopedClasses.slice(0, 40),
+          students: scopedStudents.slice(0, 60),
+          fees: scopedFees.slice(0, 80),
+          notices: scopedNotices.slice(0, 30),
+          attendanceSummaryCount: scopedAttendance.length,
+          assignments: scopedAssignments.slice(0, 40),
+          submissions: scopedSubmissions.slice(0, 60),
+        };
+
+        const apiKey = env.GEMINI_API_KEY;
+        if (!apiKey) {
+          return noStoreJson({
+            answer: "The School AI Assistant needs a Gemini API key configured in Settings > Secrets on the Cloudflare Worker.",
+            readOnly: true,
+            scopedSummaryCount: scopedStudents.length + scopedFees.length + scopedAssignments.length,
+          });
+        }
+
+        const ai = new GoogleGenAI({
+          apiKey,
+          httpOptions: {
+            headers: {
+              "User-Agent": "aistudio-build",
+            },
+          },
+        });
+
+        const systemInstruction =
+          `You are the read-only School Assistant for "${scopedContext.school.name || schoolId}". ` +
+          `Signed-in user: ${session.full_name} (${session.role}). ` +
+          `STRICT RULES: 1) Answer ONLY using the RLS-filtered JSON context below. Never invent, approve, reject, modify, or delete any record. ` +
+          `2) If the user asks about a student, school, or fee record not present in the JSON context below, clearly reply that you do not have access to that record under their ${session.role} permissions.`;
+
+        const interaction = await ai.interactions.create({
+          model: "gemini-helium",
+          system_instruction: systemInstruction,
+          input: `AUTHORIZED SCHOOL CONTEXT (JSON):\n${JSON.stringify(scopedContext)}\n\nUSER QUESTION:\n${prompt}`,
+          store: false,
+        });
+
+        return noStoreJson({
+          answer: interaction.output_text || "I could not generate a response right now.",
+          readOnly: true,
+          schoolId,
         });
       }
 

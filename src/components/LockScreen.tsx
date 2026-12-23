@@ -54,8 +54,8 @@ export default function LockScreen({ onUnlock }: LockScreenProps) {
   }, [pin, onUnlock]);
 
   const handleResetAppHelp = () => {
-    alert(
-      `Forgot your PIN?\n\nPlease contact your School IT Administrator or clear your browser's Cache/Site Data to completely reset the application lock.`
+    setError(
+      'Forgot your PIN? Contact your School IT Administrator or clear browser Site Data to reset the lock.'
     );
   };
 

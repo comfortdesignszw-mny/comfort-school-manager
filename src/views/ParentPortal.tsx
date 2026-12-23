@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { db, getCurrentSession } from '../db';
+import { db, getCurrentSession, getLowDataMode, getSettings, setLowDataMode } from '../db';
 import { useCloudSettings } from '../hooks/useCloudSettings';
 import {
   Users,
@@ -18,6 +18,9 @@ import {
   Wifi,
   WifiOff,
   RefreshCw,
+  Share2,
+  Eye,
+  AlertTriangle,
 } from 'lucide-react';
 import {
   computeStudentFeeStatus,
@@ -28,7 +31,14 @@ import {
 } from '../utils/grading';
 import { pullCloudTruth } from '../services/cloudSyncService';
 import { startLiveAssignmentSync } from '../services/assignmentSyncService';
-import { subscribeSyncStatus } from '../services/syncService';
+import { enqueueSyncAction, subscribeSyncStatus, syncPendingQueue } from '../services/syncService';
+import { getR2FileUrl, queueOrUploadFile } from '../services/r2FileService';
+import {
+  buildFeeReceiptHtml,
+  buildStudentFeeStatementHtml,
+  buildWhatsAppShareUrl,
+  saveHtmlAsPdfFile,
+} from '../utils/pdf';
 
 export default function ParentPortal() {
   const session = getCurrentSession();
@@ -120,7 +130,7 @@ export default function ParentPortal() {
       schoolId: activeSchoolId,
       classId: currentChild?.schoolData?.classId,
       studentId: currentChild?.id,
-      intervalMs: 2500,
+      intervalMs: 20000,
       onSync: (res) => {
         setSyncStatus((prev) => ({
           online: res.online,
@@ -209,10 +219,34 @@ export default function ParentPortal() {
     [fees, expectedFee]
   );
 
+  // Low-data mode & revealed media tracking
+  const [lowDataMode, setLowDataState] = useState<boolean>(() => getLowDataMode());
+  const [revealedMediaIds, setRevealedMediaIds] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    const onLowDataChange = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ enabled: boolean }>).detail;
+      if (detail && typeof detail.enabled === 'boolean') {
+        setLowDataState(detail.enabled);
+      } else {
+        setLowDataState(getLowDataMode());
+      }
+    };
+    window.addEventListener('comfort:low-data-changed', onLowDataChange);
+    return () => window.removeEventListener('comfort:low-data-changed', onLowDataChange);
+  }, []);
+
+  const toggleLowData = () => {
+    const next = !lowDataMode;
+    setLowDataMode(next);
+    setLowDataState(next);
+  };
+
   // Payment proof form state
   const [amount, setAmount] = useState('');
   const [method, setMethod] = useState<'EcoCash' | 'BankTransfer' | 'Cash'>('EcoCash');
   const [reference, setReference] = useState('');
+  const [slipFile, setSlipFile] = useState<File | null>(null);
   const [slipImage, setSlipImage] = useState('');
   const [slipFileName, setSlipFileName] = useState('');
   const [slipFileSize, setSlipFileSize] = useState(0);
@@ -230,16 +264,22 @@ export default function ParentPortal() {
       return;
     }
     try {
-      const att = await readFileAsAttachment(file);
-      setSlipImage(att.dataUrl);
-      setSlipFileName(att.name);
-      setSlipFileSize(att.size);
+      setSlipFile(file);
+      setSlipFileName(file.name);
+      setSlipFileSize(file.size);
+      if (file.type.startsWith('image/') && file.size <= 512 * 1024 && !lowDataMode) {
+        const att = await readFileAsAttachment(file);
+        setSlipImage(att.dataUrl);
+      } else {
+        setSlipImage('');
+      }
     } catch {
       setUploadError('Could not read the selected file. Please try another image or PDF.');
     }
   };
 
   const clearSlip = () => {
+    setSlipFile(null);
     setSlipImage('');
     setSlipFileName('');
     setSlipFileSize(0);
@@ -252,24 +292,95 @@ export default function ParentPortal() {
     setUploadError('');
     setSubmitting(true);
     try {
-      await db.paymentProofs.add({
-        schoolId: currentChild.schoolId || activeSchoolId,
+      const targetSchoolId = currentChild.schoolId || activeSchoolId;
+      const now = new Date().toISOString();
+      const today = now.split('T')[0];
+      const numericAmount = Number(amount);
+      const trimmedRef = reference.trim();
+
+      const localDup = proofs.find(
+        (p) =>
+          (trimmedRef && p.reference.trim().toLowerCase() === trimmedRef.toLowerCase()) ||
+          (p.studentId === currentChild.id && Math.abs(p.amount - numericAmount) < 0.01 && p.date === today)
+      );
+      const duplicateWarning = localDup
+        ? `Possible duplicate of ${localDup.reference || 'earlier payment'} (${currency} ${localDup.amount.toFixed(2)} on ${localDup.date})`
+        : undefined;
+
+      let slipR2Key: string | undefined;
+      let proofUrl: string | undefined;
+      let pendingFileId: string | undefined;
+      let localSlipPreview = slipImage || undefined;
+
+      if (slipFile) {
+        const uploaded = await queueOrUploadFile({
+          file: slipFile,
+          entityType: 'paymentProof',
+          entityId: `proof-${currentChild.id}-${Date.now()}`,
+          schoolId: targetSchoolId,
+        });
+        slipR2Key = uploaded.r2Key;
+        proofUrl = uploaded.url;
+        pendingFileId = uploaded.pendingFileId;
+        if (!slipR2Key && !localSlipPreview && slipFile.size <= 350 * 1024) {
+          const att = await readFileAsAttachment(slipFile).catch(() => null);
+          if (att?.dataUrl) localSlipPreview = att.dataUrl;
+        }
+      }
+
+      const proofRecord = {
+        schoolId: targetSchoolId,
         studentId: currentChild.id,
         studentName: currentChild.fullName,
-        amount: Number(amount),
+        amount: numericAmount,
         method,
-        reference: reference.trim(),
-        slipImage: slipImage || undefined,
+        reference: trimmedRef,
+        slipImage: slipR2Key ? undefined : localSlipPreview,
+        slipR2Key,
+        proofUrl,
+        pendingFileId,
         slipFileName: slipFileName || undefined,
-        status: 'Pending',
-        date: new Date().toISOString().split('T')[0],
+        status: 'Pending' as const,
+        duplicateWarning,
+        date: today,
+        deviceTime: now,
         submittedBy: session?.fullName || 'Parent',
-      });
-      setSuccessMsg('Payment proof and attachment submitted to the Bursar for verification.');
+        submittedById: session?.userId,
+        version: 1,
+        syncStatus: 'Pending' as const,
+        updatedAt: now,
+      };
+
+      const newProofId = await db.paymentProofs.add(proofRecord);
+
+      await enqueueSyncAction(
+        'record_mutation',
+        {
+          ...proofRecord,
+          id: newProofId,
+          paymentReference: trimmedRef,
+        },
+        targetSchoolId,
+        {
+          entity: 'paymentProofs',
+          recordId: String(newProofId),
+          operation: 'upsert',
+          baseVersion: 1,
+          dependencyOrder: 35,
+        }
+      );
+
+      void syncPendingQueue();
+
+      setSuccessMsg(
+        duplicateWarning
+          ? `Payment proof saved (${duplicateWarning}). Submitted to the Bursar for manual review.`
+          : 'Payment proof and attachment queued & submitted to the Bursar for verification.'
+      );
       setAmount('');
       setReference('');
       clearSlip();
-      setTimeout(() => setSuccessMsg(''), 6000);
+      setTimeout(() => setSuccessMsg(''), 7000);
     } catch (err) {
       console.error(err);
       setUploadError('Failed to submit payment proof. Please try again.');
@@ -277,6 +388,68 @@ export default function ParentPortal() {
       setSubmitting(false);
     }
   };
+
+  const statementBranding = useMemo(() => {
+    const localSettings = getSettings(activeSchoolId);
+    return {
+      name: schoolRecord?.name || localSettings.schoolName || 'Comfort School Manager',
+      motto: schoolRecord?.motto || localSettings.schoolMotto || '',
+      logo: schoolRecord?.logo || localSettings.schoolLogo || '',
+      phone: schoolRecord?.phone || localSettings.schoolPhone || '',
+      email: schoolRecord?.email || localSettings.schoolContact || '',
+      address: schoolRecord?.address || localSettings.schoolAddress || '',
+      themeColor: localSettings.themeColor || '#0056b3',
+      currency,
+      standardFeeAmount: expectedFee,
+    };
+  }, [schoolRecord, activeSchoolId, currency, expectedFee]);
+
+  const activeFees = useMemo(() => fees.filter((f) => f.reversalStatus !== 'Reversed'), [fees]);
+  const totalFeePaidAmount = useMemo(
+    () =>
+      activeFees
+        .filter((f) => f.status === 'Paid' || f.status === 'Partial')
+        .reduce((sum, f) => sum + Number(f.amount || 0), 0),
+    [activeFees]
+  );
+  const feeBalanceAmount = Math.max(0, expectedFee - totalFeePaidAmount);
+  const latestFeeWithReceipt = useMemo(
+    () =>
+      [...activeFees]
+        .reverse()
+        .find((f) => f.officialReceiptNumber || f.receiptNumber || f.provisionalReceiptNumber),
+    [activeFees]
+  );
+
+  const handleDownloadStatementPdf = () => {
+    if (!currentChild) return;
+    const html = buildStudentFeeStatementHtml({
+      studentName: currentChild.fullName,
+      studentCode: currentChild.nationalId,
+      className: childClass?.name,
+      branding: statementBranding,
+      transactions: fees,
+    });
+    saveHtmlAsPdfFile(html, `${currentChild.fullName.replace(/\s+/g, '_')}_Fee_Statement.pdf`);
+  };
+
+  const handleDownloadReceiptPdf = (feeRow = latestFeeWithReceipt) => {
+    if (!currentChild || !feeRow) return;
+    const html = buildFeeReceiptHtml({
+      studentName: currentChild.fullName,
+      studentCode: currentChild.nationalId,
+      className: childClass?.name,
+      branding: statementBranding,
+      transaction: feeRow,
+    });
+    const receiptSlug =
+      feeRow.officialReceiptNumber || feeRow.receiptNumber || feeRow.provisionalReceiptNumber || 'Receipt';
+    saveHtmlAsPdfFile(html, `${currentChild.fullName.replace(/\s+/g, '_')}_${receiptSlug}.pdf`);
+  };
+
+  const whatsappSummaryMessage = currentChild
+    ? `Hello ${statementBranding.name}, Fee Summary for ${currentChild.fullName} (${childClass?.name || 'Student'}): Paid ${currency} ${totalFeePaidAmount.toFixed(2)} of ${currency} ${expectedFee.toFixed(2)}. Balance: ${currency} ${feeBalanceAmount.toFixed(2)}. Latest Receipt: ${latestFeeWithReceipt?.officialReceiptNumber || latestFeeWithReceipt?.receiptNumber || 'Pending'}.`
+    : '';
 
   if (students.length === 0) {
     return (
@@ -344,6 +517,18 @@ export default function ParentPortal() {
           </span>
           <button
             type="button"
+            onClick={toggleLowData}
+            className={`inline-flex items-center gap-1.5 text-xs font-bold px-3 py-1.5 rounded-xl border cursor-pointer ${
+              lowDataMode
+                ? 'bg-amber-400 text-slate-950 border-amber-200'
+                : 'bg-white/15 hover:bg-white/25 text-white border-white/20'
+            }`}
+            title="Low-Data mode defers heavy receipt photos & assignment previews until tapped"
+          >
+            {lowDataMode ? 'Low-Data: ON' : 'Low-Data: OFF'}
+          </button>
+          <button
+            type="button"
             onClick={() => void handleManualRefresh()}
             disabled={syncStatus.syncing}
             className="inline-flex items-center gap-1.5 text-xs font-bold px-3 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 text-white cursor-pointer disabled:opacity-60"
@@ -371,7 +556,65 @@ export default function ParentPortal() {
       </div>
 
       {currentChild && (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <>
+          {/* Large Clear Parent Action Controls */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <button
+              type="button"
+              onClick={handleDownloadStatementPdf}
+              className="min-h-[52px] px-4 py-3 rounded-2xl bg-white dark:bg-slate-900 border-2 border-primary/25 hover:border-primary text-left flex items-center gap-3 shadow-sm cursor-pointer"
+            >
+              <div className="w-10 h-10 rounded-xl bg-primary/10 text-primary flex items-center justify-center shrink-0">
+                <Download className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <span className="block text-sm font-black text-gray-900 dark:text-white">Download Fee Statement (PDF)</span>
+                <span className="block text-xs text-gray-500 truncate">
+                  Balance: {currency} {feeBalanceAmount.toFixed(2)}
+                </span>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleDownloadReceiptPdf(latestFeeWithReceipt)}
+              disabled={!latestFeeWithReceipt}
+              className="min-h-[52px] px-4 py-3 rounded-2xl bg-white dark:bg-slate-900 border-2 border-emerald-500/25 hover:border-emerald-500 text-left flex items-center gap-3 shadow-sm cursor-pointer disabled:opacity-50"
+            >
+              <div className="w-10 h-10 rounded-xl bg-emerald-500/10 text-emerald-600 flex items-center justify-center shrink-0">
+                <FileText className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <span className="block text-sm font-black text-gray-900 dark:text-white">Latest Official Receipt (PDF)</span>
+                <span className="block text-xs text-gray-500 truncate">
+                  {latestFeeWithReceipt
+                    ? latestFeeWithReceipt.officialReceiptNumber ||
+                      latestFeeWithReceipt.receiptNumber ||
+                      latestFeeWithReceipt.provisionalReceiptNumber
+                    : 'No receipts issued yet'}
+                </span>
+              </div>
+            </button>
+
+            <a
+              href={buildWhatsAppShareUrl(whatsappSummaryMessage, statementBranding.phone)}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="min-h-[52px] px-4 py-3 rounded-2xl bg-[#25D366]/10 border-2 border-[#25D366]/40 hover:border-[#25D366] text-left flex items-center gap-3 shadow-sm"
+            >
+              <div className="w-10 h-10 rounded-xl bg-[#25D366] text-white flex items-center justify-center shrink-0">
+                <Share2 className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <span className="block text-sm font-black text-gray-900 dark:text-white">Share Summary on WhatsApp</span>
+                <span className="block text-xs text-emerald-800 dark:text-emerald-300 truncate">
+                  Send fee &amp; receipt update
+                </span>
+              </div>
+            </a>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           {/* Left Column: Child Details & Upload Payment Proof */}
           <div className="lg:col-span-1 space-y-6">
             <div className="bg-white dark:bg-slate-900 border border-gray-200 dark:border-cyan-900/30 p-6 rounded-2xl shadow-sm text-center">
@@ -497,9 +740,9 @@ export default function ParentPortal() {
                     <span className="text-[11px] text-gray-400 mt-0.5">PNG, JPG, WEBP, or PDF</span>
                     <input type="file" accept="image/*,.pdf" onChange={handleSlipUpload} className="hidden" />
                   </label>
-                  {slipImage && (
+                  {(slipImage || slipFileName) && (
                     <div className="mt-2.5 p-2.5 rounded-xl bg-gray-50 dark:bg-slate-800 border border-gray-200 dark:border-slate-700 flex items-center gap-3">
-                      {slipImage.startsWith('data:image/') ? (
+                      {slipImage && slipImage.startsWith('data:image/') ? (
                         <img src={slipImage} alt="Slip preview" className="w-12 h-12 rounded-lg object-cover border shrink-0" />
                       ) : (
                         <div className="w-12 h-12 rounded-lg bg-primary/10 text-primary flex items-center justify-center shrink-0">
@@ -520,7 +763,7 @@ export default function ParentPortal() {
                 <button
                   type="submit"
                   disabled={submitting}
-                  className="w-full py-2.5 bg-primary text-white font-bold rounded-xl text-sm shadow hover:bg-primary/95 transition-colors cursor-pointer disabled:opacity-60"
+                  className="w-full min-h-[48px] py-3 bg-primary text-white font-bold rounded-xl text-sm shadow hover:bg-primary/95 transition-colors cursor-pointer disabled:opacity-60"
                 >
                   {submitting ? 'Submitting...' : 'Submit Proof to Bursar'}
                 </button>
@@ -662,35 +905,44 @@ export default function ParentPortal() {
               </div>
 
               <div className="space-y-2.5">
-                {fees.filter((f) => f.reversalStatus !== 'Reversed').length > 0 ? (
-                  fees
-                    .filter((f) => f.reversalStatus !== 'Reversed')
-                    .map((fee, idx) => (
-                      <div key={idx} className="p-4 bg-gray-50 dark:bg-slate-800/60 rounded-xl border border-gray-200 dark:border-slate-700 flex justify-between items-center gap-3">
-                        <div>
-                          <span className="font-bold text-gray-900 dark:text-white text-sm">{fee.termOrMonth}</span>
-                          <span className="block text-xs text-gray-500 mt-0.5">
-                            Receipt: {fee.receiptNumber || 'Pending verification'}
-                          </span>
-                        </div>
-                        <div className="text-right flex items-center gap-3">
-                          <span className="text-base font-black text-gray-900 dark:text-white">
-                            {currency} {fee.amount.toFixed(2)}
-                          </span>
-                          <span
-                            className={`px-3 py-1 rounded-full text-xs font-bold ${
-                              fee.status === 'Paid'
-                                ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300'
-                                : fee.status === 'Partial'
-                                  ? 'bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300'
-                                  : 'bg-rose-100 text-rose-800 dark:bg-rose-500/20 dark:text-rose-300'
-                            }`}
-                          >
-                            {fee.status === 'Partial' ? 'Part Paid' : fee.status}
-                          </span>
-                        </div>
+                {activeFees.length > 0 ? (
+                  activeFees.map((fee, idx) => (
+                    <div key={fee.id ?? idx} className="p-4 bg-gray-50 dark:bg-slate-800/60 rounded-xl border border-gray-200 dark:border-slate-700 flex flex-wrap justify-between items-center gap-3">
+                      <div>
+                        <span className="font-bold text-gray-900 dark:text-white text-sm">{fee.termOrMonth}</span>
+                        <span className="block text-xs text-gray-500 mt-0.5">
+                          Receipt:{' '}
+                          <strong className="font-mono text-gray-700 dark:text-slate-300">
+                            {fee.officialReceiptNumber || fee.receiptNumber || fee.provisionalReceiptNumber || 'Pending verification'}
+                          </strong>
+                          {fee.verificationStatus === 'Unverified' && ' • Awaiting Bursar check'}
+                        </span>
                       </div>
-                    ))
+                      <div className="text-right flex flex-wrap items-center gap-2">
+                        <span className="text-base font-black text-gray-900 dark:text-white">
+                          {currency} {fee.amount.toFixed(2)}
+                        </span>
+                        <span
+                          className={`px-3 py-1 rounded-full text-xs font-bold ${
+                            fee.status === 'Paid'
+                              ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300'
+                              : fee.status === 'Partial'
+                                ? 'bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300'
+                                : 'bg-rose-100 text-rose-800 dark:bg-rose-500/20 dark:text-rose-300'
+                          }`}
+                        >
+                          {fee.status === 'Partial' ? 'Part Paid' : fee.status}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadReceiptPdf(fee)}
+                          className="min-h-[34px] px-3 py-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold text-primary hover:border-primary flex items-center gap-1 cursor-pointer"
+                        >
+                          <Download className="w-3.5 h-3.5" /> Receipt PDF
+                        </button>
+                      </div>
+                    </div>
+                  ))
                 ) : (
                   <p className="text-xs text-gray-500 italic">No fee records found for this student yet.</p>
                 )}
@@ -700,54 +952,82 @@ export default function ParentPortal() {
                 <h4 className="font-bold text-sm text-gray-800 dark:text-gray-200 mb-3">Submitted Payment Proofs</h4>
                 <div className="space-y-2.5">
                   {proofs.length > 0 ? (
-                    proofs.map((p, i) => (
-                      <div key={i} className="p-3 bg-gray-50 dark:bg-slate-800/40 rounded-xl border border-gray-200 dark:border-slate-700 text-xs flex flex-wrap justify-between items-center gap-3">
-                        <div className="flex items-center gap-3 min-w-0">
-                          {p.slipImage && p.slipImage.startsWith('data:image/') && (
-                            <img src={p.slipImage} alt="Payment proof" className="w-11 h-11 rounded-lg object-cover border shrink-0" />
-                          )}
-                          <div className="min-w-0">
-                            <span className="font-bold text-gray-900 dark:text-white block truncate">
-                              {p.method} &bull; Ref: {p.reference}
-                            </span>
-                            <span className="block text-gray-500 mt-0.5">
-                              {currency} {p.amount.toFixed(2)} ({p.date})
-                            </span>
-                            {p.slipImage && (
+                    proofs.map((p, i) => {
+                      const proofMediaKey = `proof-${p.id ?? i}`;
+                      const proofImgSrc = p.slipImage?.startsWith('data:image/')
+                        ? p.slipImage
+                        : p.slipR2Key && (!p.slipFileName || !p.slipFileName.toLowerCase().endsWith('.pdf'))
+                          ? getR2FileUrl(p.slipR2Key)
+                          : undefined;
+                      const showThumbnail = Boolean(proofImgSrc && (!lowDataMode || revealedMediaIds[proofMediaKey]));
+
+                      return (
+                        <div key={p.id ?? i} className="p-3 bg-gray-50 dark:bg-slate-800/40 rounded-xl border border-gray-200 dark:border-slate-700 text-xs flex flex-wrap justify-between items-center gap-3">
+                          <div className="flex items-center gap-3 min-w-0">
+                            {showThumbnail && proofImgSrc && (
+                              <img src={proofImgSrc} alt="Payment proof" className="w-11 h-11 rounded-lg object-cover border shrink-0" />
+                            )}
+                            {proofImgSrc && lowDataMode && !revealedMediaIds[proofMediaKey] && (
                               <button
                                 type="button"
-                                onClick={() =>
-                                  downloadAttachment({
-                                    name: p.slipFileName || `payment_proof_${p.reference}.png`,
-                                    type: p.slipImage!.startsWith('data:application/pdf') ? 'application/pdf' : 'image/png',
-                                    size: 0,
-                                    dataUrl: p.slipImage!,
-                                  })
-                                }
-                                className="mt-1 inline-flex items-center gap-1 text-primary font-bold hover:underline cursor-pointer"
+                                onClick={() => setRevealedMediaIds((prev) => ({ ...prev, [proofMediaKey]: true }))}
+                                className="px-2.5 py-1.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer shrink-0"
                               >
-                                <Download className="w-3 h-3" />
-                                Download {p.slipFileName || 'Proof Slip'}
+                                <Eye className="w-3 h-3" /> Preview
                               </button>
                             )}
+                            <div className="min-w-0">
+                              <span className="font-bold text-gray-900 dark:text-white block truncate">
+                                {p.method} &bull; Ref: {p.reference}
+                              </span>
+                              <span className="block text-gray-500 mt-0.5">
+                                {currency} {p.amount.toFixed(2)} ({p.date})
+                                {p.officialReceiptNumber ? ` • Receipt ${p.officialReceiptNumber}` : ''}
+                              </span>
+                              {p.duplicateWarning && (
+                                <span className="mt-1 inline-flex items-center gap-1 text-[11px] font-bold text-amber-700 dark:text-amber-300">
+                                  <AlertTriangle className="w-3 h-3 shrink-0" /> {p.duplicateWarning}
+                                </span>
+                              )}
+                              {(p.slipImage || p.slipR2Key || p.proofUrl || p.pendingFileId) && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    downloadAttachment({
+                                      name: p.slipFileName || `payment_proof_${p.reference}.png`,
+                                      type: (p.slipFileName || '').toLowerCase().endsWith('.pdf') || p.slipImage?.startsWith('data:application/pdf') ? 'application/pdf' : 'image/png',
+                                      size: 0,
+                                      dataUrl: p.slipImage,
+                                      r2Key: p.slipR2Key,
+                                      url: p.proofUrl,
+                                      pendingFileId: p.pendingFileId,
+                                    })
+                                  }
+                                  className="mt-1 inline-flex items-center gap-1 text-primary font-bold hover:underline cursor-pointer"
+                                >
+                                  <Download className="w-3 h-3" />
+                                  Download {p.slipFileName || 'Proof Slip'}
+                                </button>
+                              )}
+                            </div>
                           </div>
+                          <span
+                            className={`px-2.5 py-1 rounded-full font-bold flex items-center gap-1 shrink-0 ${
+                              p.status === 'Verified'
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : p.status === 'Rejected'
+                                  ? 'bg-rose-100 text-rose-800'
+                                  : 'bg-amber-100 text-amber-800'
+                            }`}
+                          >
+                            {p.status === 'Verified' && <CheckCircle className="w-3.5 h-3.5" />}
+                            {p.status === 'Pending' && <Clock className="w-3.5 h-3.5" />}
+                            {p.status === 'Rejected' && <AlertCircle className="w-3.5 h-3.5" />}
+                            {p.status}
+                          </span>
                         </div>
-                        <span
-                          className={`px-2.5 py-1 rounded-full font-bold flex items-center gap-1 shrink-0 ${
-                            p.status === 'Verified'
-                              ? 'bg-emerald-100 text-emerald-800'
-                              : p.status === 'Rejected'
-                                ? 'bg-rose-100 text-rose-800'
-                                : 'bg-amber-100 text-amber-800'
-                          }`}
-                        >
-                          {p.status === 'Verified' && <CheckCircle className="w-3.5 h-3.5" />}
-                          {p.status === 'Pending' && <Clock className="w-3.5 h-3.5" />}
-                          {p.status === 'Rejected' && <AlertCircle className="w-3.5 h-3.5" />}
-                          {p.status}
-                        </span>
-                      </div>
-                    ))
+                      );
+                    })
                   ) : (
                     <p className="text-xs text-gray-400 italic">No payment proofs submitted yet.</p>
                   )}
@@ -755,7 +1035,8 @@ export default function ParentPortal() {
               </div>
             </div>
           </div>
-        </div>
+          </div>
+        </>
       )}
     </div>
   );

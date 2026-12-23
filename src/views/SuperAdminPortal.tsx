@@ -16,9 +16,9 @@ import {
   AlertTriangle,
   Trash2,
 } from 'lucide-react';
-import { apiFetch, ensureCloudSession } from '../services/apiClient';
+import { apiFetch, canCallCloudApi, ensureCloudSession } from '../services/apiClient';
 import { subscribeCloudDataUpdated } from '../services/cloudSyncService';
-import { cacheSchoolFromServer, cacheUserFromServer, enqueueSyncAction } from '../services/syncService';
+import { cacheSchoolFromServer, cacheUserFromServer, getSyncStatus, subscribeSyncStatus, type SyncStatusState } from '../services/syncService';
 
 interface PlatformStatsPayload {
   totals: {
@@ -62,6 +62,10 @@ export default function SuperAdminPortal() {
   const [showCleanModal, setShowCleanModal] = useState(false);
   const [cleanConfirmText, setCleanConfirmText] = useState('');
   const [cleanBusy, setCleanBusy] = useState(false);
+  const [syncStatus, setSyncStatus] = useState<SyncStatusState>(() => getSyncStatus());
+
+  useEffect(() => subscribeSyncStatus(setSyncStatus), []);
+  const isOfflineBlocked = syncStatus.state === 'offline' || !!syncStatus.noBackend || !canCallCloudApi();
 
   useEffect(() => {
     if (!isPlatformOwner) return;
@@ -114,7 +118,7 @@ export default function SuperAdminPortal() {
       if (typeof document === 'undefined' || document.visibilityState === 'visible') {
         void refreshPlatformFromD1();
       }
-    }, 2500);
+    }, 20000);
     const unsubCloud = subscribeCloudDataUpdated(() => {
       void refreshPlatformFromD1();
     });
@@ -145,34 +149,28 @@ export default function SuperAdminPortal() {
 
   const updateSchoolStatus = async (id: string, status: SchoolStatus) => {
     setNotice(null);
+    if (isOfflineBlocked || !(await ensureCloudSession())) {
+      setNotice({ type: 'error', text: 'Needs internet: School approval or suspension must run online directly.' });
+      return;
+    }
     setBusyId(id);
     try {
-      let offlineSaved = false;
-      if (await ensureCloudSession()) {
-        const res = await apiFetch(`/api/schools/${encodeURIComponent(id)}/status`, {
-          method: 'PATCH',
-          body: { status },
+      const res = await apiFetch(`/api/schools/${encodeURIComponent(id)}/status`, {
+        method: 'PATCH',
+        body: { status },
+      });
+      if (!res.ok) {
+        setNotice({
+          type: 'error',
+          text: res.offline
+            ? 'Needs internet: School approval cannot be queued offline.'
+            : res.error || 'Could not update school status on server.',
         });
-        if (!res.ok && !res.offline) {
-          setNotice({ type: 'error', text: res.error || 'Could not update school status on server.' });
-          return;
-        }
-        offlineSaved = res.offline;
-      } else {
-        offlineSaved = true;
+        return;
       }
 
       await db.schools.update(id, { status });
-
-      if (offlineSaved) {
-        await enqueueSyncAction('update_school_status', { schoolId: id, status }, id);
-        setNotice({
-          type: 'info',
-          text: `Saved "${status}" locally. It will sync to Cloudflare D1 automatically when connected.`,
-        });
-      } else {
-        setNotice({ type: 'success', text: `Updated school status to ${status}.` });
-      }
+      setNotice({ type: 'success', text: `Updated school status to ${status}.` });
     } finally {
       setBusyId(null);
     }
@@ -183,18 +181,20 @@ export default function SuperAdminPortal() {
       setNotice({ type: 'error', text: 'You cannot revoke your own Super Admin access.' });
       return;
     }
+    if (isOfflineBlocked || !(await ensureCloudSession())) {
+      setNotice({ type: 'error', text: 'Needs internet: Super Admin privilege updates require a live connection.' });
+      return;
+    }
     setNotice(null);
     setBusyId(user.id);
     try {
-      if (await ensureCloudSession()) {
-        const res = await apiFetch(`/api/users/${encodeURIComponent(user.id)}/platform-owner`, {
-          method: 'PATCH',
-          body: { isPlatformOwner: promote },
-        });
-        if (!res.ok && !res.offline) {
-          setNotice({ type: 'error', text: res.error || 'Could not update Super Admin privilege.' });
-          return;
-        }
+      const res = await apiFetch(`/api/users/${encodeURIComponent(user.id)}/platform-owner`, {
+        method: 'PATCH',
+        body: { isPlatformOwner: promote },
+      });
+      if (!res.ok) {
+        setNotice({ type: 'error', text: res.error || 'Could not update Super Admin privilege.' });
+        return;
       }
       await db.users.update(user.id, { role: promote ? 'PlatformOwner' : 'TenantAdmin' });
       await db.auditLogs.add({
@@ -432,29 +432,29 @@ export default function SuperAdminPortal() {
                 <div className="mt-5 pt-4 border-t border-gray-100 dark:border-slate-800 flex flex-wrap justify-end gap-2">
                   {school.status === 'Pending' && (
                     <button
-                      disabled={busyId === school.id}
+                      disabled={busyId === school.id || isOfflineBlocked}
                       onClick={() => void updateSchoolStatus(school.id, 'Approved')}
-                      className="px-4 py-2 bg-emerald-600 text-white rounded-xl text-xs font-bold hover:bg-emerald-700 disabled:opacity-60 transition-colors flex items-center gap-1.5 cursor-pointer"
+                      className="px-4 py-2 bg-emerald-600 text-white rounded-xl text-xs font-bold hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors flex items-center gap-1.5 cursor-pointer"
                     >
-                      <CheckCircle className="w-4 h-4" /> Approve Tenant
+                      <CheckCircle className="w-4 h-4" /> {isOfflineBlocked ? 'Needs internet' : 'Approve Tenant'}
                     </button>
                   )}
                   {school.status === 'Approved' && (
                     <button
-                      disabled={busyId === school.id}
+                      disabled={busyId === school.id || isOfflineBlocked}
                       onClick={() => void updateSchoolStatus(school.id, 'Suspended')}
-                      className="px-4 py-2 bg-rose-600 text-white rounded-xl text-xs font-bold hover:bg-rose-700 disabled:opacity-60 transition-colors flex items-center gap-1.5 cursor-pointer"
+                      className="px-4 py-2 bg-rose-600 text-white rounded-xl text-xs font-bold hover:bg-rose-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors flex items-center gap-1.5 cursor-pointer"
                     >
-                      <XCircle className="w-4 h-4" /> Suspend
+                      <XCircle className="w-4 h-4" /> {isOfflineBlocked ? 'Needs internet' : 'Suspend'}
                     </button>
                   )}
                   {school.status === 'Suspended' && (
                     <button
-                      disabled={busyId === school.id}
+                      disabled={busyId === school.id || isOfflineBlocked}
                       onClick={() => void updateSchoolStatus(school.id, 'Approved')}
-                      className="px-4 py-2 bg-primary text-white rounded-xl text-xs font-bold hover:bg-primary/95 disabled:opacity-60 transition-colors cursor-pointer"
+                      className="px-4 py-2 bg-primary text-white rounded-xl text-xs font-bold hover:bg-primary/95 disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer"
                     >
-                      Reactivate
+                      {isOfflineBlocked ? 'Needs internet' : 'Reactivate'}
                     </button>
                   )}
                 </div>
@@ -497,9 +497,9 @@ export default function SuperAdminPortal() {
                 {!isSelf && (
                   <button
                     type="button"
-                    disabled={busyId === u.id}
+                    disabled={busyId === u.id || isOfflineBlocked}
                     onClick={() => void toggleSuperAdmin(u, !isOwner)}
-                    className={`min-h-[40px] px-4 rounded-xl text-xs font-extrabold flex items-center gap-1.5 cursor-pointer disabled:opacity-60 ${
+                    className={`min-h-[40px] px-4 rounded-xl text-xs font-extrabold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                       isOwner
                         ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-300 dark:border-rose-800 hover:bg-rose-600 hover:text-white'
                         : 'bg-primary text-white hover:opacity-95'
@@ -507,11 +507,11 @@ export default function SuperAdminPortal() {
                   >
                     {isOwner ? (
                       <>
-                        <ArrowDownCircle className="w-4 h-4" /> Revoke Super Admin
+                        <ArrowDownCircle className="w-4 h-4" /> {isOfflineBlocked ? 'Needs internet' : 'Revoke Super Admin'}
                       </>
                     ) : (
                       <>
-                        <ArrowUpCircle className="w-4 h-4" /> Upgrade to Super Admin
+                        <ArrowUpCircle className="w-4 h-4" /> {isOfflineBlocked ? 'Needs internet' : 'Upgrade to Super Admin'}
                       </>
                     )}
                   </button>

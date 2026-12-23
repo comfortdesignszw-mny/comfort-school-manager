@@ -10,7 +10,7 @@ export default defineConfig(() => {
       react(), 
       tailwindcss(),
       VitePWA({
-        registerType: 'autoUpdate',
+        registerType: 'prompt',
         includeAssets: [
           'favicon.ico',
           'favicon-16x16.png',
@@ -26,8 +26,8 @@ export default defineConfig(() => {
         manifest: false,
         workbox: {
           cleanupOutdatedCaches: true,
-          skipWaiting: true,
-          clientsClaim: true,
+          skipWaiting: false,
+          clientsClaim: false,
           maximumFileSizeToCacheInBytes: 8000000,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,json}'],
           navigateFallbackDenylist: [/^\/api\//],
@@ -81,7 +81,6 @@ export default defineConfig(() => {
         'react-dom/client',
         'react/jsx-runtime',
         'react/jsx-dev-runtime',
-        '@google/genai',
         'dexie',
         'dexie-react-hooks',
         'lucide-react',

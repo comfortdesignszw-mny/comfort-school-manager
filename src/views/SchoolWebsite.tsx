@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Building2,
   ShieldCheck,
@@ -36,6 +36,13 @@ export default function SchoolWebsite({
   const liveSchoolSettings = useCloudSettings(session?.schoolId || 'comfort-academy');
   const currentSchoolSettings = session ? liveSchoolSettings : null;
 
+  useEffect(() => {
+    const titleName = currentSchoolSettings?.schoolName
+      ? `${currentSchoolSettings.schoolName} — Comfort School Manager`
+      : 'Comfort School Manager — School Administration & Portals';
+    document.title = titleName;
+  }, [currentSchoolSettings?.schoolName]);
+
   const handleAction = (mode: 'signin' | 'register') => {
     if (onNavigateToAuth) {
       onNavigateToAuth(mode);
@@ -46,13 +53,13 @@ export default function SchoolWebsite({
     <div
       className={
         isLandingPage
-          ? 'min-h-screen bg-white text-[#111111] dark:bg-slate-950 dark:text-slate-100 flex flex-col transition-colors duration-200'
-          : 'space-y-10 max-w-6xl mx-auto pb-12'
+          ? 'min-h-screen bg-white text-[#111111] dark:bg-slate-950 dark:text-slate-100 flex flex-col transition-colors duration-200 safe-x'
+          : 'space-y-10 max-w-6xl mx-auto pb-12 safe-x'
       }
     >
       {/* Top Navbar when shown as the unauthenticated Landing Page */}
       {isLandingPage && (
-        <header className="sticky top-0 z-30 bg-white/95 dark:bg-slate-950/95 backdrop-blur-sm border-b border-slate-200 dark:border-slate-800">
+        <header className="sticky top-0 z-30 bg-white/95 dark:bg-slate-950/95 backdrop-blur-sm border-b border-slate-200 dark:border-slate-800 safe-top">
           <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0">
               <div className="w-10 h-10 rounded-xl bg-primary text-white flex items-center justify-center shrink-0 shadow-sm">
@@ -275,7 +282,7 @@ export default function SchoolWebsite({
 
       {/* Footer when shown as the unauthenticated Landing Page */}
       {isLandingPage && (
-        <footer className="border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 py-6">
+        <footer className="border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 py-6 safe-bottom">
           <div className="max-w-6xl mx-auto px-4 sm:px-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-600 dark:text-slate-400">
             <div className="text-center sm:text-left space-y-1">
               <p className="font-bold text-[#111111] dark:text-slate-200">

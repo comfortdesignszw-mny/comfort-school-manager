@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { db, autoLinkStudentAccounts, getCurrentSession } from '../db';
+import { db, autoLinkStudentAccounts, getCurrentSession, getLowDataMode } from '../db';
 import {
   GraduationCap,
   Award,
@@ -35,6 +35,7 @@ import {
 import { pullCloudTruth } from '../services/cloudSyncService';
 import { useCloudSettings } from '../hooks/useCloudSettings';
 import { subscribeSyncStatus } from '../services/syncService';
+import { getR2FileUrl, queueOrUploadFile } from '../services/r2FileService';
 
 export default function StudentPortal() {
   const session = getCurrentSession();
@@ -160,6 +161,8 @@ export default function StudentPortal() {
     syncing: true,
     lastSyncedAt: null,
   });
+  const [lowDataMode] = useState<boolean>(() => getLowDataMode());
+  const [revealedImages, setRevealedImages] = useState<Record<string, boolean>>({});
 
   // Always pull authoritative student profile, class, marks, fees, attendance & assignments immediately on mount
   useEffect(() => {
@@ -235,7 +238,7 @@ export default function StudentPortal() {
       schoolId: activeSchoolId,
       classId: student?.schoolData?.classId,
       studentId: student?.id,
-      intervalMs: 2500,
+      intervalMs: 20000,
       onSync: (res) => {
         setSyncStatus((prev) => ({
           online: res.online,
@@ -278,7 +281,28 @@ export default function StudentPortal() {
         setUploadError(err);
         continue;
       }
-      loaded.push(await readFileAsAttachment(file));
+      try {
+        const uploaded = await queueOrUploadFile({
+          file,
+          schoolId: activeSchoolId,
+          entityType: 'submission',
+          entityId: submittingFor?.syncId || String(submittingFor?.id || ''),
+        });
+        const inlinePreview = file.type.startsWith('image/') && file.size <= 350 * 1024 && !lowDataMode
+          ? (await readFileAsAttachment(file)).dataUrl
+          : undefined;
+        loaded.push({
+          name: file.name,
+          type: file.type || 'application/octet-stream',
+          size: file.size,
+          dataUrl: inlinePreview,
+          r2Key: uploaded.r2Key,
+          url: uploaded.url,
+          pendingFileId: uploaded.pendingFileId,
+        });
+      } catch (readErr) {
+        setUploadError(readErr instanceof Error ? readErr.message : 'Failed to prepare file.');
+      }
     }
     setAttachments((p) => [...p, ...loaded]);
     e.target.value = '';
@@ -308,6 +332,8 @@ export default function StudentPortal() {
       }
 
       const subSyncId = existing?.syncId || generateSyncId('sub');
+      const dueCutoff = submittingFor.dueDate ? `${submittingFor.dueDate.slice(0, 10)}T23:59:59.999Z` : '';
+      const isLateOffline = Boolean(dueCutoff && now > dueCutoff);
       const savedSub: AssignmentSubmission = {
         ...(existing || {}),
         syncId: subSyncId,
@@ -321,6 +347,8 @@ export default function StudentPortal() {
         answerText: answerText.trim(),
         attachments,
         submittedAt: now,
+        deviceTime: now,
+        isLateOffline,
         maxScore: submittingFor.maxScore,
         updatedAt: now,
       };
@@ -361,7 +389,7 @@ export default function StudentPortal() {
               : syncStatus.noBackend
                 ? 'Connected to internet, but no Cloudflare Worker D1 backend is mounted at this URL yet.'
                 : syncStatus.offline
-                  ? 'No network connection detected right now. Your device is retrying automatically every 2.5 seconds.'
+                  ? 'No network connection detected right now. Your device is retrying automatically every 20 seconds.'
                   : syncStatus.error
                     ? `Cloud sync notice: ${syncStatus.error}`
                     : 'No student profile matched this account on the cloud database yet. Ensure your School Administrator has linked your login credentials in the Students section, then tap Sync Now.'}
@@ -670,9 +698,19 @@ export default function StudentPortal() {
 
                   {mySub && (
                     <div className="p-3 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/40 space-y-1.5">
-                      <p className="text-xs font-bold text-emerald-800 dark:text-emerald-300 flex items-center gap-1.5">
+                      <p className="text-xs font-bold text-emerald-800 dark:text-emerald-300 flex items-center gap-1.5 flex-wrap">
                         <CheckCircle2 className="w-4 h-4" />
-                        Submitted privately on {new Date(mySub.submittedAt).toLocaleString()}
+                        <span>Submitted privately on {new Date(mySub.deviceTime || mySub.submittedAt).toLocaleString()}</span>
+                        {mySub.serverTime && (
+                          <span className="text-[11px] font-medium text-emerald-700/80 dark:text-emerald-400/80">
+                            (Server received: {new Date(mySub.serverTime).toLocaleString()})
+                          </span>
+                        )}
+                        {mySub.isLateOffline && (
+                          <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-black">
+                            Late Offline Sync
+                          </span>
+                        )}
                       </p>
                       {mySub.score !== undefined && subPct !== null ? (
                         <p className="text-sm font-black text-emerald-900 dark:text-emerald-200">
@@ -765,17 +803,30 @@ export default function StudentPortal() {
                       <Paperclip className="w-3.5 h-3.5" /> Teacher Materials ({submittingFor.attachments.length})
                     </h4>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      {submittingFor.attachments.map((att, idx) => (
+                      {submittingFor.attachments.map((att, idx) => {
+                        const imgSrc = att.dataUrl || (att.r2Key ? getR2FileUrl(att.r2Key) : undefined);
+                        const imgKey = `${submittingFor.id || 'asg'}-${idx}`;
+                        const showImage = Boolean(att.type?.startsWith('image/') && imgSrc && (!lowDataMode || revealedImages[imgKey]));
+                        return (
                         <div
                           key={idx}
                           className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 overflow-hidden flex flex-col"
                         >
-                          {att.type?.startsWith('image/') && att.dataUrl && (
+                          {showImage && (
                             <img
-                              src={att.dataUrl}
+                              src={imgSrc}
                               alt={att.name}
                               className="w-full max-h-48 object-contain bg-slate-100 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-700"
                             />
+                          )}
+                          {att.type?.startsWith('image/') && imgSrc && lowDataMode && !revealedImages[imgKey] && (
+                            <button
+                              type="button"
+                              onClick={() => setRevealedImages((prev) => ({ ...prev, [imgKey]: true }))}
+                              className="px-3 py-2 text-[11px] font-bold text-primary border-b border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 cursor-pointer"
+                            >
+                              Low-Data Mode: Tap to preview image
+                            </button>
                           )}
                           <div className="p-2.5 flex items-center justify-between gap-2">
                             <div className="min-w-0">
@@ -791,7 +842,8 @@ export default function StudentPortal() {
                             </button>
                           </div>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 )}

@@ -43,6 +43,7 @@ export interface UserAccount {
   phone?: string;
   profilePhoto?: string;
   setupCompleted?: boolean;
+  status?: 'Active' | 'Locked' | 'Disabled';
   linkedStudentIds?: number[];
   assignedClassIds?: number[];
 }
@@ -58,29 +59,98 @@ export interface UserSession {
   authMode?: 'online' | 'offline';
   mustChangePin?: boolean;
   isPlatformOwner?: boolean;
+  mfaVerified?: boolean;
+  linkedStudentIds?: number[];
+  assignedClassIds?: number[];
+}
+
+export interface ActiveSessionInfo {
+  id: string;
+  activeSchoolId?: string | null;
+  ipAddress?: string | null;
+  userAgent?: string | null;
+  mfaVerified: boolean;
+  createdAt: string;
+  expiresAt: string;
+  isCurrent?: boolean;
 }
 
 export type SyncActionType =
-  | 'register_school'
-  | 'create_user'
-  | 'reset_pin'
-  | 'delete_user'
-  | 'change_password'
-  | 'update_school_status'
   | 'upsert_assignment'
   | 'delete_assignment'
   | 'submit_assignment_answer'
   | 'grade_assignment_submission'
-  | 'sync_batch';
+  | 'sync_batch'
+  | 'record_mutation';
+
+export type SyncItemStatus = 'Pending' | 'Synced' | 'Failed' | 'Conflict';
 
 export interface SyncQueueItem {
-  id: string;
+  id: string; // UUID actionId for server idempotency
   type: SyncActionType;
+  userId?: string;
   schoolId?: string;
+  entity?: string;
+  recordId?: string;
+  operation?: 'upsert' | 'delete';
+  baseVersion?: number;
+  deviceTime?: string;
+  dependencyOrder?: number; // Lower runs first: classes(10), students(20), fees(30), paymentProofs(35), assignments(40), submissions(50)
+  status?: SyncItemStatus;
+  conflictId?: string;
+  officialReceiptNumber?: string;
+  duplicateWarning?: string;
   payload: Record<string, unknown>;
   createdAt: string;
+  syncedAt?: string;
   attempts: number;
   lastError?: string;
+}
+
+export interface FileOutboxItem {
+  id: string;
+  userId: string;
+  schoolId: string;
+  entityType: 'assignment' | 'submission' | 'paymentProof' | 'payment_proof' | 'fees';
+  entityRecordId: string;
+  entityId?: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  blob: Blob;
+  r2Key?: string;
+  fileAssetId?: string;
+  status: 'Pending' | 'Synced' | 'Failed';
+  attempts: number;
+  lastError?: string;
+  createdAt: string;
+  syncedAt?: string;
+}
+
+export interface ConflictRecord {
+  id: string;
+  schoolId: string;
+  entity: string;
+  recordId: string;
+  baseVersion?: number;
+  currentVersion?: number;
+  incomingPayload: Record<string, unknown>;
+  currentPayload: Record<string, unknown>;
+  submittedBy: string;
+  submittedByName: string;
+  status: 'Open' | 'ResolvedIncoming' | 'ResolvedCurrent' | 'Dismissed';
+  resolutionNote?: string;
+  resolvedBy?: string;
+  createdAt: string;
+  resolvedAt?: string;
+}
+
+export interface SyncMetaRecord {
+  key: string; // `${userId}:${schoolId}`
+  userId: string;
+  schoolId: string;
+  lastSeqCursor: number;
+  lastSyncedAt?: string;
 }
 
 export interface Guardian {
@@ -110,6 +180,8 @@ export interface Student {
     marks?: { [subjectName: string]: number };
     attendanceStatus?: 'Present' | 'Absent' | 'Late';
   };
+  version?: number;
+  syncStatus?: SyncItemStatus;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -134,13 +206,19 @@ export interface Class {
   classPerformanceUpdatedAt?: string;
   classPerformanceUpdatedBy?: string;
   feeAmount?: number;
+  version?: number;
+  updatedAt?: string;
 }
 
 export interface AssignmentAttachment {
   name: string;
   type: string;
   size: number;
-  dataUrl: string;
+  dataUrl?: string;
+  r2Key?: string;
+  url?: string;
+  fileAssetId?: string;
+  pendingFileId?: string;
 }
 
 export interface Assignment {
@@ -156,6 +234,8 @@ export interface Assignment {
   teacherId: string;
   teacherName: string;
   attachments: AssignmentAttachment[];
+  version?: number;
+  syncStatus?: SyncItemStatus;
   createdAt: string;
   updatedAt?: string;
 }
@@ -173,12 +253,17 @@ export interface AssignmentSubmission {
   answerText: string;
   attachments: AssignmentAttachment[];
   submittedAt: string;
+  deviceTime?: string;
+  serverTime?: string;
+  isLateOffline?: boolean;
   score?: number;
   maxScore?: number;
   grade?: string;
   feedback?: string;
   gradedBy?: string;
   gradedAt?: string;
+  version?: number;
+  syncStatus?: SyncItemStatus;
   updatedAt?: string;
 }
 
@@ -191,18 +276,39 @@ export interface FeeTransaction {
   amount: number;
   expectedAmount?: number;
   paymentPeriod?: 'Term' | 'Month';
+  paymentMethod?: 'Cash' | 'EcoCash' | 'BankTransfer' | 'Card' | 'Other';
+  paymentReference?: string;
+  referenceCode?: string;
   receiptNumber: string;
+  provisionalReceiptNumber?: string;
+  officialReceiptNumber?: string;
+  isProvisional?: boolean;
+  approvalStatus?: 'Pending' | 'Approved' | 'Rejected';
+  verificationStatus?: 'Verified' | 'Unverified' | 'Pending' | 'Rejected';
+  duplicateWarning?: string;
+  slipR2Key?: string;
+  slipPendingFileId?: string;
   date: string;
   status: 'Paid' | 'Unpaid' | 'Partial';
   recordedBy?: string;
   recordedById?: string;
   recordedAt?: string;
+  deviceTime?: string;
+  serverTime?: string;
+  approvedBy?: string;
+  approvedAt?: string;
+  verifiedBy?: string;
+  verifiedAt?: string;
+  approvalReason?: string;
   reversalStatus?: 'None' | 'PendingApproval' | 'Reversed';
   reversalReason?: string;
   reversalRequestedBy?: string;
   reversalRequestedAt?: string;
   reversalApprovedBy?: string;
   reversalApprovedAt?: string;
+  version?: number;
+  syncStatus?: SyncItemStatus;
+  updatedAt?: string;
 }
 
 export interface PaymentProof {
@@ -214,12 +320,26 @@ export interface PaymentProof {
   method: 'EcoCash' | 'BankTransfer' | 'Cash';
   reference: string;
   slipImage?: string;
+  slipR2Key?: string;
+  proofUrl?: string;
+  pendingFileId?: string;
+  slipPendingFileId?: string;
   slipFileName?: string;
-  status: 'Pending' | 'Verified' | 'Rejected';
+  status: 'Pending' | 'Verified' | 'Approved' | 'Rejected';
+  duplicateWarning?: string;
   rejectReason?: string;
+  approvalReason?: string;
+  officialReceiptNumber?: string;
   date: string;
+  deviceTime?: string;
+  serverTime?: string;
   submittedBy: string;
+  submittedById?: string;
   verifiedBy?: string;
+  verifiedAt?: string;
+  version?: number;
+  syncStatus?: SyncItemStatus;
+  updatedAt?: string;
 }
 
 export interface Notice {
@@ -227,9 +347,15 @@ export interface Notice {
   schoolId?: string;
   date: string;
   author: string;
+  authorId?: string;
   title: string;
   content: string;
   audience: 'All' | 'Parents' | 'Teachers' | 'Students';
+  category?: 'general' | 'fee_balance' | 'result' | 'deadline';
+  targetStudentIds?: number[];
+  version?: number;
+  syncStatus?: SyncItemStatus;
+  updatedAt?: string;
 }
 
 export interface Staff {
@@ -242,6 +368,8 @@ export interface Staff {
   contact?: string;
   email?: string;
   status: 'Active' | 'Inactive';
+  version?: number;
+  updatedAt?: string;
 }
 
 export interface Attendance {
@@ -253,6 +381,11 @@ export interface Attendance {
   checkInTime?: string;
   termLabel?: string;
   markedBy?: string;
+  deviceTime?: string;
+  serverTime?: string;
+  version?: number;
+  syncStatus?: SyncItemStatus;
+  updatedAt?: string;
 }
 
 export interface CalendarEvent {
@@ -261,6 +394,8 @@ export interface CalendarEvent {
   title: string;
   date: string;
   type: 'exam' | 'event' | 'deadline';
+  version?: number;
+  updatedAt?: string;
 }
 
 export interface AuditLog {
@@ -288,4 +423,5 @@ export interface AppSettings {
   schoolStartTime?: string;
   feePeriod?: 'Term' | 'Month';
   standardFeeAmount?: number;
+  setupCompleted?: boolean;
 }

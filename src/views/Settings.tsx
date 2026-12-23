@@ -2,19 +2,20 @@ import React, { useState, useEffect } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { getSettings, saveSettings, getCurrentSession, setCurrentSession, wipeOtherSchoolsLocalData } from '../db';
 import { backupData, restoreData } from '../utils/backup';
-import { Download, Upload, Lock, Unlock, ShieldCheck, FilePlus, AlertTriangle, RotateCcw, Trash2, X, UserCircle, Save, CheckCircle2, Clock, Banknote, Camera, Users, Link2 } from 'lucide-react';
-import type { AppSettings } from '../types';
+import { Download, Upload, Lock, Unlock, ShieldCheck, FilePlus, AlertTriangle, RotateCcw, Trash2, X, UserCircle, Save, CheckCircle2, Clock, Banknote, Camera, Users, Link2, Monitor, WifiOff, KeyRound, LogOut } from 'lucide-react';
+import type { ActiveSessionInfo, AppSettings } from '../types';
 import Papa from 'papaparse';
 import { db } from '../db';
 import Tooltip from '../components/Tooltip';
 import {
   apiFetch,
+  canCallCloudApi,
   ensureCloudSession,
   getApiHealthStatus,
   getCloudApiBaseUrl,
   setCloudApiBaseUrl,
 } from '../services/apiClient';
-import { syncPendingQueue } from '../services/syncService';
+import { getSyncStatus, subscribeSyncStatus, syncPendingQueue } from '../services/syncService';
 import { flushPendingCloudMutations, subscribeCloudDataUpdated } from '../services/cloudSyncService';
 import UserManagement from './UserManagement';
 
@@ -50,6 +51,51 @@ export default function Settings({ onSignOut }: SettingsProps) {
   const [cloudWorkerUrl, setCloudWorkerUrl] = useState(() => getCloudApiBaseUrl());
   const [cloudCheckMsg, setCloudCheckMsg] = useState('');
   const [cloudChecking, setCloudChecking] = useState(false);
+
+  // Inline feedback & restore modal (no window.alert/window.confirm)
+  const [settingsNotice, setSettingsNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [pendingRestoreFile, setPendingRestoreFile] = useState<File | null>(null);
+
+  // Active Sessions & Remote Sign-Out + Second-Step Verification (Online-Only)
+  const [isOffline, setIsOffline] = useState<boolean>(() => getSyncStatus().state === 'offline');
+  const [activeSessions, setActiveSessions] = useState<ActiveSessionInfo[]>([]);
+  const [sessionsLoading, setSessionsLoading] = useState(false);
+  const [sessionsError, setSessionsError] = useState('');
+  const [sessionsMsg, setSessionsMsg] = useState('');
+  const [sessionActionBusy, setSessionActionBusy] = useState<string | null>(null);
+  const [secondStepCode, setSecondStepCode] = useState('');
+  const [secondStepBusy, setSecondStepBusy] = useState(false);
+  const [secondStepMsg, setSecondStepMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [mfaVerifiedState, setMfaVerifiedState] = useState<boolean>(() => !!session?.mfaVerified);
+
+  const loadActiveSessions = async () => {
+    if (getSyncStatus().state === 'offline' || !canCallCloudApi()) {
+      setSessionsError('Needs internet to load active sessions.');
+      return;
+    }
+    setSessionsLoading(true);
+    setSessionsError('');
+    try {
+      const res = await apiFetch<{ sessions: ActiveSessionInfo[] }>('/api/auth/sessions');
+      if (res.ok && Array.isArray(res.data?.sessions)) {
+        setActiveSessions(res.data.sessions);
+      } else {
+        setSessionsError(res.error || 'Unable to load active sessions.');
+      }
+    } finally {
+      setSessionsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    const unsub = subscribeSyncStatus((st) => {
+      setIsOffline(st.state === 'offline');
+    });
+    if (getSyncStatus().state !== 'offline' && canCallCloudApi()) {
+      void loadActiveSessions();
+    }
+    return unsub;
+  }, []);
 
   // Hydrate personal profile for current user
   useEffect(() => {
@@ -477,7 +523,10 @@ export default function Settings({ onSignOut }: SettingsProps) {
     localStorage.setItem('app_lock_pin', pinEntry);
     setAppLockEnabled(true);
     setShowLockSetup(false);
-    alert('Security App Lock has been successfully activated & is now safeguarding this browser.');
+    setSettingsNotice({
+      type: 'ok',
+      text: 'Security App Lock has been activated and is now safeguarding this browser.',
+    });
   };
 
   const deactivateLock = () => {
@@ -489,29 +538,32 @@ export default function Settings({ onSignOut }: SettingsProps) {
       setShowDeactivate(false);
       setDeactivatePin('');
       setDeactivateErr('');
-      alert('Security App Lock deactivated successfully.');
+      setSettingsNotice({ type: 'ok', text: 'Security App Lock deactivated successfully.' });
     } else {
       setDeactivateErr('Incorrect PIN entered. Deactivation failed.');
     }
   };
 
-  const handleRestore = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleRestore = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-
-    if (confirm('Warning: Restoring from a backup will overwrite all current school data. Proceed?')) {
-      setIsRestoring(true);
-      try {
-        await restoreData(file);
-        alert('Data restored successfully. The page will reload to apply changes.');
-        window.location.reload();
-      } catch (err) {
-        alert('Failed to restore data. Please ensure the file is valid.');
-      } finally {
-        setIsRestoring(false);
-      }
-    }
+    setPendingRestoreFile(file);
     e.target.value = '';
+  };
+
+  const confirmRestoreBackup = async () => {
+    if (!pendingRestoreFile) return;
+    setIsRestoring(true);
+    try {
+      await restoreData(pendingRestoreFile);
+      setPendingRestoreFile(null);
+      setSettingsNotice({ type: 'ok', text: 'Data restored successfully. Reloading to apply...' });
+      setTimeout(() => window.location.reload(), 800);
+    } catch {
+      setSettingsNotice({ type: 'err', text: 'Failed to restore data. Please ensure the backup file is valid.' });
+    } finally {
+      setIsRestoring(false);
+    }
   };
 
   const handleCSVImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -528,6 +580,7 @@ export default function Settings({ onSignOut }: SettingsProps) {
           for (const row of results.data as any[]) {
             if (row.fullName && row.nationalId) {
               const newStudent = {
+                schoolId: activeSchoolId,
                 fullName: row.fullName,
                 nationalId: String(row.nationalId),
                 dob: row.dob || 'Unknown',
@@ -550,25 +603,226 @@ export default function Settings({ onSignOut }: SettingsProps) {
 
           if (insertedRecords.length > 0) {
             await db.students.bulkAdd(insertedRecords as any);
-            alert(`Success! Imported ${insertedRecords.length} student records from CSV.`);
+            setSettingsNotice({
+              type: 'ok',
+              text: `Success! Imported ${insertedRecords.length} student records from CSV.`,
+            });
           } else {
-            alert('No valid student records found in the CSV. Make sure you have "fullName" and "nationalId" or "studentId" columns.');
+            setSettingsNotice({
+              type: 'err',
+              text: 'No valid student records found in the CSV. Make sure you have "fullName" and "nationalId" columns.',
+            });
           }
         } catch (err) {
           console.error(err);
-          alert('Error importing CSV. Ensure the format is correct.');
+          setSettingsNotice({ type: 'err', text: 'Error importing CSV. Ensure the format is correct.' });
         } finally {
           setIsImportingCSV(false);
         }
       },
       error: () => {
-        alert('Failed to parse CSV file.');
+        setSettingsNotice({ type: 'err', text: 'Failed to parse CSV file.' });
         setIsImportingCSV(false);
       }
     });
 
     e.target.value = '';
   };
+
+  const handleRevokeSession = async (sessionId: string) => {
+    if (isOffline) return;
+    setSessionActionBusy(sessionId);
+    setSessionsError('');
+    setSessionsMsg('');
+    try {
+      const res = await apiFetch(`/api/auth/sessions/${encodeURIComponent(sessionId)}/revoke`, {
+        method: 'POST',
+      });
+      if (!res.ok) {
+        setSessionsError(res.error || 'Failed to revoke session.');
+        return;
+      }
+      setSessionsMsg('Device session signed out remotely.');
+      await loadActiveSessions();
+    } finally {
+      setSessionActionBusy(null);
+    }
+  };
+
+  const handleRevokeOtherSessions = async () => {
+    if (isOffline) return;
+    setSessionActionBusy('others');
+    setSessionsError('');
+    setSessionsMsg('');
+    try {
+      const res = await apiFetch('/api/auth/sessions/revoke-others', {
+        method: 'POST',
+      });
+      if (!res.ok) {
+        setSessionsError(res.error || 'Failed to sign out other devices.');
+        return;
+      }
+      setSessionsMsg('All other active devices have been signed out remotely.');
+      await loadActiveSessions();
+    } finally {
+      setSessionActionBusy(null);
+    }
+  };
+
+  const handleVerifySecondStep = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isOffline || !secondStepCode.trim()) return;
+    setSecondStepBusy(true);
+    setSecondStepMsg(null);
+    try {
+      const res = await apiFetch<{ mfaVerified?: boolean }>('/api/auth/second-step', {
+        method: 'POST',
+        body: { code: secondStepCode.trim() },
+      });
+      if (!res.ok) {
+        setSecondStepMsg({ type: 'err', text: res.error || 'Second-step verification failed.' });
+        return;
+      }
+      setMfaVerifiedState(true);
+      if (session) {
+        setCurrentSession({ ...session, mfaVerified: true });
+      }
+      setSecondStepCode('');
+      setSecondStepMsg({ type: 'ok', text: 'Second-step verification confirmed for this session.' });
+      await loadActiveSessions();
+    } finally {
+      setSecondStepBusy(false);
+    }
+  };
+
+  const renderSecuritySessionsCard = () => (
+    <section className="glass-card space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gray-100 dark:border-cyan-900/30 pb-3">
+        <div className="flex items-center gap-2.5">
+          <Monitor className="w-5 h-5 text-primary" />
+          <div>
+            <h3 className="text-lg font-bold text-gray-900 dark:text-white">
+              Active Sessions &amp; Second-Step Verification
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Online-only account security controls. Sign out lost or shared devices remotely.
+            </p>
+          </div>
+        </div>
+        {isOffline ? (
+          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300 text-xs font-bold">
+            <WifiOff className="w-3.5 h-3.5" /> Needs internet
+          </span>
+        ) : (
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={sessionsLoading}
+              onClick={() => void loadActiveSessions()}
+              className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-bold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              {sessionsLoading ? 'Refreshing...' : 'Refresh Sessions'}
+            </button>
+            <button
+              type="button"
+              disabled={sessionActionBusy === 'others' || activeSessions.filter((s) => !s.isCurrent).length === 0}
+              onClick={() => void handleRevokeOtherSessions()}
+              className="px-3 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-bold hover:bg-rose-700 disabled:opacity-50 cursor-pointer flex items-center gap-1"
+            >
+              <LogOut className="w-3.5 h-3.5" /> Sign Out Other Devices
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Second-step verification status */}
+      <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <KeyRound className="w-4 h-4 text-primary" />
+            <span className="text-sm font-bold text-[#111111] dark:text-white">
+              Second-Step Sign-In Verification
+            </span>
+          </div>
+          <span
+            className={`text-xs font-extrabold px-2.5 py-0.5 rounded-full ${
+              mfaVerifiedState
+                ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300'
+                : 'bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300'
+            }`}
+          >
+            {mfaVerifiedState ? 'Verified' : 'Standard Session'}
+          </span>
+        </div>
+        {!mfaVerifiedState && (
+          <form onSubmit={handleVerifySecondStep} className="flex flex-col sm:flex-row gap-2">
+            <input
+              type="password"
+              disabled={isOffline || secondStepBusy}
+              value={secondStepCode}
+              onChange={(e) => setSecondStepCode(e.target.value)}
+              placeholder={isOffline ? 'Needs internet' : 'Enter verification PIN / backup code'}
+              className="input-field text-xs flex-1"
+            />
+            <button
+              type="submit"
+              disabled={isOffline || secondStepBusy || !secondStepCode.trim()}
+              className="px-4 py-2 rounded-xl bg-primary text-white text-xs font-bold disabled:opacity-50 cursor-pointer shrink-0"
+            >
+              {isOffline ? 'Needs internet' : secondStepBusy ? 'Verifying...' : 'Verify Second Step'}
+            </button>
+          </form>
+        )}
+        {secondStepMsg && (
+          <p className={`text-xs font-bold ${secondStepMsg.type === 'ok' ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+            {secondStepMsg.text}
+          </p>
+        )}
+      </div>
+
+      {sessionsError && <p className="text-xs font-bold text-rose-600 dark:text-rose-400">{sessionsError}</p>}
+      {sessionsMsg && <p className="text-xs font-bold text-emerald-700 dark:text-emerald-400">{sessionsMsg}</p>}
+
+      {activeSessions.length > 0 && (
+        <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          {activeSessions.map((s) => (
+            <div key={s.id} className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white dark:bg-slate-900">
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-extrabold text-[#111111] dark:text-white truncate max-w-[320px]">
+                    {s.userAgent || 'Browser / PWA Device'}
+                  </span>
+                  {s.isCurrent && (
+                    <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300 text-[10px] font-black">
+                      This Device
+                    </span>
+                  )}
+                  {s.mfaVerified && (
+                    <span className="px-2 py-0.5 rounded bg-blue-100 text-blue-800 dark:bg-blue-500/20 dark:text-blue-300 text-[10px] font-bold">
+                      2FA
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  IP: {s.ipAddress || 'unknown'} &middot; Signed in {new Date(s.createdAt).toLocaleString()} &middot; Expires {new Date(s.expiresAt).toLocaleDateString()}
+                </p>
+              </div>
+              {!s.isCurrent && (
+                <button
+                  type="button"
+                  disabled={isOffline || sessionActionBusy === s.id}
+                  onClick={() => void handleRevokeSession(s.id)}
+                  className="px-3 py-1.5 rounded-lg border border-rose-300 dark:border-rose-700 text-rose-700 dark:text-rose-300 text-xs font-bold hover:bg-rose-50 dark:hover:bg-rose-950/30 disabled:opacity-50 cursor-pointer shrink-0"
+                >
+                  {isOffline ? 'Needs internet' : sessionActionBusy === s.id ? 'Revoking...' : 'Remote Sign Out'}
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  );
 
   if (isLimitedUser) {
     return (
@@ -683,6 +937,9 @@ export default function Settings({ onSignOut }: SettingsProps) {
             <span>Export My Backup (JSON)</span>
           </button>
         </section>
+
+        {/* Active Sessions & Remote Sign-Out */}
+        {renderSecuritySessionsCard()}
 
         {/* Reset Account */}
         <section className="rounded-3xl border-2 border-red-300 dark:border-red-800/70 bg-red-50/60 dark:bg-red-950/20 p-5 sm:p-6 space-y-4">
@@ -1274,6 +1531,9 @@ export default function Settings({ onSignOut }: SettingsProps) {
         )}
       </section>
 
+      {/* Active Sessions & Remote Sign-Out */}
+      {renderSecuritySessionsCard()}
+
       {/* Cloud Worker API Connection (for multi-device D1 sync) */}
       <section className="glass-card space-y-4">
         <div className="flex items-center justify-between border-b border-gray-100 dark:border-cyan-900/30 pb-2">
@@ -1585,6 +1845,55 @@ export default function Settings({ onSignOut }: SettingsProps) {
                 className="min-h-[48px] px-5 py-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-[#111111] dark:text-white font-bold text-base cursor-pointer"
               >
                 Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {settingsNotice && (
+        <div
+          className={`fixed bottom-5 right-5 z-[90] max-w-sm p-4 rounded-xl shadow-xl border text-xs font-bold flex items-center justify-between gap-3 ${
+            settingsNotice.type === 'ok'
+              ? 'bg-emerald-600 text-white border-emerald-500'
+              : 'bg-rose-600 text-white border-rose-500'
+          }`}
+        >
+          <span>{settingsNotice.text}</span>
+          <button type="button" onClick={() => setSettingsNotice(null)} className="p-1 hover:opacity-80 cursor-pointer">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {pendingRestoreFile && (
+        <div
+          className="fixed inset-0 bg-black/60 z-[90] flex items-center justify-center p-4"
+          onClick={() => !isRestoring && setPendingRestoreFile(null)}
+        >
+          <div
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-lg font-black text-[#111111] dark:text-white">Restore Backup JSON?</h3>
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+              Warning: Restoring from <strong>{pendingRestoreFile.name}</strong> will overwrite local school records in this browser.
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={isRestoring}
+                onClick={() => setPendingRestoreFile(null)}
+                className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-bold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isRestoring}
+                onClick={() => void confirmRestoreBackup()}
+                className="px-4 py-2 rounded-xl bg-amber-600 text-white text-xs font-extrabold cursor-pointer disabled:opacity-50"
+              >
+                {isRestoring ? 'Restoring...' : 'Confirm Restore'}
               </button>
             </div>
           </div>

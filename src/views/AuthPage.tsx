@@ -32,7 +32,6 @@ import {
 import {
   cacheSchoolFromServer,
   cacheUserFromServer,
-  enqueueSyncAction,
   syncPendingQueue,
 } from '../services/syncService';
 import { hashSecret, isHashedSecret, verifySecret } from '../utils/authCrypto';
@@ -297,87 +296,14 @@ export default function AuthPage({
         return;
       }
 
-      // 2. Offline fallback: verify locally against IndexedDB (supports PBKDF2 & legacy local accounts)
+      // Online-only rule: no new logins while offline (already signed-in users may reopen offline until session expires)
       setConnectionState(apiRes.noBackend ? 'no-backend' : 'offline');
-      const users = await db.users.toArray();
-      const user = users.find(
-        (u) =>
-          u.username.toLowerCase() === normalizedUser &&
-          (u.role === 'PlatformOwner' || (u.schoolId || '').toLowerCase() === normalizedSchool)
+      setAuthError(
+        apiRes.noBackend
+          ? 'Needs internet: Could not reach the Comfort School Manager backend. Please check your connection and try again.'
+          : 'Needs internet: New sign-ins require an active internet connection. Already signed-in users can continue offline until their session expires.'
       );
-
-      if (!user) {
-        setAuthError('Offline mode: no cached account matches those details on this device. Connect to the internet to sign in for the first time.');
-        return;
-      }
-
-      const secretValid = await verifySecret(pin, user.pinHash);
-      if (!secretValid) {
-        setAuthError('Invalid school code, username, or PIN/password. Please try again.');
-        return;
-      }
-
-      // Upgrade any legacy plaintext local secret to PBKDF2 immediately
-      let activeUser: UserAccount = user;
-      if (!isHashedSecret(user.pinHash)) {
-        const upgradedHash = await hashSecret(pin);
-        await db.users.update(user.id, { pinHash: upgradedHash });
-        activeUser = { ...user, pinHash: upgradedHash };
-      }
-
-      const hasExistingOwner = users.some(
-        (u) => u.role === 'PlatformOwner' && u.id !== 'usr-super-1'
-      );
-      const isBootstrapSuperAdmin =
-        !hasExistingOwner && isOwnerAdminUsername(activeUser.username);
-
-      if (isBootstrapSuperAdmin) {
-        const school = await db.schools.get(activeUser.schoolId || normalizedSchool);
-        if (school?.status === 'Suspended') {
-          setAuthError(`"${school.name}" is currently suspended. Contact support for assistance.`);
-          return;
-        }
-        if (school?.status === 'Pending') {
-          await db.schools.update(school.id, { status: 'Approved' });
-        }
-        if (activeUser.role !== 'PlatformOwner') {
-          await db.users.update(activeUser.id, { role: 'PlatformOwner', mustChangePin: false });
-          activeUser = { ...activeUser, role: 'PlatformOwner', mustChangePin: false };
-          await db.auditLogs.add({
-            timestamp: new Date().toISOString(),
-            actorId: activeUser.id,
-            actorName: activeUser.fullName,
-            schoolId: activeUser.schoolId || normalizedSchool,
-            action: 'INITIAL_SUPER_ADMIN_ACTIVATED',
-            details: `Activated initial @owneradmin Platform Owner access for "${activeUser.username}".`,
-          });
-        }
-      } else if (activeUser.role !== 'PlatformOwner') {
-        const school = await db.schools.get(activeUser.schoolId || normalizedSchool);
-        if (!school) {
-          setAuthError('The selected school account could not be found.');
-          return;
-        }
-        if (school.status === 'Pending') {
-          setAuthError(
-            `"${school.name}" is still Pending approval by the Platform Owner. Please wait for approval before signing in.`
-          );
-          return;
-        }
-        if (school.status === 'Suspended') {
-          setAuthError(`"${school.name}" is currently suspended. Contact the Platform Owner for assistance.`);
-          return;
-        }
-      }
-
-      setAuthNotice('Signed in offline using this device’s saved records. Changes will sync automatically once connected.');
-
-      if (activeUser.mustChangePin) {
-        setPendingUser(activeUser);
-        return;
-      }
-
-      finalizeSession(activeUser, activeUser.schoolId || normalizedSchool || 'comfort-academy', 'offline');
+      return;
     } catch (err) {
       console.error(err);
       setAuthError('Unable to sign in right now. Please try again.');
@@ -406,23 +332,22 @@ export default function AuthPage({
 
     setIsSubmitting(true);
     try {
-      let authMode: 'online' | 'offline' = getOnlineToken() ? 'online' : 'offline';
+      if (!getOnlineToken()) {
+        setAuthError('Needs internet: Changing your PIN or password requires an active online session.');
+        return;
+      }
 
-      if (authMode === 'online') {
-        const res = await apiFetch('/api/auth/change-password', {
-          method: 'POST',
-          body: { newPin },
-        });
-        if (!res.ok && !res.offline) {
-          setAuthError(res.error || 'Could not update your password. Please try again.');
-          return;
-        }
-        if (res.offline) {
-          authMode = 'offline';
-          await enqueueSyncAction('change_password', { newPin }, pendingUser.schoolId);
-        }
-      } else {
-        await enqueueSyncAction('change_password', { newPin }, pendingUser.schoolId);
+      const res = await apiFetch('/api/auth/change-password', {
+        method: 'POST',
+        body: { newPin },
+      });
+      if (!res.ok) {
+        setAuthError(
+          res.offline
+            ? 'Needs internet: Could not reach the server to change your PIN/password.'
+            : res.error || 'Could not update your password. Please try again.'
+        );
+        return;
       }
 
       const hashedPin = await hashSecret(newPin);
@@ -432,7 +357,7 @@ export default function AuthPage({
       });
       const updatedUser = { ...pendingUser, pinHash: hashedPin, mustChangePin: false };
       setPendingUser(null);
-      finalizeSession(updatedUser, updatedUser.schoolId || 'comfort-academy', authMode);
+      finalizeSession(updatedUser, updatedUser.schoolId || 'comfort-academy', 'online');
     } catch (err) {
       console.error(err);
       setAuthError('Unable to update password right now. Please try again.');
@@ -525,80 +450,14 @@ export default function AuthPage({
         return;
       }
 
-      // 2. Offline fallback: save in IndexedDB with PBKDF2 hash and queue automatic D1 sync
+      // School registration is strictly online-only and never queued in the offline outbox
       setConnectionState(apiRes.noBackend ? 'no-backend' : 'offline');
-      let schoolId = baseSlug;
-      const existing = await db.schools.get(schoolId);
-      if (existing) {
-        schoolId = `${schoolId}-${Math.floor(100 + Math.random() * 900)}`;
-      }
-      const existingUsers = await db.users.toArray();
-      const hasExistingOwner = existingUsers.some(
-        (u) => u.role === 'PlatformOwner' && u.id !== 'usr-super-1'
+      setRegError(
+        apiRes.noBackend
+          ? 'Needs internet: School registration requires a live cloud backend connection.'
+          : apiRes.error || 'Needs internet: You must be online to register a new school.'
       );
-      const isBootstrapSuperAdmin = !hasExistingOwner && isOwnerAdminUsername(adminUsername);
-      const hashedPin = await hashSecret(regAdminPin);
-
-      const newSchool: School = {
-        id: schoolId,
-        name: regSchoolName.trim(),
-        motto: regMotto.trim() || 'Excellence in Education',
-        logo: '/pwa-512x512.png',
-        phone: regPhone.trim(),
-        email: regEmail.trim(),
-        website: regWebsite.trim() || undefined,
-        level: regLevel,
-        ownership: regOwnership,
-        status: isBootstrapSuperAdmin ? 'Approved' : 'Pending',
-        currency: regCurrency,
-        address: regAddress.trim(),
-        createdAt: new Date().toISOString(),
-      };
-
-      const newAdmin: UserAccount = {
-        id: `usr-${crypto.randomUUID ? crypto.randomUUID() : Date.now()}`,
-        schoolId,
-        username: adminUsername,
-        pinHash: hashedPin,
-        mustChangePin: false,
-        role: isBootstrapSuperAdmin ? 'PlatformOwner' : 'TenantAdmin',
-        fullName: regAdminName.trim(),
-        email: regAdminEmail.trim() || regEmail.trim(),
-        phone: regAdminPhone.trim() || regPhone.trim(),
-      };
-
-      await db.transaction('rw', [db.schools, db.users, db.auditLogs], async () => {
-        await db.schools.put(newSchool);
-        await db.users.put(newAdmin);
-        await db.auditLogs.add({
-          timestamp: new Date().toISOString(),
-          actorId: newAdmin.id,
-          actorName: newAdmin.fullName,
-          schoolId,
-          action: isBootstrapSuperAdmin ? 'INITIAL_SUPER_ADMIN_REGISTERED' : 'SCHOOL_REGISTERED',
-          details: isBootstrapSuperAdmin
-            ? `Registered initial Super Admin account offline for "${newSchool.name}" (${schoolId}). Queued for D1 sync.`
-            : `Registered "${newSchool.name}" (${newSchool.level}, ${newSchool.ownership}) offline. Queued for D1 sync.`,
-        });
-      });
-
-      await enqueueSyncAction(
-        'register_school',
-        { ...registrationPayload, schoolId },
-        schoolId
-      );
-
-      const recoveryCodes = generateRecoveryCodes();
-      setRegSuccess({
-        schoolName: newSchool.name,
-        schoolCode: schoolId,
-        username: adminUsername,
-        recoveryCodes,
-        requiresApproval: !isBootstrapSuperAdmin,
-        offlineSaved: true,
-      });
-      setSchoolCode(schoolId);
-      setUsername(adminUsername);
+      return;
     } catch (err) {
       console.error(err);
       setRegError('Could not complete school registration. Please check your entries and try again.');

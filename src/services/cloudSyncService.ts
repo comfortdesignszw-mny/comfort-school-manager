@@ -1,7 +1,20 @@
-import { db, autoLinkStudentAccounts, getCurrentSession, applyTheme } from '../db';
-import type { School, UserAccount } from '../types';
+import {
+  applyTheme,
+  autoLinkStudentAccounts,
+  db,
+  getCurrentSession,
+  getPartitionedSeqCursor,
+  setPartitionedSeqCursor,
+} from '../db';
+import type { School, SyncActionType, UserAccount } from '../types';
 import { apiFetch, canCallCloudApi, ensureCloudSession, getApiHealthStatus, resolveApiUrl } from './apiClient';
-import { enqueueSyncAction, refreshPendingCount, setSyncStatusPatch } from './syncService';
+import {
+  enqueueSyncAction,
+  refreshConflictsFromServer,
+  refreshPendingCount,
+  setSyncStatusPatch,
+  syncPendingQueue,
+} from './syncService';
 import { syncAssignmentsDelta } from './assignmentSyncService';
 
 export type SyncedTableName =
@@ -21,15 +34,19 @@ export interface CloudMutation {
   data: Record<string, unknown> | null;
   deleted?: boolean;
   updatedAt: string;
+  baseVersion?: number;
 }
 
-interface CloudPullRecord {
-  table: SyncedTableName;
+interface ChangeFeedEntry {
+  seq: number;
+  entity: string;
   recordId: string;
-  data: Record<string, unknown> | null;
-  updatedAt: string;
+  operation: 'upsert' | 'delete';
+  time: string;
+  version: number;
   deletedAt: string | null;
   updatedBy: string | null;
+  data: Record<string, unknown> | null;
 }
 
 const SYNCED_DEXIE_TABLES: Exclude<SyncedTableName, 'settings'>[] = [
@@ -48,36 +65,15 @@ const BROADCAST_CHANNEL_NAME = 'comfort_cloud_sync_live';
 let hooksInstalled = false;
 let isApplyingCloudPull = false;
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
-let pendingMutations: CloudMutation[] = [];
 let channel: BroadcastChannel | null = null;
 let pullInFlight = false;
 let inFlightPullPromise: Promise<PullCloudTruthResult> | null = null;
 let inFlightPullSchoolId = '';
 let inFlightPullForceFull = false;
 let queuedFollowUpPull: { schoolId: string; forceFull: boolean } | null = null;
-let lastCloudCursorBySchool = new Map<string, string>();
 let lastCloudVersionBySchool = new Map<string, string>();
 let lastOnlineTruthAt: string | null = null;
 let realtimeSource: EventSource | null = null;
-
-function getCursor(schoolId: string): string {
-  const mem = lastCloudCursorBySchool.get(schoolId);
-  if (mem) return mem;
-  try {
-    return localStorage.getItem(`comfort_cloud_cursor_${schoolId}`) || '';
-  } catch {
-    return '';
-  }
-}
-
-function setCursor(schoolId: string, cursor: string): void {
-  lastCloudCursorBySchool.set(schoolId, cursor);
-  try {
-    localStorage.setItem(`comfort_cloud_cursor_${schoolId}`, cursor);
-  } catch {
-    // ignore quota errors
-  }
-}
 
 function getChannel(): BroadcastChannel | null {
   if (typeof window === 'undefined' || typeof BroadcastChannel === 'undefined') return null;
@@ -95,10 +91,6 @@ function broadcastChange(table: string, schoolId: string): void {
   }
 }
 
-/**
- * Execute local IndexedDB cleanup (e.g., wiping demo seed rows) without echoing
- * delete mutations up to Cloudflare D1.
- */
 export async function runWithoutCloudSyncEcho<T>(fn: () => Promise<T>): Promise<T> {
   const prev = isApplyingCloudPull;
   isApplyingCloudPull = true;
@@ -116,12 +108,7 @@ function resolveSchoolId(obj?: Record<string, unknown>): string {
   return getCurrentSession()?.schoolId || 'comfort-academy';
 }
 
-function queueMutation(mutation: CloudMutation): void {
-  // Deduplicate rapid edits to the same (table, recordId) within the 50ms micro-batch
-  const key = `${mutation.table}:${mutation.recordId}`;
-  pendingMutations = pendingMutations.filter((m) => `${m.table}:${m.recordId}` !== key);
-  pendingMutations.push(mutation);
-
+function scheduleOutboxFlush(): void {
   if (flushTimer) clearTimeout(flushTimer);
   flushTimer = setTimeout(() => {
     void flushPendingCloudMutations();
@@ -129,89 +116,38 @@ function queueMutation(mutation: CloudMutation): void {
 }
 
 /**
- * Flush micro-batched local mutations immediately to Cloudflare D1 when connected.
- * Falls back cleanly to db.syncQueue when offline so zero changes are ever lost.
+ * Flush persisted IndexedDB outbox items immediately when online.
  */
 export async function flushPendingCloudMutations(): Promise<{ pushed: number; offline: boolean }> {
-  if (pendingMutations.length === 0) return { pushed: 0, offline: false };
-
-  const batch = pendingMutations.splice(0, 200);
-  const schoolId = getCurrentSession()?.schoolId || 'comfort-academy';
-
-  if (!(await ensureCloudSession())) {
-    await enqueueSyncAction('sync_batch', { schoolId, mutations: batch }, schoolId);
-    return { pushed: 0, offline: true };
+  const res = await syncPendingQueue();
+  if (!res.offline && res.synced > 0) {
+    const schoolId = getCurrentSession()?.schoolId || 'comfort-academy';
+    lastOnlineTruthAt = new Date().toISOString();
+    broadcastChange('all', schoolId);
   }
-
-  const res = await apiFetch<{ ok: boolean; applied: number; serverTime: string }>('/api/sync/push', {
-    method: 'POST',
-    body: { schoolId, mutations: batch },
-    timeoutMs: 10000,
-  });
-
-  if (res.ok) {
-    if (res.data?.serverTime) {
-      lastOnlineTruthAt = res.data.serverTime;
-    }
-    const tables = new Set(batch.map((b) => b.table));
-    tables.forEach((t) => broadcastChange(t, schoolId));
-    setSyncStatusPatch({
-      state: 'online',
-      source: 'cloud',
-      authRequired: false,
-      noBackend: false,
-      lastError: null,
-      lastSyncedAt: res.data?.serverTime || new Date().toISOString(),
-    });
-    if (pendingMutations.length > 0) {
-      void flushPendingCloudMutations();
-    }
-    return { pushed: res.data?.applied ?? batch.length, offline: false };
-  }
-
-  if (res.offline) {
-    await enqueueSyncAction('sync_batch', { schoolId, mutations: batch }, schoolId);
-    setSyncStatusPatch({
-      state: res.noBackend ? 'online' : 'offline',
-      source: 'local',
-      noBackend: !!res.noBackend,
-      lastError: null,
-    });
-    return { pushed: 0, offline: true };
-  }
-
-  if (res.status === 401) {
-    setSyncStatusPatch({
-      state: 'online',
-      source: 'local',
-      authRequired: true,
-      noBackend: false,
-      lastError: 'Session expired — sign in again to resume real-time sync.',
-    });
-  } else if (res.error) {
-    setSyncStatusPatch({ state: 'online', source: 'cloud', lastError: res.error });
-  }
-
-  return { pushed: 0, offline: false };
+  return { pushed: res.synced, offline: res.offline };
 }
 
 /**
- * Push school settings immediately to Cloudflare D1 (invoked automatically when settings are saved).
+ * Push school settings cleanly through IndexedDB outbox + immediate cloud sync.
  */
 export function queueSettingsSync(settings: Record<string, unknown>): void {
   if (isApplyingCloudPull) return;
   const schoolId = resolveSchoolId(settings);
-  queueMutation({
-    table: 'settings',
+  void enqueueSyncAction('settings' as SyncActionType, { ...settings, schoolId }, schoolId, {
+    entity: 'settings',
     recordId: schoolId,
-    data: { ...settings, schoolId },
-    updatedAt: new Date().toISOString(),
+    operation: 'upsert',
+    baseVersion: typeof settings.version === 'number' ? settings.version : undefined,
+  }).then(() => {
+    scheduleOutboxFlush();
   });
 }
 
 /**
- * Install instant write-through Dexie hooks once on app startup.
- * Uses `isApplyingCloudPull` so incoming cloud data never echoes back up.
+ * Install durable write-through Dexie hooks once on app startup.
+ * Every mutation writes straight into the persistent IndexedDB outbox (`db.syncQueue`)
+ * with UUID, user, school, baseVersion, and deviceTime, then triggers immediate upload when online.
  */
 export function installCloudSyncHooks(): void {
   if (hooksInstalled) return;
@@ -222,54 +158,92 @@ export function installCloudSyncHooks(): void {
 
     table.hook('creating', function (primKey, obj) {
       if (isApplyingCloudPull) return;
-      const now = new Date().toISOString();
       const schoolId = resolveSchoolId(obj as Record<string, unknown>);
+      const rawObj = obj as Record<string, unknown>;
+      const baseVersion = typeof rawObj.version === 'number' ? rawObj.version : undefined;
+
       this.onsuccess = (assignedKey) => {
         if (isApplyingCloudPull) return;
         const resolvedId = assignedKey ?? primKey;
         if (resolvedId === undefined || resolvedId === null) return;
-        queueMutation({
-          table: tableName,
-          recordId: String(resolvedId),
-          data: { ...(obj as Record<string, unknown>), id: resolvedId, schoolId },
-          updatedAt: now,
+        void enqueueSyncAction(
+          tableName as SyncActionType,
+          { ...rawObj, id: resolvedId, schoolId },
+          schoolId,
+          {
+            entity: tableName,
+            recordId: String(resolvedId),
+            operation: 'upsert',
+            baseVersion,
+          }
+        ).then(() => {
+          scheduleOutboxFlush();
         });
       };
     });
 
     table.hook('updating', function (modifications, primKey, obj) {
       if (isApplyingCloudPull) return;
-      const now = new Date().toISOString();
-      const merged = { ...(obj as Record<string, unknown>), ...(modifications as Record<string, unknown>), id: primKey };
+      const existingObj = obj as Record<string, unknown>;
+      const mods = modifications as Record<string, unknown>;
+      // Skip noise if sync engine itself is stamping syncStatus/version/officialReceiptNumber
+      const modKeys = Object.keys(mods);
+      if (
+        modKeys.length > 0 &&
+        modKeys.every((k) =>
+          ['syncStatus', 'version', 'officialReceiptNumber', 'duplicateWarning', 'slipR2Key', 'proofUrl'].includes(k)
+        )
+      ) {
+        return;
+      }
+
+      const merged = { ...existingObj, ...mods, id: primKey };
       const schoolId = resolveSchoolId(merged);
+      const baseVersion = typeof existingObj.version === 'number' ? existingObj.version : undefined;
+
       this.onsuccess = () => {
         if (isApplyingCloudPull) return;
-        queueMutation({
-          table: tableName,
-          recordId: String(primKey),
-          data: { ...merged, schoolId },
-          updatedAt: now,
+        void enqueueSyncAction(
+          tableName as SyncActionType,
+          { ...merged, schoolId },
+          schoolId,
+          {
+            entity: tableName,
+            recordId: String(primKey),
+            operation: 'upsert',
+            baseVersion,
+          }
+        ).then(() => {
+          scheduleOutboxFlush();
         });
       };
     });
 
     table.hook('deleting', function (primKey, obj) {
       if (isApplyingCloudPull) return;
-      const now = new Date().toISOString();
+      const existingObj = (obj as Record<string, unknown>) || {};
+      const schoolId = resolveSchoolId(existingObj);
+      const baseVersion = typeof existingObj.version === 'number' ? existingObj.version : undefined;
+
       this.onsuccess = () => {
         if (isApplyingCloudPull) return;
-        queueMutation({
-          table: tableName,
-          recordId: String(primKey),
-          data: obj ? { id: primKey } : null,
-          deleted: true,
-          updatedAt: now,
+        void enqueueSyncAction(
+          tableName as SyncActionType,
+          obj ? { id: primKey, schoolId } : { schoolId },
+          schoolId,
+          {
+            entity: tableName,
+            recordId: String(primKey),
+            operation: 'delete',
+            baseVersion,
+          }
+        ).then(() => {
+          scheduleOutboxFlush();
         });
       };
     });
   }
 
-  // Listen to settings updates dispatched from db.ts without creating a circular import
   if (typeof window !== 'undefined') {
     window.addEventListener('comfort:settings-updated', ((evt: Event) => {
       const custom = evt as CustomEvent<Record<string, unknown>>;
@@ -281,23 +255,21 @@ export function installCloudSyncHooks(): void {
 }
 
 /**
- * Collect record keys currently sitting unsynced in the offline queue so a cloud pull
- * never overwrites a pending local change before it has been uploaded.
+ * Collect record keys currently unsynced in IndexedDB outbox so pulls never clobber pending local edits.
  */
 async function getDirtyRecordKeys(): Promise<Set<string>> {
   const dirty = new Set<string>();
   try {
-    const queued = await db.syncQueue.where('type').equals('sync_batch').toArray();
+    const queued = await db.syncQueue.where('status').anyOf(['Pending', 'Failed', 'Conflict']).toArray();
     for (const item of queued) {
-      const mutations = Array.isArray(item.payload?.mutations)
-        ? (item.payload.mutations as CloudMutation[])
-        : [];
-      for (const m of mutations) {
-        dirty.add(`${m.table}:${m.recordId}`);
+      if (item.entity && item.recordId) {
+        dirty.add(`${item.entity}:${item.recordId}`);
       }
-    }
-    for (const m of pendingMutations) {
-      dirty.add(`${m.table}:${m.recordId}`);
+      if (item.type === 'sync_batch' && Array.isArray(item.payload?.mutations)) {
+        for (const m of item.payload.mutations as CloudMutation[]) {
+          dirty.add(`${m.table}:${m.recordId}`);
+        }
+      }
     }
   } catch {
     // ignore
@@ -347,7 +319,9 @@ async function pullSchoolsAndUsersFromCloud(schoolId: string): Promise<number> {
                 linkedStudentIds: u.linkedStudentIds?.length
                   ? u.linkedStudentIds
                   : existing?.linkedStudentIds,
-                assignedClassIds: existing?.assignedClassIds,
+                assignedClassIds: u.assignedClassIds?.length
+                  ? u.assignedClassIds
+                  : existing?.assignedClassIds,
               });
               updated += 1;
             }
@@ -377,106 +351,6 @@ async function pullSchoolsAndUsersFromCloud(schoolId: string): Promise<number> {
   return updated;
 }
 
-function getAllowedBackfillTables(role?: string): SyncedTableName[] {
-  switch (role) {
-    case 'PlatformOwner':
-    case 'TenantAdmin':
-    case 'HeadTeacher':
-      return ['classes', 'students', 'staff', 'fees', 'paymentProofs', 'notices', 'attendance', 'calendarEvents', 'settings'];
-    case 'Bursar':
-      return ['fees', 'paymentProofs'];
-    case 'Teacher':
-      return ['classes', 'students', 'attendance', 'notices', 'calendarEvents'];
-    case 'Admissions':
-      return ['students', 'classes', 'notices'];
-    default:
-      return [];
-  }
-}
-
-/**
- * Push only local records whose (table, recordId) are completely absent from D1 (and have no tombstone).
- * Never overwrites existing cloud rows so Cloudflare D1 remains the authoritative source of truth.
- */
-async function backfillMissingLocalRecords(
-  schoolId: string,
-  role: string | undefined,
-  serverKeys: Set<string>
-): Promise<number> {
-  const allowedTables = getAllowedBackfillTables(role);
-  if (allowedTables.length === 0) return 0;
-
-  const now = new Date().toISOString();
-  const toPush: CloudMutation[] = [];
-
-  for (const tableName of allowedTables) {
-    if (tableName === 'settings') {
-      const settingsKey = `settings:${schoolId}`;
-      if (serverKeys.has(settingsKey)) continue;
-      try {
-        const raw = localStorage.getItem(`school_settings_${schoolId}`);
-        if (raw) {
-          const parsed = JSON.parse(raw) as Record<string, unknown>;
-          if (parsed && typeof parsed === 'object') {
-            toPush.push({
-              table: 'settings',
-              recordId: schoolId,
-              data: { ...parsed, schoolId },
-              updatedAt: now,
-            });
-          }
-        }
-      } catch {
-        // ignore invalid local settings JSON
-      }
-      continue;
-    }
-
-    try {
-      const rows = await db.table(tableName).toArray();
-      for (const row of rows) {
-        const rec = row as Record<string, unknown>;
-        const rawId = rec.id;
-        if (rawId === undefined || rawId === null) continue;
-        const recSchool = typeof rec.schoolId === 'string' && rec.schoolId.trim() ? rec.schoolId.trim() : schoolId;
-        if (recSchool.toLowerCase() !== schoolId.toLowerCase()) continue;
-
-        const recordId = String(rawId);
-        if (serverKeys.has(`${tableName}:${recordId}`)) continue;
-
-        toPush.push({
-          table: tableName,
-          recordId,
-          data: { ...rec, id: rawId, schoolId },
-          updatedAt: typeof rec.updatedAt === 'string' ? rec.updatedAt : now,
-        });
-      }
-    } catch {
-      // ignore missing table errors
-    }
-  }
-
-  let pushed = 0;
-  for (let i = 0; i < toPush.length; i += 100) {
-    const batch = toPush.slice(i, i + 100);
-    const res = await apiFetch<{ ok: boolean; applied?: number }>('/api/sync/push', {
-      method: 'POST',
-      body: { schoolId, mutations: batch },
-      timeoutMs: 10000,
-    });
-    if (res.ok) {
-      pushed += res.data?.applied ?? batch.length;
-    } else if (res.offline || res.status === 401) {
-      break;
-    }
-  }
-  return pushed;
-}
-
-/**
- * Remove stale/deleted/demo records from local IndexedDB for Student/Parent devices
- * after an authoritative forceFull cloud pull, guaranteeing phones mirror D1 100%.
- */
 function getAllowedPullTablesForRole(role?: string): Set<Exclude<SyncedTableName, 'settings'>> {
   switch (role) {
     case 'PlatformOwner':
@@ -498,11 +372,6 @@ function getAllowedPullTablesForRole(role?: string): Set<Exclude<SyncedTableName
   }
 }
 
-/**
- * Reconcile local IndexedDB strictly against the authoritative D1 snapshot for ALL roles
- * on full refresh, guaranteeing multi-device parity and strict RLS table isolation while
- * protecting any unsynced dirty edits still in the queue.
- */
 async function reconcileLocalCacheWithCloudTruth(
   schoolId: string,
   role: string | undefined,
@@ -518,7 +387,6 @@ async function reconcileLocalCacheWithCloudTruth(
     for (const tableName of SYNCED_DEXIE_TABLES) {
       const table = db.table(tableName);
 
-      // Clear tables outside this user's RLS policy unless PlatformOwner
       if (!allowedTables.has(tableName)) {
         const allRows = await table.toArray();
         const ids = allRows
@@ -579,10 +447,7 @@ export interface PullCloudTruthResult {
 }
 
 /**
- * Pull authoritative cloud data from Cloudflare D1 into local IndexedDB.
- * - On startup / reconnect (`forceFull: true`), cloud is the source of truth and reconciles local cache
- *   across all roles and devices with strict RLS enforcement.
- * - On background ticks (`forceFull: false`), performs ultra-fast delta sync (`?since=<cursor>`).
+ * Pull authoritative D1 state via paginated `GET /api/changes?since=<seqCursor>` (plus assignment sync + conflicts).
  */
 export async function pullCloudTruth(options?: {
   schoolId?: string;
@@ -590,6 +455,7 @@ export async function pullCloudTruth(options?: {
 }): Promise<PullCloudTruthResult> {
   const syncedAt = new Date().toISOString();
   const session = getCurrentSession();
+  const userId = session?.userId || 'anon';
   const schoolId = options?.schoolId || session?.schoolId || 'comfort-academy';
   const forceFull = !!options?.forceFull;
 
@@ -641,7 +507,7 @@ export async function pullCloudTruth(options?: {
         updatedCount: 0,
         syncedAt,
         fullRefresh: false,
-        error: health.detail || 'Cloud database needs attention.',
+        error: health.detail || 'Cloud database error.',
       };
     }
     return {
@@ -657,195 +523,220 @@ export async function pullCloudTruth(options?: {
   pullInFlight = true;
   inFlightPullSchoolId = schoolId;
   inFlightPullForceFull = forceFull;
+
   const runPull = async (): Promise<PullCloudTruthResult> => {
-  try {
-    if (forceFull && pendingMutations.length > 0) {
-      await flushPendingCloudMutations();
-    }
+    try {
+      let currentSeqCursor = forceFull ? 0 : await getPartitionedSeqCursor(userId, schoolId);
+      const collectedChanges: ChangeFeedEntry[] = [];
+      let serverTime = syncedAt;
+      let latestSeq = currentSeqCursor;
+      let isFullSnapshot = forceFull || currentSeqCursor === 0;
+      let hasMore = true;
+      let pages = 0;
 
-    const since = forceFull ? '' : getCursor(schoolId);
-    const params = new URLSearchParams();
-    if (since) params.set('since', since);
-    if (schoolId) params.set('schoolId', schoolId);
+      while (hasMore && pages < 20) {
+        pages += 1;
+        const params = new URLSearchParams();
+        params.set('since', String(currentSeqCursor));
+        params.set('limit', '100');
+        if (schoolId) params.set('schoolId', schoolId);
 
-    const [pullRes, assignmentsRes, metaUpdated] = await Promise.all([
-      apiFetch<{
-        serverTime: string;
-        version?: string;
-        schoolId: string;
-        fullRefresh: boolean;
-        records: CloudPullRecord[];
-      }>(
-        `/api/sync/pull?${params.toString()}`,
-        { timeoutMs: forceFull ? 15000 : 8000 }
-      ),
-      syncAssignmentsDelta({
-        schoolId,
-        forceFull,
-      }),
-      pullSchoolsAndUsersFromCloud(schoolId),
-    ]);
+        const changesRes = await apiFetch<{
+          serverTime: string;
+          schoolId: string;
+          cursor: number;
+          latestSeq: number;
+          hasMore: boolean;
+          fullSnapshot?: boolean;
+          changes: ChangeFeedEntry[];
+        }>(`/api/changes?${params.toString()}`, { timeoutMs: isFullSnapshot ? 15000 : 8000 });
 
-    if (pullRes.status === 401 || assignmentsRes.authRequired) {
-      return { online: false, offline: false, updatedCount: 0, syncedAt, fullRefresh: forceFull, authRequired: true };
-    }
+        if (changesRes.authFailure) {
+          return {
+            online: false,
+            offline: false,
+            updatedCount: 0,
+            syncedAt,
+            fullRefresh: forceFull,
+            authRequired: true,
+            error: changesRes.error,
+          };
+        }
+        if (changesRes.offline) {
+          return {
+            online: false,
+            offline: !changesRes.noBackend,
+            noBackend: !!changesRes.noBackend,
+            updatedCount: 0,
+            syncedAt,
+            fullRefresh: forceFull,
+          };
+        }
+        if (!changesRes.ok || !changesRes.data) {
+          return {
+            online: false,
+            offline: false,
+            updatedCount: 0,
+            syncedAt,
+            fullRefresh: forceFull,
+            error: changesRes.error || `Cloud sync failed (${changesRes.status}).`,
+          };
+        }
 
-    if (pullRes.offline) {
-      return {
-        online: false,
-        offline: !pullRes.noBackend,
-        noBackend: !!pullRes.noBackend,
-        updatedCount: 0,
-        syncedAt,
-        fullRefresh: forceFull,
-      };
-    }
+        if (changesRes.data.serverTime) serverTime = changesRes.data.serverTime;
+        if (changesRes.data.fullSnapshot) isFullSnapshot = true;
+        if (Array.isArray(changesRes.data.changes)) {
+          collectedChanges.push(...changesRes.data.changes);
+        }
+        currentSeqCursor = changesRes.data.cursor;
+        latestSeq = changesRes.data.latestSeq ?? currentSeqCursor;
+        hasMore = !!changesRes.data.hasMore && changesRes.data.changes.length > 0;
+        if (isFullSnapshot) hasMore = false;
+      }
 
-    if (!pullRes.ok || !pullRes.data) {
-      return {
-        online: false,
-        offline: false,
-        updatedCount: 0,
-        syncedAt,
-        fullRefresh: forceFull,
-        error: pullRes.error || `Cloud sync failed (${pullRes.status}).`,
-      };
-    }
+      const [assignmentsRes, metaUpdated] = await Promise.all([
+        syncAssignmentsDelta({ schoolId, forceFull: isFullSnapshot }),
+        pullSchoolsAndUsersFromCloud(schoolId),
+      ]);
 
-    let updatedCount = metaUpdated + assignmentsRes.updatedCount;
-    let settingsUpdated = false;
-    const dirtyKeys = await getDirtyRecordKeys();
-    const records = pullRes.data.records || [];
-    const serverKeys = new Set<string>(records.map((r) => `${r.table}:${r.recordId}`));
+      await refreshConflictsFromServer(schoolId);
 
-    if (records.length > 0) {
-      isApplyingCloudPull = true;
-      try {
-        for (const rec of records) {
-          const key = `${rec.table}:${rec.recordId}`;
-          if (dirtyKeys.has(key)) continue;
+      let updatedCount = metaUpdated + assignmentsRes.updatedCount;
+      let settingsUpdated = false;
+      const dirtyKeys = await getDirtyRecordKeys();
+      const serverKeys = new Set<string>();
 
-          if (rec.table === 'settings') {
-            if (rec.data && !rec.deletedAt) {
-              const targetId = rec.recordId || schoolId;
-              localStorage.setItem(
-                `school_settings_${targetId}`,
-                JSON.stringify({ ...rec.data, schoolId: targetId })
-              );
-              if (rec.data.setupCompleted === true) {
-                localStorage.setItem(`school_setup_done_${targetId}`, 'true');
-                if (typeof window !== 'undefined') {
-                  window.dispatchEvent(new CustomEvent('comfort:school-setup-done', { detail: { schoolId: targetId } }));
+      const validTables = new Set<string>(SYNCED_DEXIE_TABLES);
+
+      if (collectedChanges.length > 0) {
+        isApplyingCloudPull = true;
+        try {
+          for (const ch of collectedChanges) {
+            if (ch.entity === 'school' && ch.data) {
+              await db.schools.put(ch.data as unknown as School);
+              updatedCount += 1;
+              continue;
+            }
+            if (ch.entity === 'assignments' || ch.entity === 'assignmentSubmissions') {
+              // assignmentSyncService manages typed numeric joins for assignments/submissions
+              continue;
+            }
+
+            if (ch.entity === 'settings') {
+              serverKeys.add(`settings:${ch.recordId}`);
+              if (ch.data && !ch.deletedAt && ch.operation !== 'delete') {
+                const targetId = ch.recordId || schoolId;
+                localStorage.setItem(
+                  `school_settings_${targetId}`,
+                  JSON.stringify({ ...ch.data, schoolId: targetId, version: ch.version })
+                );
+                if (ch.data.setupCompleted === true) {
+                  localStorage.setItem(`school_setup_done_${targetId}`, 'true');
+                  if (typeof window !== 'undefined') {
+                    window.dispatchEvent(new CustomEvent('comfort:school-setup-done', { detail: { schoolId: targetId } }));
+                  }
                 }
+                if (typeof ch.data.themeColor === 'string') {
+                  applyTheme(ch.data.themeColor);
+                }
+                settingsUpdated = true;
+                updatedCount += 1;
               }
-              if (typeof rec.data.themeColor === 'string') {
-                applyTheme(rec.data.themeColor);
-              }
-              settingsUpdated = true;
+              continue;
+            }
+
+            if (!validTables.has(ch.entity)) continue;
+
+            const key = `${ch.entity}:${ch.recordId}`;
+            serverKeys.add(key);
+            if (dirtyKeys.has(key)) continue;
+
+            const table = db.table(ch.entity);
+            const numericId = /^\d+$/.test(ch.recordId) ? Number(ch.recordId) : ch.recordId;
+
+            if (ch.operation === 'delete' || ch.deletedAt) {
+              await table.delete(numericId);
+              updatedCount += 1;
+            } else if (ch.data) {
+              await table.put({
+                ...ch.data,
+                id: numericId,
+                schoolId: (ch.data.schoolId as string) || schoolId,
+                version: ch.version,
+                syncStatus: 'Synced',
+              });
               updatedCount += 1;
             }
-            continue;
           }
-
-          const table = db.table(rec.table);
-          const numericId = /^\d+$/.test(rec.recordId) ? Number(rec.recordId) : rec.recordId;
-
-          if (rec.deletedAt) {
-            await table.delete(numericId);
-            updatedCount += 1;
-          } else if (rec.data) {
-            await table.put({
-              ...rec.data,
-              id: numericId,
-              schoolId: (rec.data.schoolId as string) || schoolId,
-            });
-            updatedCount += 1;
-          }
+        } finally {
+          isApplyingCloudPull = false;
         }
-      } finally {
-        isApplyingCloudPull = false;
       }
-    }
 
-    if (pullRes.data.serverTime) {
-      setCursor(schoolId, pullRes.data.serverTime);
-      lastOnlineTruthAt = pullRes.data.serverTime;
-    }
-    if (pullRes.data.version) {
-      lastCloudVersionBySchool.set(schoolId, pullRes.data.version);
-    }
+      await setPartitionedSeqCursor(userId, schoolId, Math.max(currentSeqCursor, latestSeq), serverTime);
+      lastOnlineTruthAt = serverTime;
 
-    if (forceFull) {
-      const skipDemo = localStorage.getItem('skip_demo_seed') === 'true';
-      if (
-        serverKeys.size === 0 &&
-        session?.role !== 'Student' &&
-        session?.role !== 'Parent' &&
-        (!skipDemo || schoolId !== 'comfort-academy')
-      ) {
-        // First-time cloud initialization when D1 has zero rows for this school
-        updatedCount += await backfillMissingLocalRecords(schoolId, session?.role, serverKeys);
-      } else {
+      if (isFullSnapshot) {
         updatedCount += await reconcileLocalCacheWithCloudTruth(schoolId, session?.role, serverKeys, dirtyKeys);
       }
-    }
 
-    if (forceFull || records.some((r) => r.table === 'students' || r.table === 'classes')) {
-      const prevPullState = isApplyingCloudPull;
-      if (session?.role === 'Student' || session?.role === 'Parent') {
-        isApplyingCloudPull = true;
+      if (
+        isFullSnapshot ||
+        collectedChanges.some((c) => c.entity === 'students' || c.entity === 'classes')
+      ) {
+        const prevPullState = isApplyingCloudPull;
+        if (session?.role === 'Student' || session?.role === 'Parent') {
+          isApplyingCloudPull = true;
+        }
+        try {
+          await autoLinkStudentAccounts(schoolId);
+        } finally {
+          isApplyingCloudPull = prevPullState;
+        }
       }
-      try {
-        await autoLinkStudentAccounts(schoolId);
-      } finally {
-        isApplyingCloudPull = prevPullState;
-      }
-    }
 
-    if (updatedCount > 0 || settingsUpdated) {
-      broadcastChange('all', schoolId);
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(
-          new CustomEvent('comfort:cloud-data-updated', {
-            detail: {
-              schoolId,
-              updatedCount,
-              settingsUpdated,
-              syncedAt: lastOnlineTruthAt || syncedAt,
-            },
-          })
-        );
+      if (updatedCount > 0 || settingsUpdated) {
+        broadcastChange('all', schoolId);
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('comfort:cloud-data-updated', {
+              detail: {
+                schoolId,
+                updatedCount,
+                settingsUpdated,
+                syncedAt: serverTime,
+              },
+            })
+          );
+        }
+      }
+
+      await refreshPendingCount();
+      return {
+        online: true,
+        offline: false,
+        updatedCount,
+        syncedAt: serverTime,
+        fullRefresh: isFullSnapshot,
+        error: !assignmentsRes.online && assignmentsRes.error ? assignmentsRes.error : undefined,
+      };
+    } finally {
+      pullInFlight = false;
+      inFlightPullPromise = null;
+      inFlightPullSchoolId = '';
+      inFlightPullForceFull = false;
+      if (queuedFollowUpPull) {
+        const next = queuedFollowUpPull;
+        queuedFollowUpPull = null;
+        void pullCloudTruth(next);
       }
     }
-
-    await refreshPendingCount();
-    return {
-      online: true,
-      offline: false,
-      updatedCount,
-      syncedAt: lastOnlineTruthAt || syncedAt,
-      fullRefresh: forceFull,
-      error: !assignmentsRes.online && assignmentsRes.error ? assignmentsRes.error : undefined,
-    };
-  } finally {
-    pullInFlight = false;
-    inFlightPullPromise = null;
-    inFlightPullSchoolId = '';
-    inFlightPullForceFull = false;
-    if (queuedFollowUpPull) {
-      const next = queuedFollowUpPull;
-      queuedFollowUpPull = null;
-      void pullCloudTruth(next);
-    }
-  }
   };
+
   inFlightPullPromise = runPull();
   return inFlightPullPromise;
 }
 
-/**
- * Lightweight version-stamp check for fast fallback polling on phones when SSE is suspended.
- */
 export async function checkCloudVersionAndPull(schoolId: string): Promise<PullCloudTruthResult | null> {
   if (!(await ensureCloudSession())) {
     const health = await getApiHealthStatus();
@@ -865,7 +756,7 @@ export async function checkCloudVersionAndPull(schoolId: string): Promise<PullCl
     `/api/sync/version?schoolId=${encodeURIComponent(schoolId)}`,
     { timeoutMs: 6000 }
   );
-  if (res.status === 401) {
+  if (res.authFailure) {
     return {
       online: false,
       updatedCount: 0,
@@ -896,7 +787,8 @@ export async function checkCloudVersionAndPull(schoolId: string): Promise<PullCl
   }
   const prevVersion = lastCloudVersionBySchool.get(schoolId);
   if (!prevVersion || prevVersion !== res.data.version) {
-    return pullCloudTruth({ schoolId, forceFull: !prevVersion });
+    lastCloudVersionBySchool.set(schoolId, res.data.version);
+    return pullCloudTruth({ schoolId, forceFull: false });
   }
   return {
     online: true,
@@ -906,10 +798,6 @@ export async function checkCloudVersionAndPull(schoolId: string): Promise<PullCl
   };
 }
 
-/**
- * Open a real-time Server-Sent Events (SSE) push stream scoped by schoolId so
- * every connected device (desktop, tablet, phone) receives live updates within ~1 second.
- */
 export function startCloudRealtimeStream(
   schoolId: string,
   onSyncResult: (res: PullCloudTruthResult) => void
@@ -934,7 +822,8 @@ export function startCloudRealtimeStream(
         const incoming = parsed?.version;
         const prev = lastCloudVersionBySchool.get(schoolId);
         if (incoming && incoming !== prev) {
-          void pullCloudTruth({ schoolId, forceFull: !prev }).then((result) => {
+          lastCloudVersionBySchool.set(schoolId, incoming);
+          void pullCloudTruth({ schoolId, forceFull: false }).then((result) => {
             if (!stopped) onSyncResult(result);
           });
         }
@@ -954,8 +843,7 @@ export function startCloudRealtimeStream(
     });
 
     es.onerror = () => {
-      // EventSource automatically reconnects using server's `retry: 1200` directive;
-      // fallback version polling in syncService covers restricted networks.
+      // Automatic reconnect + 20s change_log polling covers constrained networks
     };
   } catch {
     return () => {};
@@ -982,9 +870,6 @@ export function getLastCloudTruthTime(): string | null {
   return lastOnlineTruthAt;
 }
 
-/**
- * Subscribe to cross-tab cloud sync notifications so multiple open tabs stay instantaneous.
- */
 export function subscribeCloudSyncEvents(cb: (evt: { table: string; schoolId: string; at: string }) => void): () => void {
   const ch = getChannel();
   if (!ch) return () => {};
@@ -997,9 +882,6 @@ export function subscribeCloudSyncEvents(cb: (evt: { table: string; schoolId: st
   return () => ch.removeEventListener('message', handler);
 }
 
-/**
- * Subscribe to live cloud pull updates inside any React view (settings, branding, setup state).
- */
 export function subscribeCloudDataUpdated(
   cb: (detail: { schoolId: string; updatedCount: number; settingsUpdated?: boolean; syncedAt: string }) => void
 ): () => void {

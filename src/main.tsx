@@ -19,11 +19,20 @@ console.error = (...args) => {
 // Register the service worker only in production; clear stale dev service workers
 if (import.meta.env.PROD) {
   const updateSW = registerSW({
+    immediate: false,
     onNeedRefresh() {
-      void updateSW(true);
+      window.dispatchEvent(
+        new CustomEvent('comfort:sw-update-available', {
+          detail: {
+            applyUpdate: () => {
+              void updateSW(true);
+            },
+          },
+        })
+      );
     },
     onOfflineReady() {
-      console.log('App is ready to work offline');
+      // Offline app shell cached without touching API data
     },
   });
 } else if ('serviceWorker' in navigator) {

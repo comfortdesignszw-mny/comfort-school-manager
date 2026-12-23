@@ -2,17 +2,24 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>Comfort School Manager</title>
-    <meta name="description" content="Manage your school operations, learners, attendance, fees, and notices in one place." />
+    <meta name="description" content="Manage your School like a Pro." />
     <meta name="theme-color" content="#0d193f" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="ComfortSM" />
+    <link rel="canonical" href="https://comfort-school-manager.workers.dev/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://comfort-school-manager.workers.dev/" />
     <meta property="og:title" content="Comfort School Manager" />
-    <meta property="og:description" content="Manage your school operations, learners, attendance, fees, and notices in one place." />
-    <meta property="og:image" content="/pwa-512x512.png" />
+    <meta property="og:description" content="Manage your School like a Pro." />
+    <meta property="og:image" content="https://comfort-school-manager.workers.dev/pwa-512x512.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Comfort School Manager" />
+    <meta name="twitter:description" content="Manage your School like a Pro." />
+    <meta name="twitter:image" content="https://comfort-school-manager.workers.dev/pwa-512x512.png" />
     <link rel="icon" href="/favicon.ico" sizes="any" />
     <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
     <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16x16.png" />
@@ -23,7 +30,30 @@
     <link rel="manifest" href="/manifest.json" />
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <main style="max-width:960px;margin:0 auto;padding:48px 20px;font-family:system-ui,-apple-system,sans-serif;color:#111111;">
+        <header style="border-bottom:1px solid #e2e8f0;padding-bottom:20px;margin-bottom:28px;">
+          <h1 style="font-size:32px;font-weight:900;margin:0 0 8px;color:#0d193f;">Comfort School Manager</h1>
+          <p style="font-size:16px;color:#334155;margin:0;">
+            Manage your School like a Pro — admissions, attendance, fees, official receipts, assignments, notices, and role-based parent and student portals.
+          </p>
+        </header>
+        <section style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px;margin-bottom:28px;">
+          <article style="padding:16px;border:1px solid #e2e8f0;border-radius:12px;">
+            <h2 style="font-size:17px;margin:0 0 6px;">Multi-School Isolation</h2>
+            <p style="font-size:14px;color:#475569;margin:0;">Strict per-school and role-based access control for Administrators, Bursars, Teachers, Parents, and Students.</p>
+          </article>
+          <article style="padding:16px;border:1px solid #e2e8f0;border-radius:12px;">
+            <h2 style="font-size:17px;margin:0 0 6px;">Fee Verification &amp; Receipts</h2>
+            <p style="font-size:14px;color:#475569;margin:0;">Parents submit EcoCash and bank proofs; Bursars verify payments online and issue official sequential PDF receipts.</p>
+          </article>
+          <article style="padding:16px;border:1px solid #e2e8f0;border-radius:12px;">
+            <h2 style="font-size:17px;margin:0 0 6px;">Online-First With Offline Sync</h2>
+            <p style="font-size:14px;color:#475569;margin:0;">Work reliably across devices with automatic conflict detection, queued file uploads, and downloadable fee statements.</p>
+          </article>
+        </section>
+      </main>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

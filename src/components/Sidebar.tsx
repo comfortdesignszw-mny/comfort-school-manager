@@ -16,10 +16,13 @@ import {
   BookOpen,
   LogOut,
   FileText,
+  RefreshCw,
 } from 'lucide-react';
+import { useEffect } from 'react';
 import { getCurrentSession } from '../db';
 import { PWAInstallButton } from './PWAInstallButton';
 import { useCloudSettings } from '../hooks/useCloudSettings';
+import { getSyncStatus, subscribeSyncStatus } from '../services/syncService';
 
 export type ViewType =
   | 'dashboard'
@@ -35,7 +38,8 @@ export type ViewType =
   | 'fee-verification'
   | 'super-admin'
   | 'school-ai'
-  | 'school-website';
+  | 'school-website'
+  | 'sync-centre';
 
 interface SidebarProps {
   currentView: ViewType;
@@ -60,6 +64,16 @@ export default function Sidebar({
   const activeSchoolId = session?.schoolId || 'comfort-academy';
   const settings = useCloudSettings(activeSchoolId);
   const [fontSizeClass, setFontSizeClass] = useState<string>(() => localStorage.getItem('app_font_size') || 'text-base');
+  const [syncBadgeCount, setSyncBadgeCount] = useState<number>(() => {
+    const s = getSyncStatus();
+    return s.pendingCount + (s.failedCount || 0) + (s.conflictCount || 0);
+  });
+
+  useEffect(() => {
+    return subscribeSyncStatus((s) => {
+      setSyncBadgeCount(s.pendingCount + (s.failedCount || 0) + (s.conflictCount || 0));
+    });
+  }, []);
 
   const changeFontSize = (size: string) => {
     setFontSizeClass(size);
@@ -82,6 +96,7 @@ export default function Sidebar({
       { id: 'school-ai', label: 'Quick Answers', icon: MessageSquareText },
       { id: 'school-website', label: 'School Website', icon: Globe },
       { id: 'notices', label: 'Noticeboard', icon: ClipboardList },
+      { id: 'sync-centre', label: 'Sync Centre', icon: RefreshCw },
       { id: 'settings', label: 'Settings', icon: SettingsIcon },
     ];
   } else if (isParent) {
@@ -89,6 +104,7 @@ export default function Sidebar({
       { id: 'parent-portal', label: 'Parent Portal', icon: Users },
       { id: 'school-website', label: 'School Website', icon: Globe },
       { id: 'notices', label: 'Noticeboard', icon: ClipboardList },
+      { id: 'sync-centre', label: 'Sync Centre', icon: RefreshCw },
       { id: 'settings', label: 'Settings', icon: SettingsIcon },
     ];
   } else if (isTeacher) {
@@ -101,6 +117,7 @@ export default function Sidebar({
       { id: 'notices', label: 'Noticeboard', icon: ClipboardList },
       { id: 'school-website', label: 'School Website', icon: Globe },
       { id: 'school-ai', label: 'Quick Answers', icon: MessageSquareText },
+      { id: 'sync-centre', label: 'Sync Centre', icon: RefreshCw },
       { id: 'settings', label: 'Settings', icon: SettingsIcon },
     ];
   } else if (isBursar) {
@@ -111,6 +128,7 @@ export default function Sidebar({
       { id: 'notices', label: 'Noticeboard', icon: ClipboardList },
       { id: 'school-website', label: 'School Website', icon: Globe },
       { id: 'school-ai', label: 'Quick Answers', icon: MessageSquareText },
+      { id: 'sync-centre', label: 'Sync Centre', icon: RefreshCw },
       { id: 'settings', label: 'Settings', icon: SettingsIcon },
     ];
   } else {
@@ -128,6 +146,7 @@ export default function Sidebar({
       { id: 'school-ai', label: 'Quick Answers', icon: MessageSquareText },
       { id: 'school-website', label: 'School Website', icon: Globe },
       { id: 'notices', label: 'Noticeboard', icon: ClipboardList },
+      { id: 'sync-centre', label: 'Sync Centre', icon: RefreshCw },
       { id: 'settings', label: 'Settings', icon: SettingsIcon },
     ];
   }
@@ -209,7 +228,12 @@ export default function Sidebar({
                     `}
                   >
                     <Icon className="w-5 h-5 shrink-0" />
-                    <span className="truncate">{item.label}</span>
+                    <span className="truncate flex-1 text-left">{item.label}</span>
+                    {item.id === 'sync-centre' && syncBadgeCount > 0 && (
+                      <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300 text-[10px] font-black">
+                        {syncBadgeCount}
+                      </span>
+                    )}
                   </button>
                 </li>
               );

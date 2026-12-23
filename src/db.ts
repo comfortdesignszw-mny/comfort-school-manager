@@ -14,6 +14,9 @@ import type {
   SyncQueueItem,
   Assignment,
   AssignmentSubmission,
+  FileOutboxItem,
+  ConflictRecord,
+  SyncMetaRecord,
 } from './types';
 
 export class SchoolDatabase extends Dexie {
@@ -29,6 +32,9 @@ export class SchoolDatabase extends Dexie {
   calendarEvents!: Table<CalendarEvent, number>;
   auditLogs!: Table<AuditLog, number>;
   syncQueue!: Table<SyncQueueItem, string>;
+  fileOutbox!: Table<FileOutboxItem, string>;
+  conflicts!: Table<ConflictRecord, string>;
+  syncMeta!: Table<SyncMetaRecord, string>;
   assignments!: Table<Assignment, number>;
   assignmentSubmissions!: Table<AssignmentSubmission, number>;
 
@@ -92,6 +98,33 @@ export class SchoolDatabase extends Dexie {
       syncQueue: 'id, type, schoolId, createdAt',
       assignments: '++id, syncId, schoolId, classId, subject, teacherId, dueDate, updatedAt',
       assignmentSubmissions: '++id, syncId, schoolId, assignmentId, assignmentSyncId, studentId, classId, [assignmentId+studentId], updatedAt',
+    });
+    this.version(5).stores({
+      schools: 'id, name, status, level',
+      users: 'id, schoolId, username, role',
+      students: '++id, schoolId, fullName, nationalId, schoolData.classId, version',
+      classes: '++id, schoolId, name, version',
+      fees: '++id, schoolId, studentId, termOrMonth, status, date, reversalStatus, verificationStatus, version',
+      paymentProofs: '++id, schoolId, studentId, status, date, version',
+      notices: '++id, schoolId, date, audience, version',
+      staff: '++id, schoolId, fullName, title, version',
+      attendance: '++id, schoolId, [date+studentId], date, studentId, status, version',
+      calendarEvents: '++id, schoolId, date, type, version',
+      auditLogs: '++id, schoolId, timestamp, action',
+      syncQueue: 'id, type, userId, schoolId, status, dependencyOrder, createdAt',
+      fileOutbox: 'id, userId, schoolId, entityType, entityRecordId, status, createdAt',
+      conflicts: 'id, schoolId, entity, recordId, status, createdAt',
+      syncMeta: 'key, userId, schoolId',
+      assignments: '++id, syncId, schoolId, classId, subject, teacherId, dueDate, version, updatedAt',
+      assignmentSubmissions: '++id, syncId, schoolId, assignmentId, assignmentSyncId, studentId, classId, [assignmentId+studentId], version, updatedAt',
+    }).upgrade(async (tx) => {
+      // Safe upgrade: normalize existing syncQueue items without discarding outbox, and stamp version=1 if missing
+      const queueTable = tx.table('syncQueue');
+      await queueTable.toCollection().modify((item: any) => {
+        if (!item.status) item.status = 'Pending';
+        if (!item.deviceTime) item.deviceTime = item.createdAt || new Date().toISOString();
+        if (typeof item.dependencyOrder !== 'number') item.dependencyOrder = 50;
+      });
     });
   }
 }
@@ -661,3 +694,150 @@ export function applyTheme(color: string) {
 }
 
 applyTheme(getSettings().themeColor);
+
+const LOW_DATA_KEY = 'comfort_low_data_mode';
+
+export function getLowDataMode(): boolean {
+  try {
+    return localStorage.getItem(LOW_DATA_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function setLowDataMode(enabled: boolean): void {
+  try {
+    localStorage.setItem(LOW_DATA_KEY, enabled ? 'true' : 'false');
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('comfort:low-data-changed', { detail: { enabled } }));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export async function getUnsentOutboxCountForUser(userId?: string): Promise<number> {
+  try {
+    const queue = await db.syncQueue.toArray();
+    const files = await db.fileOutbox.toArray();
+    const matchUser = (itemUser?: string) => !userId || !itemUser || itemUser === userId;
+    const unsentQueue = queue.filter((q) => matchUser(q.userId) && q.status !== 'Synced').length;
+    const unsentFiles = files.filter((f) => matchUser(f.userId) && f.status !== 'Synced').length;
+    return unsentQueue + unsentFiles;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Purge cached read tables and sync cursors on logout or revoked access,
+ * while strictly keeping unsent outbox items locked to their owning userId.
+ */
+export async function purgeUserReadCaches(userId?: string): Promise<void> {
+  await db.transaction(
+    'rw',
+    [
+      db.schools,
+      db.users,
+      db.students,
+      db.classes,
+      db.fees,
+      db.paymentProofs,
+      db.notices,
+      db.staff,
+      db.attendance,
+      db.calendarEvents,
+      db.assignments,
+      db.assignmentSubmissions,
+      db.conflicts,
+      db.syncMeta,
+      db.syncQueue,
+      db.fileOutbox,
+    ],
+    async () => {
+      await Promise.all([
+        db.schools.clear(),
+        db.users.clear(),
+        db.students.clear(),
+        db.classes.clear(),
+        db.fees.clear(),
+        db.paymentProofs.clear(),
+        db.notices.clear(),
+        db.staff.clear(),
+        db.attendance.clear(),
+        db.calendarEvents.clear(),
+        db.assignments.clear(),
+        db.assignmentSubmissions.clear(),
+        db.conflicts.clear(),
+        db.syncMeta.clear(),
+      ]);
+
+      // Remove already-synced queue items and bind any orphaned unsent items to the exiting userId
+      const queue = await db.syncQueue.toArray();
+      const deleteIds = queue.filter((q) => q.status === 'Synced').map((q) => q.id);
+      if (deleteIds.length > 0) await db.syncQueue.bulkDelete(deleteIds);
+      if (userId) {
+        const assignUser = queue.filter((q) => !q.userId && q.status !== 'Synced');
+        for (const item of assignUser) {
+          await db.syncQueue.update(item.id, { userId });
+        }
+      }
+
+      const files = await db.fileOutbox.toArray();
+      const syncedFileIds = files.filter((f) => f.status === 'Synced').map((f) => f.id);
+      if (syncedFileIds.length > 0) await db.fileOutbox.bulkDelete(syncedFileIds);
+    }
+  );
+
+  try {
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (
+        k &&
+        (k.startsWith('comfort_cloud_cursor_') ||
+          k.startsWith('comfort_sync_cursor_') ||
+          k.startsWith('comfort_seq_cursor_'))
+      ) {
+        keysToRemove.push(k);
+      }
+    }
+    keysToRemove.forEach((k) => localStorage.removeItem(k));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export async function getPartitionedSeqCursor(userId: string, schoolId: string): Promise<number> {
+  const key = `${userId}:${schoolId.toLowerCase()}`;
+  const rec = await db.syncMeta.get(key);
+  if (rec && Number.isFinite(rec.lastSeqCursor)) return rec.lastSeqCursor;
+  try {
+    const raw = localStorage.getItem(`comfort_seq_cursor_${key}`);
+    return raw ? Math.max(0, parseInt(raw, 10) || 0) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export async function setPartitionedSeqCursor(
+  userId: string,
+  schoolId: string,
+  seq: number,
+  lastSyncedAt?: string
+): Promise<void> {
+  const key = `${userId}:${schoolId.toLowerCase()}`;
+  await db.syncMeta.put({
+    key,
+    userId,
+    schoolId,
+    lastSeqCursor: seq,
+    lastSyncedAt: lastSyncedAt || new Date().toISOString(),
+  });
+  try {
+    localStorage.setItem(`comfort_seq_cursor_${key}`, String(seq));
+  } catch {
+    // ignore storage errors
+  }
+}
+

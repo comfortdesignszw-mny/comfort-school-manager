@@ -1,27 +1,67 @@
-import { db } from '../db';
-import type { School, SyncActionType, SyncQueueItem, UserAccount } from '../types';
+import { db, getCurrentSession, purgeUserReadCaches, setCurrentSession } from '../db';
+import type { ConflictRecord, School, SyncActionType, SyncQueueItem, UserAccount } from '../types';
 import { hashSecret } from '../utils/authCrypto';
-import { apiFetch, ensureCloudSession, getApiHealthStatus } from './apiClient';
+import {
+  apiFetch,
+  ensureCloudSession,
+  getApiHealthStatus,
+  onApiNetworkFailure,
+  restoreOnlineSession,
+} from './apiClient';
+import { flushFileOutboxForUser } from './r2FileService';
 
 export interface SyncStatusState {
   state: 'online' | 'offline' | 'syncing';
   pendingCount: number;
+  failedCount?: number;
+  conflictCount?: number;
   lastSyncedAt: string | null;
   lastError: string | null;
   source?: 'cloud' | 'local';
   authRequired?: boolean;
   noBackend?: boolean;
+  accessRevokedWarning?: string | null;
 }
+
+const DEPENDENCY_PRIORITY: Record<string, number> = {
+  classes: 10,
+  students: 20,
+  staff: 25,
+  fees: 30,
+  paymentProofs: 35,
+  notices: 40,
+  attendance: 45,
+  calendarEvents: 50,
+  settings: 55,
+  assignments: 60,
+  upsert_assignment: 60,
+  delete_assignment: 62,
+  assignmentSubmissions: 70,
+  submit_assignment_answer: 70,
+  grade_assignment_submission: 75,
+};
+
+const ONLINE_ONLY_QUEUE_TYPES = new Set<string>([
+  'register_school',
+  'create_user',
+  'reset_pin',
+  'delete_user',
+  'change_password',
+  'update_school_status',
+]);
 
 type SyncListener = (status: SyncStatusState) => void;
 
 const listeners = new Set<SyncListener>();
 let currentState: SyncStatusState = {
-  state: typeof navigator !== 'undefined' && navigator.onLine ? 'online' : 'offline',
+  state: 'online',
   pendingCount: 0,
+  failedCount: 0,
+  conflictCount: 0,
   lastSyncedAt: null,
   lastError: null,
   noBackend: false,
+  accessRevokedWarning: null,
 };
 let isSyncRunning = false;
 let syncTimer: ReturnType<typeof setInterval> | null = null;
@@ -57,9 +97,25 @@ export function subscribeSyncStatus(listener: SyncListener): () => void {
 
 export async function refreshPendingCount(): Promise<number> {
   try {
-    const count = await db.syncQueue.count();
-    emit({ pendingCount: count });
-    return count;
+    const session = getCurrentSession();
+    const userId = session?.userId;
+    const allQueue = await db.syncQueue.toArray();
+    const userQueue = allQueue.filter((q) => !userId || !q.userId || q.userId === userId);
+    const allFiles = await db.fileOutbox.toArray();
+    const userFiles = allFiles.filter((f) => !userId || f.userId === userId);
+
+    const pendingCount =
+      userQueue.filter((q) => q.status === 'Pending' || !q.status).length +
+      userFiles.filter((f) => f.status === 'Pending').length;
+    const failedCount =
+      userQueue.filter((q) => q.status === 'Failed').length +
+      userFiles.filter((f) => f.status === 'Failed').length;
+    const conflictCount =
+      userQueue.filter((q) => q.status === 'Conflict').length +
+      (await db.conflicts.where('status').equals('Open').count());
+
+    emit({ pendingCount, failedCount, conflictCount });
+    return pendingCount;
   } catch {
     return 0;
   }
@@ -68,18 +124,94 @@ export async function refreshPendingCount(): Promise<number> {
 export async function enqueueSyncAction(
   type: SyncActionType,
   payload: Record<string, unknown>,
-  schoolId?: string
-): Promise<void> {
+  schoolId?: string,
+  meta?: {
+    entity?: string;
+    recordId?: string;
+    operation?: 'upsert' | 'delete';
+    baseVersion?: number;
+    dependencyOrder?: number;
+  }
+): Promise<string> {
+  if (ONLINE_ONLY_QUEUE_TYPES.has(type)) {
+    throw new Error('Needs internet: security, user management, and school approval actions cannot be queued offline.');
+  }
+  const session = getCurrentSession();
+  const uuid =
+    typeof crypto !== 'undefined' && crypto.randomUUID
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const entity = meta?.entity || (typeof payload.entity === 'string' ? payload.entity : type);
+  const recordId =
+    meta?.recordId ||
+    String(payload.recordId || payload.syncId || payload.id || uuid);
+  const dependencyOrder =
+    meta?.dependencyOrder ?? DEPENDENCY_PRIORITY[entity] ?? DEPENDENCY_PRIORITY[type] ?? 50;
+
+  // Deduplicate pending item for exact same user+entity+recordId (except fees/paymentProofs which remain append-only by ID)
+  if (session?.userId && entity !== 'fees' && entity !== 'paymentProofs') {
+    const existing = await db.syncQueue
+      .where('status')
+      .equals('Pending')
+      .filter((q) => q.userId === session.userId && q.entity === entity && q.recordId === recordId)
+      .first();
+    if (existing) {
+      await db.syncQueue.update(existing.id, {
+        payload,
+        operation: meta?.operation || existing.operation,
+        deviceTime: new Date().toISOString(),
+        baseVersion: meta?.baseVersion ?? existing.baseVersion,
+      });
+      await refreshPendingCount();
+      return existing.id;
+    }
+  }
+
   const item: SyncQueueItem = {
-    id: `sync-${crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`}`,
+    id: uuid,
+    userId: session?.userId,
     type,
-    schoolId,
+    schoolId: schoolId || session?.schoolId,
+    entity,
+    recordId,
+    operation: meta?.operation || (type === 'delete_assignment' ? 'delete' : 'upsert'),
+    baseVersion: meta?.baseVersion,
+    deviceTime: new Date().toISOString(),
+    dependencyOrder,
+    status: 'Pending',
     payload,
     createdAt: new Date().toISOString(),
     attempts: 0,
   };
   await db.syncQueue.put(item);
   await refreshPendingCount();
+  return uuid;
+}
+
+export async function retryOutboxItem(itemId: string): Promise<void> {
+  const item = await db.syncQueue.get(itemId);
+  if (!item) return;
+  if (ONLINE_ONLY_QUEUE_TYPES.has(item.type)) return;
+  await db.syncQueue.update(itemId, { status: 'Pending', lastError: undefined });
+  await refreshPendingCount();
+  await syncPendingQueue();
+}
+
+export async function retryAllFailedOutbox(): Promise<void> {
+  const session = getCurrentSession();
+  const failed = await db.syncQueue.where('status').equals('Failed').toArray();
+  for (const item of failed) {
+    if (session?.userId && item.userId && item.userId !== session.userId) continue;
+    if (ONLINE_ONLY_QUEUE_TYPES.has(item.type)) continue;
+    await db.syncQueue.update(item.id, { status: 'Pending', lastError: undefined });
+  }
+  const failedFiles = await db.fileOutbox.where('status').equals('Failed').toArray();
+  for (const f of failedFiles) {
+    if (session?.userId && f.userId !== session.userId) continue;
+    await db.fileOutbox.update(f.id, { status: 'Pending', lastError: undefined });
+  }
+  await refreshPendingCount();
+  await syncPendingQueue();
 }
 
 export async function cacheSchoolFromServer(school: School): Promise<void> {
@@ -97,6 +229,7 @@ export async function cacheUserFromServer(
     email?: string;
     phone?: string;
     linkedStudentIds?: number[];
+    assignedClassIds?: number[];
   },
   plainSecretForOfflineCache?: string
 ): Promise<void> {
@@ -118,8 +251,44 @@ export async function cacheUserFromServer(
     linkedStudentIds: serverUser.linkedStudentIds?.length
       ? serverUser.linkedStudentIds
       : existing?.linkedStudentIds,
-    assignedClassIds: existing?.assignedClassIds,
+    assignedClassIds: serverUser.assignedClassIds?.length
+      ? serverUser.assignedClassIds
+      : existing?.assignedClassIds,
   });
+}
+
+async function freezeOutboxAndPurgeDisallowedCache(
+  userId: string,
+  reason: string
+): Promise<void> {
+  const pending = await db.syncQueue
+    .where('status')
+    .equals('Pending')
+    .filter((q) => !q.userId || q.userId === userId)
+    .toArray();
+  for (const q of pending) {
+    await db.syncQueue.update(q.id, {
+      userId,
+      status: 'Failed',
+      lastError: reason,
+    });
+  }
+  await purgeUserReadCaches(userId);
+}
+
+export async function refreshConflictsFromServer(schoolId: string): Promise<void> {
+  const session = getCurrentSession();
+  if (!session || ['Student', 'Parent'].includes(session.role)) return;
+  const res = await apiFetch<{ conflicts?: ConflictRecord[] }>(
+    `/api/conflicts?schoolId=${encodeURIComponent(schoolId)}`,
+    { timeoutMs: 8000 }
+  );
+  if (res.ok && Array.isArray(res.data?.conflicts)) {
+    await db.conflicts.clear();
+    if (res.data.conflicts.length > 0) {
+      await db.conflicts.bulkPut(res.data.conflicts);
+    }
+  }
 }
 
 export async function syncPendingQueue(): Promise<{
@@ -169,246 +338,339 @@ export async function syncPendingQueue(): Promise<{
     }
     if (!health.ok) {
       await refreshPendingCount();
-      const errMsg = health.detail || 'Cloud database needs attention.';
+      const errMsg = health.detail || 'Cloud database error.';
       emit({ state: 'online', source: 'cloud', noBackend: false, lastError: errMsg });
       return { synced: 0, failed: 0, offline: false, noBackend: false, lastError: errMsg };
     }
 
-    const items = await db.syncQueue.orderBy('createdAt').toArray();
-    if (items.length === 0) {
+    // Revalidate active server session on startup/reconnect
+    const cachedSession = getCurrentSession();
+    if (cachedSession?.userId) {
+      const restored = await restoreOnlineSession();
+      if (restored.status === 'unauthenticated') {
+        const msg = restored.error || 'Session expired or account disabled on server. Sign in online to review queued items.';
+        await freezeOutboxAndPurgeDisallowedCache(cachedSession.userId, msg);
+        await refreshPendingCount();
+        emit({
+          state: 'online',
+          source: 'local',
+          authRequired: true,
+          noBackend: false,
+          accessRevokedWarning: msg,
+          lastError: msg,
+        });
+        return { synced: 0, failed: 0, offline: false, authRequired: true, lastError: msg };
+      }
+
+      if (restored.status === 'authenticated' && restored.user) {
+        const roleChanged = restored.user.role !== cachedSession.role;
+        const schoolChanged =
+          (restored.user.schoolId || '').toLowerCase() !== (cachedSession.schoolId || '').toLowerCase();
+
+        if (roleChanged || schoolChanged) {
+          const msg = `Account permissions updated on server (${restored.user.role}). Queued actions held for review.`;
+          await freezeOutboxAndPurgeDisallowedCache(cachedSession.userId, msg);
+          setCurrentSession({
+            ...cachedSession,
+            role: restored.user.role,
+            schoolId: restored.user.schoolId || cachedSession.schoolId,
+            fullName: restored.user.fullName || cachedSession.fullName,
+            linkedStudentIds: restored.user.linkedStudentIds,
+            assignedClassIds: restored.user.assignedClassIds,
+            mfaVerified: restored.user.mfaVerified,
+            expiresAt: restored.user.expiresAt,
+          });
+          emit({ accessRevokedWarning: msg });
+        } else {
+          // Keep session metadata fresh
+          setCurrentSession({
+            ...cachedSession,
+            linkedStudentIds: restored.user.linkedStudentIds ?? cachedSession.linkedStudentIds,
+            assignedClassIds: restored.user.assignedClassIds ?? cachedSession.assignedClassIds,
+            mfaVerified: restored.user.mfaVerified,
+            expiresAt: restored.user.expiresAt,
+          });
+        }
+      }
+    }
+
+    const activeUserId = getCurrentSession()?.userId;
+    if (activeUserId && (await ensureCloudSession())) {
+      await flushFileOutboxForUser(activeUserId);
+    }
+
+    // Fetch queued items belonging to the signed-in user that are awaiting send
+    const rawItems = await db.syncQueue.toArray();
+    const userPending = rawItems
+      .filter((i) => {
+        if (activeUserId && i.userId && i.userId !== activeUserId) return false;
+        const st = i.status || 'Pending';
+        return st === 'Pending';
+      })
+      .sort((a, b) => {
+        const pa = a.dependencyOrder ?? DEPENDENCY_PRIORITY[a.entity || a.type] ?? 50;
+        const pb = b.dependencyOrder ?? DEPENDENCY_PRIORITY[b.entity || b.type] ?? 50;
+        if (pa !== pb) return pa - pb;
+        return (a.createdAt || '').localeCompare(b.createdAt || '');
+      });
+
+    if (userPending.length === 0) {
+      const remaining = await refreshPendingCount();
       if (!currentState.authRequired) {
         emit({
           state: 'online',
           source: 'cloud',
           noBackend: false,
-          pendingCount: 0,
-          lastError: null,
+          pendingCount: remaining,
+          lastError: currentState.accessRevokedWarning || null,
         });
-      } else {
-        emit({ state: 'online', noBackend: false, pendingCount: 0 });
       }
       return { synced: 0, failed: 0, offline: false, noBackend: false, lastError: null };
     }
 
-    emit({ state: 'syncing', noBackend: false, pendingCount: items.length, lastError: null });
+    emit({ state: 'syncing', noBackend: false, pendingCount: userPending.length, lastError: null });
 
-    const needsSession = items.some((i) => i.type !== 'register_school');
-    const hasOnlineToken = needsSession ? await ensureCloudSession() : true;
-
-    for (const item of items) {
-      if (item.type === 'register_school') {
-        const res = await apiFetch<{
-          school: School;
-          user: {
-            id: string;
-            schoolId: string;
-            username: string;
-            fullName: string;
-            role: UserAccount['role'];
-            mustChangePin: boolean;
-            email?: string;
-            phone?: string;
-          };
-        }>('/api/auth/register-school', {
-          method: 'POST',
-          body: item.payload,
-          skipAuth: true,
-        });
-
-        if (res.ok && res.data) {
-          await cacheSchoolFromServer(res.data.school);
-          await cacheUserFromServer(
-            res.data.user,
-            typeof item.payload.adminPin === 'string' ? item.payload.adminPin : undefined
-          );
-          await db.syncQueue.delete(item.id);
-          synced++;
-        } else if (res.status === 409) {
-          await db.syncQueue.delete(item.id);
-          synced++;
-        } else if (res.offline) {
-          emit({ state: res.noBackend ? 'online' : 'offline', source: 'local', noBackend: !!res.noBackend, lastError: null });
-          return { synced, failed, offline: true, noBackend: !!res.noBackend, lastError: null };
-        } else {
-          if (!firstError && res.error) firstError = res.error;
-          await db.syncQueue.update(item.id, {
-            attempts: item.attempts + 1,
-            lastError: res.error || 'Sync failed',
-          });
-          failed++;
-        }
-        continue;
-      }
-
-      if (!hasOnlineToken) {
-        continue;
-      }
-
-      const handleAuthOrOffline = async (
-        res: { ok: boolean; offline: boolean; noBackend?: boolean; status: number; error?: string },
-        deleteOnOkOrNotFound = false
-      ): Promise<'handled-ok' | 'stop-offline' | 'stop-auth' | 'failed'> => {
-        if (res.ok || (deleteOnOkOrNotFound && res.status === 404)) {
-          await db.syncQueue.delete(item.id);
-          synced++;
-          return 'handled-ok';
-        }
-        if (res.status === 401) {
-          emit({
-            state: 'online',
-            source: 'local',
-            authRequired: true,
-            noBackend: false,
-            lastError: 'Cloud session needed — verify login once to resume real-time sync.',
-          });
-          return 'stop-auth';
-        }
-        if (res.offline) {
-          emit({ state: res.noBackend ? 'online' : 'offline', source: 'local', noBackend: !!res.noBackend, lastError: null });
-          return 'stop-offline';
-        }
-        if (!firstError && res.error) firstError = res.error;
-        await db.syncQueue.update(item.id, { attempts: item.attempts + 1, lastError: res.error });
-        failed++;
-        return 'failed';
-      };
-
-      if (item.type === 'create_user') {
-        const res = await apiFetch<{
-          user: {
-            id: string;
-            schoolId: string;
-            username: string;
-            fullName: string;
-            role: UserAccount['role'];
-            mustChangePin: boolean;
-            email?: string;
-            phone?: string;
-          };
-        }>('/api/users', {
-          method: 'POST',
-          body: item.payload,
-        });
-
-        if (res.ok || res.status === 409) {
-          if (res.ok && res.data?.user) {
-            await cacheUserFromServer(
-              res.data.user,
-              typeof item.payload.tempPin === 'string' ? item.payload.tempPin : undefined
-            );
-          }
-          await db.syncQueue.delete(item.id);
-          synced++;
-        } else {
-          const outcome = await handleAuthOrOffline(res, false);
-          if (outcome === 'stop-offline') return { synced, failed, offline: true, lastError: null };
-          if (outcome === 'stop-auth') return { synced, failed, offline: false, authRequired: true, lastError: currentState.lastError };
-        }
-      } else if (item.type === 'reset_pin') {
-        const userId = String(item.payload.userId || '');
-        const res = await apiFetch(`/api/users/${encodeURIComponent(userId)}/reset-pin`, {
-          method: 'POST',
-          body: { newPin: item.payload.newPin },
-        });
-        const outcome = await handleAuthOrOffline(res, true);
-        if (outcome === 'stop-offline') return { synced, failed, offline: true, lastError: null };
-        if (outcome === 'stop-auth') return { synced, failed, offline: false, authRequired: true, lastError: currentState.lastError };
-      } else if (item.type === 'delete_user') {
-        const userId = String(item.payload.userId || '');
-        const res = await apiFetch(`/api/users/${encodeURIComponent(userId)}`, {
-          method: 'DELETE',
-        });
-        const outcome = await handleAuthOrOffline(res, true);
-        if (outcome === 'stop-offline') return { synced, failed, offline: true, lastError: null };
-        if (outcome === 'stop-auth') return { synced, failed, offline: false, authRequired: true, lastError: currentState.lastError };
-      } else if (item.type === 'change_password') {
-        const res = await apiFetch('/api/auth/change-password', {
-          method: 'POST',
-          body: { newPin: item.payload.newPin },
-        });
-        const outcome = await handleAuthOrOffline(res, false);
-        if (outcome === 'stop-offline') return { synced, failed, offline: true, lastError: null };
-        if (outcome === 'stop-auth') return { synced, failed, offline: false, authRequired: true, lastError: currentState.lastError };
-      } else if (item.type === 'update_school_status') {
-        const schoolId = String(item.payload.schoolId || '');
-        const status = String(item.payload.status || '');
-        const res = await apiFetch(`/api/schools/${encodeURIComponent(schoolId)}/status`, {
-          method: 'PATCH',
-          body: { status },
-        });
-        const outcome = await handleAuthOrOffline(res, true);
-        if (outcome === 'stop-offline') return { synced, failed, offline: true, lastError: null };
-        if (outcome === 'stop-auth') return { synced, failed, offline: false, authRequired: true, lastError: currentState.lastError };
-      } else if (item.type === 'upsert_assignment') {
-        const res = await apiFetch('/api/assignments', {
-          method: 'POST',
-          body: item.payload,
-          timeoutMs: 10000,
-        });
-        const outcome = await handleAuthOrOffline(res, false);
-        if (outcome === 'stop-offline') return { synced, failed, offline: true, lastError: null };
-        if (outcome === 'stop-auth') return { synced, failed, offline: false, authRequired: true, lastError: currentState.lastError };
-      } else if (item.type === 'delete_assignment') {
-        const syncId = String(item.payload.syncId || '');
-        const res = await apiFetch(`/api/assignments/${encodeURIComponent(syncId)}`, {
-          method: 'DELETE',
-        });
-        const outcome = await handleAuthOrOffline(res, true);
-        if (outcome === 'stop-offline') return { synced, failed, offline: true, lastError: null };
-        if (outcome === 'stop-auth') return { synced, failed, offline: false, authRequired: true, lastError: currentState.lastError };
-      } else if (item.type === 'submit_assignment_answer') {
-        const res = await apiFetch('/api/assignment-submissions', {
-          method: 'POST',
-          body: item.payload,
-          timeoutMs: 10000,
-        });
-        const outcome = await handleAuthOrOffline(res, false);
-        if (outcome === 'stop-offline') return { synced, failed, offline: true, lastError: null };
-        if (outcome === 'stop-auth') return { synced, failed, offline: false, authRequired: true, lastError: currentState.lastError };
-      } else if (item.type === 'grade_assignment_submission') {
-        const syncId = String(item.payload.syncId || '');
-        const res = await apiFetch(`/api/assignment-submissions/${encodeURIComponent(syncId)}/grade`, {
-          method: 'PATCH',
-          body: item.payload,
-        });
-        const outcome = await handleAuthOrOffline(res, true);
-        if (outcome === 'stop-offline') return { synced, failed, offline: true, lastError: null };
-        if (outcome === 'stop-auth') return { synced, failed, offline: false, authRequired: true, lastError: currentState.lastError };
-      } else if (item.type === 'sync_batch') {
-        const res = await apiFetch('/api/sync/push', {
-          method: 'POST',
-          body: item.payload,
-          timeoutMs: 10000,
-        });
-        const outcome = await handleAuthOrOffline(res, false);
-        if (outcome === 'stop-offline') return { synced, failed, offline: true, lastError: null };
-        if (outcome === 'stop-auth') return { synced, failed, offline: false, authRequired: true, lastError: currentState.lastError };
-      }
-    }
-
-    const remaining = await refreshPendingCount();
-    const queueErr = failed > 0 ? firstError || `${failed} item(s) failed to sync.` : null;
-    if (hasOnlineToken) {
-      emit({
-        state: 'online',
-        source: 'cloud',
-        authRequired: false,
-        noBackend: false,
-        pendingCount: remaining,
-        lastSyncedAt: new Date().toISOString(),
-        lastError: queueErr,
-      });
-    } else {
+    const hasOnlineToken = await ensureCloudSession();
+    if (!hasOnlineToken) {
+      await refreshPendingCount();
       emit({
         state: 'online',
         source: 'local',
         authRequired: true,
         noBackend: false,
-        pendingCount: remaining,
-        lastError: 'Cloud session needed — verify login once to sync queued changes.',
+        lastError: 'Cloud session needed — sign in online to upload pending changes.',
       });
+      return { synced: 0, failed: 0, offline: false, authRequired: true, lastError: 'Auth required' };
     }
-    return { synced, failed, offline: false, noBackend: false, authRequired: !hasOnlineToken, lastError: queueErr };
+
+    // Block online-only actions cleanly if somehow found in queue
+    const sendable: SyncQueueItem[] = [];
+    for (const item of userPending) {
+      if (ONLINE_ONLY_QUEUE_TYPES.has(item.type)) {
+        const err = 'Needs internet: security, user management, and school approval actions must execute online directly.';
+        await db.syncQueue.update(item.id, { status: 'Failed', lastError: err });
+        failed++;
+        if (!firstError) firstError = err;
+      } else {
+        sendable.push(item);
+      }
+    }
+
+    if (sendable.length > 0) {
+      const schoolId = getCurrentSession()?.schoolId || sendable[0].schoolId || 'comfort-academy';
+
+      type OutboxWireItem = {
+        uuid: string;
+        action: string;
+        entity: string;
+        recordId: string;
+        operation: 'upsert' | 'delete';
+        baseVersion?: number;
+        deviceTime: string;
+        dependencyOrder: number;
+        data: Record<string, unknown> | null;
+      };
+
+      const wireToQueueMap = new Map<string, SyncQueueItem>();
+      const wireItems: OutboxWireItem[] = [];
+
+      for (const item of sendable) {
+        if (item.type === 'sync_batch' && Array.isArray(item.payload?.mutations)) {
+          const muts = item.payload.mutations as Array<{
+            table: string;
+            recordId: string;
+            data: Record<string, unknown> | null;
+            deleted?: boolean;
+            updatedAt?: string;
+            baseVersion?: number;
+          }>;
+          muts.forEach((m, idx) => {
+            const subUuid = `${item.id}:${idx}`;
+            wireToQueueMap.set(subUuid, item);
+            wireItems.push({
+              uuid: subUuid,
+              action: 'sync_batch',
+              entity: m.table,
+              recordId: m.recordId,
+              operation: m.deleted ? 'delete' : 'upsert',
+              baseVersion: m.baseVersion ?? (typeof m.data?.version === 'number' ? m.data.version : undefined),
+              deviceTime: m.updatedAt || item.deviceTime || item.createdAt,
+              dependencyOrder: DEPENDENCY_PRIORITY[m.table] ?? 50,
+              data: m.data ?? {},
+            });
+          });
+        } else {
+          const entity =
+            item.entity ||
+            (item.type === 'upsert_assignment' || item.type === 'delete_assignment'
+              ? 'assignments'
+              : item.type === 'submit_assignment_answer' || item.type === 'grade_assignment_submission'
+                ? 'assignmentSubmissions'
+                : String(item.type));
+          const recordId =
+            item.recordId ||
+            String(item.payload?.syncId || item.payload?.recordId || item.payload?.id || item.id);
+          wireToQueueMap.set(item.id, item);
+          wireItems.push({
+            uuid: item.id,
+            action: item.type,
+            entity,
+            recordId,
+            operation: item.operation || (item.type === 'delete_assignment' ? 'delete' : 'upsert'),
+            baseVersion: item.baseVersion ?? (typeof item.payload?.version === 'number' ? (item.payload.version as number) : undefined),
+            deviceTime: item.deviceTime || item.createdAt,
+            dependencyOrder: item.dependencyOrder ?? DEPENDENCY_PRIORITY[entity] ?? 50,
+            data: item.payload || {},
+          });
+        }
+      }
+
+      // Send in chunks of up to 100 wire items
+      for (let i = 0; i < wireItems.length; i += 100) {
+        const chunk = wireItems.slice(i, i + 100);
+        const res = await apiFetch<{
+          ok: boolean;
+          serverTime: string;
+          results: Array<{
+            uuid: string;
+            entity: string;
+            recordId: string;
+            status: 'Synced' | 'Failed' | 'Conflict';
+            version?: number;
+            officialReceiptNumber?: string;
+            duplicateWarning?: string;
+            conflictId?: string;
+            error?: string;
+          }>;
+        }>('/api/sync/outbox', {
+          method: 'POST',
+          body: { schoolId, items: chunk },
+          timeoutMs: 12000,
+        });
+
+        if (res.offline) {
+          emit({ state: res.noBackend ? 'online' : 'offline', source: 'local', noBackend: !!res.noBackend, lastError: null });
+          return { synced, failed, offline: true, noBackend: !!res.noBackend, lastError: null };
+        }
+        if (res.authFailure) {
+          emit({
+            state: 'online',
+            source: 'local',
+            authRequired: true,
+            lastError: res.error || 'Authentication failed during sync.',
+          });
+          return { synced, failed, offline: false, authRequired: true, lastError: res.error || null };
+        }
+        if (!res.ok || !res.data?.results) {
+          const err = res.error || `Sync failed (${res.status})`;
+          if (!firstError) firstError = err;
+          for (const w of chunk) {
+            const q = wireToQueueMap.get(w.uuid);
+            if (q) {
+              await db.syncQueue.update(q.id, {
+                status: 'Failed',
+                attempts: q.attempts + 1,
+                lastError: err,
+              });
+            }
+          }
+          failed += chunk.length;
+          continue;
+        }
+
+        // Apply per-item results back to outbox & local Dexie caches
+        const batchOutcomes = new Map<string, { statuses: Set<string>; err?: string; receipt?: string; dup?: string; conflictId?: string }>();
+        for (const r of res.data.results) {
+          const parentQueue = wireToQueueMap.get(r.uuid);
+          if (!parentQueue) continue;
+          const prev = batchOutcomes.get(parentQueue.id) || { statuses: new Set<string>() };
+          prev.statuses.add(r.status);
+          if (r.error) prev.err = r.error;
+          if (r.officialReceiptNumber) prev.receipt = r.officialReceiptNumber;
+          if (r.duplicateWarning) prev.dup = r.duplicateWarning;
+          if (r.conflictId) prev.conflictId = r.conflictId;
+          batchOutcomes.set(parentQueue.id, prev);
+
+          // Patch local Fee/Submission version & official receipt immediately
+          if (r.status === 'Synced') {
+            if (r.entity === 'fees' && /^\d+$/.test(r.recordId)) {
+              const fid = Number(r.recordId);
+              const existingFee = await db.fees.get(fid);
+              if (existingFee) {
+                await db.fees.update(fid, {
+                  receiptNumber: r.officialReceiptNumber || existingFee.receiptNumber,
+                  officialReceiptNumber: r.officialReceiptNumber || existingFee.officialReceiptNumber,
+                  duplicateWarning: r.duplicateWarning,
+                  syncStatus: 'Synced',
+                  version: r.version ?? existingFee.version,
+                });
+              }
+            } else if (r.entity === 'paymentProofs' && /^\d+$/.test(r.recordId)) {
+              const pid = Number(r.recordId);
+              await db.paymentProofs.update(pid, {
+                duplicateWarning: r.duplicateWarning,
+                syncStatus: 'Synced',
+                version: r.version,
+              });
+            }
+          } else if (r.status === 'Conflict') {
+            if (r.entity === 'fees' && /^\d+$/.test(r.recordId)) {
+              await db.fees.update(Number(r.recordId), { syncStatus: 'Conflict' });
+            } else if (r.entity === 'students' && /^\d+$/.test(r.recordId)) {
+              await db.students.update(Number(r.recordId), { syncStatus: 'Conflict' });
+            }
+          }
+        }
+
+        let anyConflict = false;
+        for (const [qId, outcome] of batchOutcomes.entries()) {
+          const qItem = sendable.find((s) => s.id === qId);
+          if (outcome.statuses.has('Conflict')) {
+            anyConflict = true;
+            await db.syncQueue.update(qId, {
+              status: 'Conflict',
+              conflictId: outcome.conflictId,
+              lastError: outcome.err || 'Version conflict detected — review in Sync Centre.',
+            });
+            failed++;
+            if (!firstError && outcome.err) firstError = outcome.err;
+          } else if (outcome.statuses.has('Failed')) {
+            await db.syncQueue.update(qId, {
+              status: 'Failed',
+              attempts: (qItem?.attempts || 0) + 1,
+              lastError: outcome.err || 'Failed to sync item.',
+            });
+            failed++;
+            if (!firstError && outcome.err) firstError = outcome.err;
+          } else {
+            await db.syncQueue.update(qId, {
+              status: 'Synced',
+              lastError: undefined,
+              officialReceiptNumber: outcome.receipt,
+              duplicateWarning: outcome.dup,
+            });
+            synced++;
+          }
+        }
+
+        if (anyConflict) {
+          await refreshConflictsFromServer(schoolId);
+        }
+      }
+    }
+
+    const remaining = await refreshPendingCount();
+    const queueErr = failed > 0 ? firstError || `${failed} item(s) need attention in Sync Centre.` : null;
+    emit({
+      state: 'online',
+      source: 'cloud',
+      authRequired: false,
+      noBackend: false,
+      pendingCount: remaining,
+      lastSyncedAt: new Date().toISOString(),
+      lastError: queueErr,
+    });
+    return { synced, failed, offline: false, noBackend: false, authRequired: false, lastError: queueErr };
   } finally {
     isSyncRunning = false;
   }
@@ -428,7 +690,6 @@ export function startAutoSync(): () => void {
       const result = await syncPendingQueue();
       if (!result.offline) {
         if (onOnlineSyncTick) {
-          // On startup, reconnect after offline, or explicit refresh, pull full cloud truth
           await onOnlineSyncTick(forceFull || wasOffline);
         } else if (!currentState.authRequired) {
           emit({ state: 'online', source: 'cloud', noBackend: false, lastError: null });
@@ -446,6 +707,7 @@ export function startAutoSync(): () => void {
     emit({ state: 'offline', source: 'local', noBackend: false, lastError: null });
   };
   const handleVisibility = () => {
+    // Stop polling when hidden; sync at once on return
     if (document.visibilityState === 'visible') {
       void runSyncCycle(false);
     }
@@ -457,23 +719,36 @@ export function startAutoSync(): () => void {
     void runSyncCycle(true);
   };
 
+  // Recheck health/connectivity on any failed network request
+  const unsubNetFail = onApiNetworkFailure(() => {
+    void getApiHealthStatus().then((h) => {
+      if (h.offline) {
+        emit({
+          state: h.noBackend ? 'online' : 'offline',
+          source: 'local',
+          noBackend: !!h.noBackend,
+        });
+      }
+    });
+  });
+
   window.addEventListener('online', handleOnline);
   window.addEventListener('offline', handleOffline);
   window.addEventListener('focus', handleFocus);
   window.addEventListener('pageshow', handlePageShow);
   document.addEventListener('visibilitychange', handleVisibility);
 
-  // Cloud-first startup refresh immediately when app opens
+  // Startup health + outbox + pull immediately
   void refreshPendingCount().then(() => {
     void runSyncCycle(true);
   });
 
-  // Fast 2.5-second background sync & reconnect loop while tab is visible (complements real-time SSE stream)
+  // Poll every 20s strictly while tab/app is visible (never while hidden)
   syncTimer = setInterval(() => {
     if (typeof document === 'undefined' || document.visibilityState === 'visible') {
       void runSyncCycle(false);
     }
-  }, 2500);
+  }, 20000);
 
   return () => {
     window.removeEventListener('online', handleOnline);
@@ -481,6 +756,7 @@ export function startAutoSync(): () => void {
     window.removeEventListener('focus', handleFocus);
     window.removeEventListener('pageshow', handlePageShow);
     document.removeEventListener('visibilitychange', handleVisibility);
+    unsubNetFail();
     if (syncTimer) clearInterval(syncTimer);
     syncTimer = null;
     started = false;

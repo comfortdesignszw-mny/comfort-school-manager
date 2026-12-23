@@ -30,6 +30,7 @@ import {
 } from 'recharts';
 import Tooltip from '../components/Tooltip';
 import { Scanner } from '@yudiel/react-qr-scanner';
+import { enqueueSyncAction, syncPendingQueue } from '../services/syncService';
 
 function getCurrentTimeHHMM(): string {
   const now = new Date();
@@ -111,8 +112,12 @@ export default function AttendanceTracker() {
   const canWriteActiveClass = Boolean(selectedClassId && writableClassIds.has(selectedClassId));
 
   const students = useLiveQuery(
-    () => (selectedClassId ? db.students.where('schoolData.classId').equals(selectedClassId).toArray() : []),
-    [selectedClassId]
+    async () => {
+      if (!selectedClassId) return [];
+      const rows = await db.students.where('schoolData.classId').equals(selectedClassId).toArray();
+      return rows.filter((s) => !s.schoolId || s.schoolId === activeSchoolId);
+    },
+    [selectedClassId, activeSchoolId]
   ) || [];
 
   const allStudents = useLiveQuery(async () => {
@@ -123,12 +128,16 @@ export default function AttendanceTracker() {
   const existingAttendance = useLiveQuery(
     async () => {
       if (!selectedDate) return [];
-      return db.attendance.where('date').equals(selectedDate).toArray();
+      const rows = await db.attendance.where('date').equals(selectedDate).toArray();
+      return rows.filter((a) => !a.schoolId || a.schoolId === activeSchoolId);
     },
-    [selectedDate]
+    [selectedDate, activeSchoolId]
   ) || [];
 
-  const allAttendance = useLiveQuery(() => db.attendance.toArray(), []) || [];
+  const allAttendance = useLiveQuery(async () => {
+    const rows = await db.attendance.toArray();
+    return rows.filter((a) => !a.schoolId || a.schoolId === activeSchoolId);
+  }, [activeSchoolId]) || [];
 
   const [sheet, setSheet] = useState<{ [studentId: number]: 'Present' | 'Absent' | 'Late' }>({});
   const [checkInTimes, setCheckInTimes] = useState<{ [studentId: number]: string }>({});
@@ -167,6 +176,7 @@ export default function AttendanceTracker() {
   const handleSaveSheet = async () => {
     if (!selectedClassId || !canWriteActiveClass) return;
     try {
+      const nowIso = new Date().toISOString();
       const nowTime = getCurrentTimeHHMM();
       const recordsToSave: Attendance[] = [];
       students.forEach((s) => {
@@ -180,29 +190,60 @@ export default function AttendanceTracker() {
             checkInTime: checkInTimes[s.id] || (st !== 'Absent' ? nowTime : undefined),
             termLabel: termLabel.trim() || deriveTermLabel(selectedDate),
             markedBy: session?.fullName || 'Teacher',
+            deviceTime: nowIso,
+            updatedAt: nowIso,
+            syncStatus: 'Pending',
           });
         }
       });
 
+      const savedRows: Array<{ id: number; record: Attendance; baseVersion?: number }> = [];
       await db.transaction('rw', db.attendance, async () => {
         for (const record of recordsToSave) {
           const existing = await db.attendance
             .where('date')
             .equals(record.date)
-            .and((item) => item.studentId === record.studentId)
+            .and((item) => item.studentId === record.studentId && (!item.schoolId || item.schoolId === activeSchoolId))
             .first();
           if (existing && existing.id) {
-            await db.attendance.update(existing.id, {
+            const baseVersion = existing.version ?? 1;
+            const updated: Attendance = {
+              ...existing,
+              schoolId: activeSchoolId,
               status: record.status,
               checkInTime: record.checkInTime,
               termLabel: record.termLabel,
               markedBy: record.markedBy,
-            });
+              deviceTime: nowIso,
+              updatedAt: nowIso,
+              syncStatus: 'Pending',
+              version: baseVersion,
+            };
+            await db.attendance.update(existing.id, updated);
+            savedRows.push({ id: existing.id, record: updated, baseVersion });
           } else {
-            await db.attendance.add(record);
+            const toAdd = { ...record, version: 1 };
+            const newId = await db.attendance.add(toAdd);
+            savedRows.push({ id: newId, record: { ...toAdd, id: newId } });
           }
         }
       });
+
+      for (const row of savedRows) {
+        await enqueueSyncAction(
+          'record_mutation',
+          { ...row.record, id: row.id },
+          activeSchoolId,
+          {
+            entity: 'attendance',
+            recordId: String(row.id),
+            operation: 'upsert',
+            baseVersion: row.baseVersion,
+            dependencyOrder: 45,
+          }
+        );
+      }
+      void syncPendingQueue();
 
       setSaveStatus('success');
       setTimeout(() => setSaveStatus('idle'), 3500);
@@ -220,7 +261,7 @@ export default function AttendanceTracker() {
 
     if (scannedStudent && scannedStudent.id) {
       const studentClassId = scannedStudent.schoolData?.classId;
-      if (isTeacher && studentClassId && !writableClassIds.has(studentClassId)) {
+      if (isTeacher && (!studentClassId || !writableClassIds.has(studentClassId))) {
         setScanMessage({
           text: `${scannedStudent.fullName} belongs to an unassigned class (read-only).`,
           type: 'error',
@@ -233,6 +274,7 @@ export default function AttendanceTracker() {
         setSelectedClassId(studentClassId);
       }
 
+      const nowIso = new Date().toISOString();
       const nowTime = getCurrentTimeHHMM();
       const isLate = nowTime > schoolStartTime;
       const status: 'Present' | 'Late' = isLate ? 'Late' : 'Present';
@@ -249,22 +291,52 @@ export default function AttendanceTracker() {
           checkInTime: nowTime,
           termLabel: termLabel.trim() || deriveTermLabel(selectedDate),
           markedBy: session?.fullName || 'QR Scanner',
+          deviceTime: nowIso,
+          updatedAt: nowIso,
+          syncStatus: 'Pending',
         };
         const existing = await db.attendance
           .where('date')
           .equals(record.date)
-          .and((item) => item.studentId === record.studentId)
+          .and((item) => item.studentId === record.studentId && (!item.schoolId || item.schoolId === activeSchoolId))
           .first();
+        let savedId: number;
+        let baseVersion: number | undefined;
+        let payloadRecord: Attendance;
         if (existing && existing.id) {
-          await db.attendance.update(existing.id, {
+          baseVersion = existing.version ?? 1;
+          payloadRecord = {
+            ...existing,
+            schoolId: activeSchoolId,
             status: record.status,
             checkInTime: record.checkInTime,
             termLabel: record.termLabel,
             markedBy: record.markedBy,
-          });
+            deviceTime: nowIso,
+            updatedAt: nowIso,
+            syncStatus: 'Pending',
+            version: baseVersion,
+          };
+          await db.attendance.update(existing.id, payloadRecord);
+          savedId = existing.id;
         } else {
-          await db.attendance.add(record);
+          const toAdd = { ...record, version: 1 };
+          savedId = await db.attendance.add(toAdd);
+          payloadRecord = { ...toAdd, id: savedId };
         }
+        await enqueueSyncAction(
+          'record_mutation',
+          { ...payloadRecord, id: savedId },
+          activeSchoolId,
+          {
+            entity: 'attendance',
+            recordId: String(savedId),
+            operation: 'upsert',
+            baseVersion,
+            dependencyOrder: 45,
+          }
+        );
+        void syncPendingQueue();
         setScanMessage({
           text: isLate
             ? `${scannedStudent.fullName} checked in LATE at ${nowTime} (Start: ${schoolStartTime})`

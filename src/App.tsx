@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { Menu, ArrowLeft, Cloud, CloudOff, RefreshCw, Settings as SettingsIcon, X, AlertCircle, Link2, ShieldCheck } from 'lucide-react';
+import { Menu, ArrowLeft, Cloud, CloudOff, RefreshCw, Settings as SettingsIcon, X, AlertCircle, Link2, ShieldCheck, WifiOff, Download } from 'lucide-react';
 import Sidebar, { type ViewType } from './components/Sidebar';
 import Dashboard from './views/Dashboard';
 import Students from './views/Students';
@@ -15,6 +15,7 @@ import FeeVerification from './views/FeeVerification';
 import SuperAdminPortal from './views/SuperAdminPortal';
 import SchoolAI from './views/SchoolAI';
 import SchoolWebsite from './views/SchoolWebsite';
+import SyncCentre from './views/SyncCentre';
 import AuthPage from './views/AuthPage';
 import LockScreen from './components/LockScreen';
 import GlobalSearch from './components/GlobalSearch';
@@ -24,6 +25,8 @@ import {
   getCurrentSession,
   setCurrentSession,
   wipeOtherSchoolsLocalData,
+  getUnsentOutboxCountForUser,
+  purgeUserReadCaches,
 } from './db';
 import type { UserSession } from './types';
 import LegalModal from './components/LegalModal';
@@ -60,6 +63,7 @@ const STUDENT_ALLOWED_VIEWS = new Set<ViewType>([
   'school-ai',
   'school-website',
   'notices',
+  'sync-centre',
   'settings',
 ]);
 
@@ -67,6 +71,7 @@ const PARENT_ALLOWED_VIEWS = new Set<ViewType>([
   'parent-portal',
   'school-website',
   'notices',
+  'sync-centre',
   'settings',
 ]);
 
@@ -79,6 +84,7 @@ const TEACHER_ALLOWED_VIEWS = new Set<ViewType>([
   'notices',
   'school-website',
   'school-ai',
+  'sync-centre',
   'settings',
 ]);
 
@@ -89,6 +95,7 @@ const BURSAR_ALLOWED_VIEWS = new Set<ViewType>([
   'notices',
   'school-website',
   'school-ai',
+  'sync-centre',
   'settings',
 ]);
 
@@ -141,6 +148,13 @@ export default function App() {
   const [reconnectPin, setReconnectPin] = useState('');
   const [reconnectError, setReconnectError] = useState('');
   const [reconnectBusy, setReconnectBusy] = useState(false);
+  const [swUpdateHandler, setSwUpdateHandler] = useState<(() => Promise<void>) | null>(null);
+  const [logoutModal, setLogoutModal] = useState<{
+    unsentCount: number;
+    offlineBlocked: boolean;
+    busy: boolean;
+    error?: string;
+  } | null>(null);
 
   const upgradeStoredSessionToOnline = (
     current: UserSession,
@@ -406,6 +420,25 @@ export default function App() {
 
     if (existingSession) {
       void (async () => {
+        // Startup online-first probe: GET /api/health (no-store, 4s timeout)
+        const health = await getApiHealthStatus();
+        if (cancelled) return;
+
+        if (health.offline) {
+          if (health.noBackend && localStorage.getItem('skip_demo_seed') !== 'true') {
+            seedInitialData()
+              .then(() => autoLinkStudentAccounts(getCurrentSession()?.schoolId))
+              .catch(console.error);
+          }
+          setSyncStatusPatch({
+            state: health.noBackend ? 'online' : 'offline',
+            source: 'local',
+            noBackend: !!health.noBackend,
+            lastError: null,
+          });
+          return;
+        }
+
         const restored = await restoreOnlineSession();
         if (cancelled) return;
         if (restored.status === 'authenticated') {
@@ -450,12 +483,14 @@ export default function App() {
             sessionStorage.setItem('prompted_cloud_reconnect', 'true');
             setShowCloudConnectModal(true);
           }
+        } else if (restored.status === 'server-error') {
+          setSyncStatusPatch({
+            state: 'online',
+            source: 'cloud',
+            noBackend: false,
+            lastError: restored.error || 'Cloud database reported server error.',
+          });
         } else {
-          if (restored.status === 'no-backend' && localStorage.getItem('skip_demo_seed') !== 'true') {
-            seedInitialData()
-              .then(() => autoLinkStudentAccounts(getCurrentSession()?.schoolId))
-              .catch(console.error);
-          }
           setSyncStatusPatch({
             state: restored.status === 'no-backend' ? 'online' : 'offline',
             source: 'local',
@@ -546,26 +581,57 @@ export default function App() {
     }
   };
 
-  const handleSignOut = () => {
-    if (canCallCloudApi()) {
-      void apiFetch('/api/auth/logout', { method: 'POST' });
+  const completeSignOutAndPurge = async (callServerLogout: boolean) => {
+    const activeUserId = getCurrentSession()?.userId;
+    if (callServerLogout && canCallCloudApi()) {
+      await apiFetch('/api/auth/logout', { method: 'POST' });
     }
+    await purgeUserReadCaches(activeUserId).catch(console.error);
     setCloudSessionReady(false);
     setOnlineToken(null);
     setCurrentSession(null);
     setSession(null);
+    setLogoutModal(null);
     setIsSidebarOpen(false);
     setUnauthPage('landing');
   };
 
+  const handleSignOut = () => {
+    void (async () => {
+      const current = getCurrentSession();
+      const unsentCount = await getUnsentOutboxCountForUser(current?.userId);
+      const health = await getApiHealthStatus();
+      const offlineBlocked = health.offline && !health.noBackend && current?.authMode === 'online';
+
+      if (offlineBlocked || unsentCount > 0) {
+        setLogoutModal({
+          unsentCount,
+          offlineBlocked,
+          busy: false,
+        });
+        return;
+      }
+
+      await completeSignOutAndPurge(!health.offline);
+    })();
+  };
+
   useEffect(() => {
     const onSetupDone = () => setSetupDoneVersion((v) => v + 1);
+    const onSwUpdate = (e: Event) => {
+      const detail = (e as CustomEvent<{ applyUpdate?: () => Promise<void> }>).detail;
+      if (detail?.applyUpdate) {
+        setSwUpdateHandler(() => detail.applyUpdate!);
+      }
+    };
     window.addEventListener('comfort:school-setup-done', onSetupDone);
+    window.addEventListener('comfort:sw-update-available', onSwUpdate);
     const unsubCloud = subscribeCloudDataUpdated(() => {
       setSetupDoneVersion((v) => v + 1);
     });
     return () => {
       window.removeEventListener('comfort:school-setup-done', onSetupDone);
+      window.removeEventListener('comfort:sw-update-available', onSwUpdate);
       unsubCloud();
     };
   }, []);
@@ -642,14 +708,53 @@ export default function App() {
           />
         );
       case 'notices': return <Noticeboard />;
+      case 'sync-centre': return <SyncCentre />;
       case 'settings': return <Settings onSignOut={handleSignOut} />;
       default: return isStudent ? <StudentPortal /> : isParent ? <ParentPortal /> : <Dashboard />;
     }
   };
 
+  const isOfflineSessionExpired =
+    !!session.expiresAt &&
+    Date.now() > session.expiresAt &&
+    (syncStatus.state === 'offline' || syncStatus.authRequired);
+
   return (
     <div className="flex h-screen overflow-hidden font-sans bg-white text-[#111111] dark:bg-slate-950 dark:text-slate-100 transition-colors duration-200">
       {isAppLocked && <LockScreen onUnlock={() => setIsAppLocked(false)} />}
+
+      {isOfflineSessionExpired && (
+        <div className="fixed inset-0 z-[95] bg-slate-950/90 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl max-w-md w-full p-6 text-center space-y-4 shadow-2xl">
+            <div className="w-12 h-12 rounded-2xl bg-amber-100 dark:bg-amber-500/20 text-amber-700 dark:text-amber-300 flex items-center justify-center mx-auto">
+              <WifiOff className="w-6 h-6" />
+            </div>
+            <h2 className="text-lg font-black text-[#111111] dark:text-white">
+              Offline Session Expired
+            </h2>
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+              Your cached login session has expired. Connect to the internet to verify your account and resume syncing. Any unsent offline changes remain safely locked in your outbox.
+            </p>
+            <div className="flex flex-col sm:flex-row gap-2 justify-center pt-1">
+              <button
+                type="button"
+                onClick={handleManualSyncRefresh}
+                className="btn-primary text-xs"
+              >
+                Retry Connection
+              </button>
+              <button
+                type="button"
+                disabled={syncStatus.state === 'offline'}
+                onClick={() => void completeSignOutAndPurge(true)}
+                className="btn-secondary text-xs disabled:opacity-50"
+              >
+                {syncStatus.state === 'offline' ? 'Needs internet to sign out' : 'Sign Out to Login'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <Sidebar
         currentView={effectiveView}
@@ -661,8 +766,8 @@ export default function App() {
         onSignOut={handleSignOut}
       />
 
-      <main className="flex-1 flex flex-col min-w-0 overflow-hidden bg-white dark:bg-slate-950">
-        <header className="bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-4 py-3 flex items-center justify-between gap-4 transition-colors z-10 print:hidden relative">
+      <main className="flex-1 flex flex-col min-w-0 overflow-hidden bg-white dark:bg-slate-950 safe-bottom">
+        <header className="bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-4 py-3 safe-top flex items-center justify-between gap-4 transition-colors z-10 print:hidden relative">
           <div className="flex items-center gap-3">
             <button
               onClick={() => setIsSidebarOpen(true)}
@@ -712,8 +817,8 @@ export default function App() {
                         : syncStatus.pendingCount > 0
                           ? `${syncStatus.pendingCount} pending change(s) queued — tap to sync now`
                           : syncStatus.state === 'offline'
-                            ? 'No network connection detected (showing offline cache) — retrying every 2.5s'
-                            : `Cloud D1 database live (2.5s + SSE real-time sync active)${syncStatus.lastSyncedAt ? ` — last synced ${new Date(syncStatus.lastSyncedAt).toLocaleTimeString()}` : ''} — tap to refresh now`
+                            ? 'Offline mode detected (showing cached data) — rechecking on focus & every 20s'
+                            : `Cloud D1 database live (20s + SSE real-time sync active)${syncStatus.lastSyncedAt ? ` — last synced ${new Date(syncStatus.lastSyncedAt).toLocaleTimeString()}` : ''} — tap to refresh now`
               }
               className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs font-bold border transition-colors cursor-pointer shrink-0 ${
                 syncStatus.authRequired || !!syncStatus.lastError
@@ -780,6 +885,68 @@ export default function App() {
         <div className="flex-1 overflow-auto p-4 md:p-6 lg:p-8 flex flex-col bg-white dark:bg-slate-950">
           <div className="max-w-7xl mx-auto w-full flex-1 flex flex-col justify-between">
             <div className="w-full flex-1 relative">
+              {swUpdateHandler && (
+                <div className="mb-4 px-3.5 py-2.5 rounded-xl border border-blue-200 dark:border-blue-500/40 bg-blue-50 dark:bg-blue-950/30 flex items-center justify-between gap-3 text-xs print:hidden">
+                  <div className="flex items-center gap-2 text-blue-900 dark:text-blue-200">
+                    <Download className="w-4 h-4 shrink-0 text-primary" />
+                    <span className="font-bold">
+                      A new app update is available. Your offline outbox will be safely preserved.
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void swUpdateHandler()}
+                      className="px-3 py-1.5 rounded-lg bg-primary text-white font-bold hover:opacity-95 cursor-pointer"
+                    >
+                      Update Available — Reload
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSwUpdateHandler(null)}
+                      className="p-1 text-slate-500 hover:text-slate-700 cursor-pointer"
+                      aria-label="Later"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {syncStatus.state === 'offline' && (
+                <div className="mb-4 px-3.5 py-2.5 rounded-xl border border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-950/30 flex flex-wrap items-center justify-between gap-3 text-xs print:hidden">
+                  <div className="flex items-center gap-2 text-amber-900 dark:text-amber-200">
+                    <WifiOff className="w-4 h-4 shrink-0 text-amber-700 dark:text-amber-400" />
+                    <span className="font-bold">
+                      Offline Mode — showing cached data. Offline edits are queued in Sync Centre and will upload when reconnected.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => navigateView('sync-centre')}
+                    className="px-2.5 py-1 rounded-lg bg-amber-600 text-white font-bold hover:bg-amber-700 cursor-pointer shrink-0"
+                  >
+                    Open Sync Centre ({syncStatus.pendingCount})
+                  </button>
+                </div>
+              )}
+
+              {syncStatus.accessRevokedWarning && (
+                <div className="mb-4 px-3.5 py-2.5 rounded-xl border border-rose-300 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-950/30 flex flex-wrap items-center justify-between gap-3 text-xs print:hidden">
+                  <div className="flex items-center gap-2 text-rose-900 dark:text-rose-200">
+                    <ShieldCheck className="w-4 h-4 shrink-0 text-rose-600" />
+                    <span className="font-bold">{syncStatus.accessRevokedWarning}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => navigateView('sync-centre')}
+                    className="px-2.5 py-1 rounded-lg bg-rose-600 text-white font-bold hover:bg-rose-700 cursor-pointer shrink-0"
+                  >
+                    Review Blocked Actions
+                  </button>
+                </div>
+              )}
+
               {!syncErrorDismissed && (syncStatus.authRequired || !!syncStatus.lastError) && (
                 <div className="mb-4 px-3.5 py-2.5 rounded-xl border border-rose-200 dark:border-rose-500/30 bg-rose-50/90 dark:bg-rose-950/30 flex items-center justify-between gap-3 text-xs print:hidden">
                   <div className="flex items-center gap-2 text-rose-800 dark:text-rose-200 min-w-0">
@@ -791,6 +958,13 @@ export default function App() {
                     </span>
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => navigateView('sync-centre')}
+                      className="px-2.5 py-1 rounded-lg border border-rose-300 dark:border-rose-500/40 text-rose-800 dark:text-rose-200 font-bold hover:bg-rose-100 cursor-pointer"
+                    >
+                      Sync Centre
+                    </button>
                     <button
                       type="button"
                       onClick={handleManualSyncRefresh}
@@ -1102,6 +1276,70 @@ export default function App() {
                 </div>
               </form>
             )}
+          </div>
+        </div>
+      )}
+      {logoutModal && (
+        <div
+          className="fixed inset-0 bg-black/60 z-[95] flex items-center justify-center p-4 backdrop-blur-xs"
+          onClick={() => !logoutModal.busy && setLogoutModal(null)}
+        >
+          <div
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl shadow-2xl w-full max-w-md p-6 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-lg font-black text-[#111111] dark:text-white">
+              {logoutModal.offlineBlocked ? 'Sign Out Needs Internet' : 'Unsent Offline Changes'}
+            </h3>
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+              {logoutModal.offlineBlocked
+                ? 'Server sign-out requires an active internet connection so your session token can be revoked securely on Cloudflare D1.'
+                : `You have ${logoutModal.unsentCount} unsent action(s) in your offline outbox. They will stay safely locked to @${session.username} on this device until you sign back in. Cached school data will be cleared on sign-out.`}
+            </p>
+            {logoutModal.unsentCount > 0 && logoutModal.offlineBlocked && (
+              <p className="text-xs font-bold text-amber-700 dark:text-amber-300">
+                Reminder: {logoutModal.unsentCount} queued offline change(s) are still awaiting upload in Sync Centre.
+              </p>
+            )}
+            {logoutModal.error && (
+              <p className="text-xs font-bold text-rose-600 dark:text-rose-400">{logoutModal.error}</p>
+            )}
+            <div className="flex flex-wrap justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={logoutModal.busy}
+                onClick={() => setLogoutModal(null)}
+                className="px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
+              >
+                Keep Working
+              </button>
+              <button
+                type="button"
+                disabled={logoutModal.busy}
+                onClick={() => {
+                  setLogoutModal(null);
+                  navigateView('sync-centre');
+                }}
+                className="px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-bold text-[#111111] dark:text-white cursor-pointer"
+              >
+                Open Sync Centre
+              </button>
+              <button
+                type="button"
+                disabled={logoutModal.offlineBlocked || logoutModal.busy}
+                onClick={() => {
+                  setLogoutModal((prev) => (prev ? { ...prev, busy: true } : prev));
+                  void completeSignOutAndPurge(true);
+                }}
+                className="px-4 py-2 rounded-xl bg-rose-600 text-white text-xs font-extrabold hover:bg-rose-700 disabled:opacity-50 cursor-pointer"
+              >
+                {logoutModal.offlineBlocked
+                  ? 'Needs internet'
+                  : logoutModal.busy
+                    ? 'Signing Out...'
+                    : 'Sign Out & Lock Outbox'}
+              </button>
+            </div>
           </div>
         </div>
       )}

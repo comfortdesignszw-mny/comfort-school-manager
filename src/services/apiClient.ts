@@ -6,6 +6,24 @@ const CLOUD_API_URL_STORAGE_KEY = 'comfort_cloud_api_url';
 const ENV_CLOUD_API_URL =
   ((import.meta as { env?: Record<string, string | undefined> }).env?.VITE_CLOUD_API_URL || '').trim();
 
+type NetworkFailureListener = (status: number) => void;
+const networkFailureListeners = new Set<NetworkFailureListener>();
+
+export function onApiNetworkFailure(cb: NetworkFailureListener): () => void {
+  networkFailureListeners.add(cb);
+  return () => networkFailureListeners.delete(cb);
+}
+
+function notifyNetworkFailure(status: number): void {
+  networkFailureListeners.forEach((cb) => {
+    try {
+      cb(status);
+    } catch {
+      // ignore listener errors
+    }
+  });
+}
+
 export function normalizeCloudApiUrl(raw?: string | null): string {
   let cleaned = (raw || '').trim();
   if (!cleaned) return '';
@@ -63,11 +81,7 @@ export function resolveApiUrl(path: string): string {
 
 export function setOnlineToken(token: string | null): void {
   inMemoryBearerToken = token;
-  if (!token) {
-    cookieSessionActive = false;
-  } else {
-    cookieSessionActive = true;
-  }
+  cookieSessionActive = !!token;
 }
 
 export function getOnlineToken(): string | null {
@@ -90,19 +104,22 @@ export interface RestoredCloudUser {
   role: string;
   isPlatformOwner?: boolean;
   linkedStudentIds?: number[];
+  assignedClassIds?: number[];
+  mfaVerified?: boolean;
+  expiresAt?: string;
 }
 
 export interface RestoreSessionResult {
-  status: 'authenticated' | 'unauthenticated' | 'offline' | 'no-backend';
+  status: 'authenticated' | 'unauthenticated' | 'offline' | 'no-backend' | 'server-error';
   user?: RestoredCloudUser;
+  error?: string;
 }
 
 let inFlightRestorePromise: Promise<RestoreSessionResult> | null = null;
 
 /**
- * Restore an active server session using the secure HttpOnly session_token cookie
- * when a browser tab refreshes or a mobile app reopens. Concurrent callers share
- * the same in-flight probe so views never race into false offline mode.
+ * Validate active server session via GET /api/auth/me (no-store).
+ * Distinguishes 401/403 (auth failure), 500 (server error), and network unreachable (offline).
  */
 export function restoreOnlineSession(): Promise<RestoreSessionResult> {
   if (inFlightRestorePromise) {
@@ -113,7 +130,7 @@ export function restoreOnlineSession(): Promise<RestoreSessionResult> {
     try {
       const res = await apiFetch<{ user: RestoredCloudUser }>(
         `/api/auth/me?_t=${Date.now()}`,
-        { timeoutMs: 10000 }
+        { timeoutMs: 4000 }
       );
 
       if (res.ok && res.data?.user) {
@@ -126,8 +143,15 @@ export function restoreOnlineSession(): Promise<RestoreSessionResult> {
       if (res.offline) {
         return { status: 'offline' };
       }
-      cookieSessionActive = false;
-      return { status: 'unauthenticated' };
+      if (res.status >= 500) {
+        return { status: 'server-error', error: res.error };
+      }
+      if (res.status === 401 || res.status === 403) {
+        cookieSessionActive = false;
+        inMemoryBearerToken = null;
+        return { status: 'unauthenticated', error: res.error };
+      }
+      return { status: 'unauthenticated', error: res.error };
     } finally {
       inFlightRestorePromise = null;
     }
@@ -145,6 +169,8 @@ export async function ensureCloudSession(): Promise<boolean> {
 export interface ApiResult<T = Record<string, unknown>> {
   ok: boolean;
   offline: boolean;
+  authFailure?: boolean;
+  serverError?: boolean;
   noBackend?: boolean;
   status: number;
   data?: T;
@@ -180,7 +206,6 @@ export async function apiFetch<T = Record<string, unknown>>(
       headers['Authorization'] = `Bearer ${tokenToUse}`;
     }
 
-    // Always attempt the real network request immediately; send HttpOnly session cookie automatically
     const response = await fetch(resolveApiUrl(path), {
       method: options.method || 'GET',
       headers,
@@ -192,10 +217,22 @@ export async function apiFetch<T = Record<string, unknown>>(
 
     const contentType = (response.headers.get('content-type') || '').toLowerCase();
 
-    // In Vite SPA preview (no Worker mounted), /api/* returns index.html (200) or plain 404
+    // Non-JSON responses: 500 must NEVER be treated as offline
     if (!contentType.includes('application/json')) {
+      if (response.status >= 500 && response.status !== 502 && response.status !== 503 && response.status !== 504) {
+        return {
+          ok: false,
+          offline: false,
+          serverError: true,
+          status: response.status,
+          error: `Server returned error (${response.status}).`,
+        };
+      }
       const browserOnline = typeof navigator === 'undefined' ? true : navigator.onLine !== false;
       const isStaticHostFallback = browserOnline && response.status > 0 && response.status < 500;
+      if (!isStaticHostFallback && !path.startsWith('/api/health')) {
+        notifyNetworkFailure(response.status);
+      }
       return {
         ok: false,
         offline: true,
@@ -210,9 +247,19 @@ export async function apiFetch<T = Record<string, unknown>>(
     const payload = (await response.json()) as T & { error?: string; code?: string };
 
     if (!response.ok) {
-      if (response.status === 401 && !options.skipAuth) {
-        inMemoryBearerToken = null;
-        cookieSessionActive = false;
+      // A 401/403 is an auth failure — NEVER treated as offline
+      if (response.status === 401 || response.status === 403) {
+        if (response.status === 401 && !options.skipAuth) {
+          inMemoryBearerToken = null;
+          cookieSessionActive = false;
+        }
+        return {
+          ok: false,
+          offline: false,
+          authFailure: true,
+          status: response.status,
+          error: payload.error || (response.status === 403 ? 'Access forbidden.' : 'Authentication required.'),
+        };
       }
 
       const configErrorCodes = new Set([
@@ -222,9 +269,11 @@ export async function apiFetch<T = Record<string, unknown>>(
       ]);
       const isConfigError = !!payload.code && configErrorCodes.has(payload.code);
 
-      // Gateway / temporary service unavailable errors trigger offline fallback,
-      // but explicit D1 config/schema errors should be surfaced directly to the admin.
+      // Gateway unreachable (502/503/504 non-config) -> network/offline probe
       if (!isConfigError && (response.status === 502 || response.status === 503 || response.status === 504)) {
+        if (!path.startsWith('/api/health')) {
+          notifyNetworkFailure(response.status);
+        }
         return {
           ok: false,
           offline: true,
@@ -232,9 +281,12 @@ export async function apiFetch<T = Record<string, unknown>>(
           error: payload.error || 'Cloud service temporarily unreachable.',
         };
       }
+
+      // A 500 (or 4xx validation error) is a server/application error — NEVER treated as offline
       return {
         ok: false,
         offline: false,
+        serverError: response.status >= 500,
         status: response.status,
         error: payload.error || 'Request failed.',
       };
@@ -247,6 +299,9 @@ export async function apiFetch<T = Record<string, unknown>>(
       data: payload,
     };
   } catch {
+    if (!path.startsWith('/api/health')) {
+      notifyNetworkFailure(0);
+    }
     return {
       ok: false,
       offline: true,
@@ -268,13 +323,16 @@ export interface ApiHealthStatus {
   detail?: string;
 }
 
+/**
+ * Startup & connectivity probe: GET /api/health with cache: 'no-store' and strict 4s timeout.
+ */
 export async function getApiHealthStatus(): Promise<ApiHealthStatus> {
   const res = await apiFetch<{
     status?: string;
     error?: string;
     missingTables?: string[];
     missingColumns?: string[];
-  }>(`/api/health?_t=${Date.now()}`, { skipAuth: true, timeoutMs: 10000 });
+  }>(`/api/health?_t=${Date.now()}`, { skipAuth: true, timeoutMs: 4000 });
 
   if (res.noBackend) {
     return {
@@ -295,7 +353,7 @@ export async function getApiHealthStatus(): Promise<ApiHealthStatus> {
       ok: false,
       offline: false,
       status: 'degraded',
-      detail: res.error || 'Cloud database unavailable.',
+      detail: res.error || 'Cloud database reported server error.',
     };
   }
   if (res.data?.status !== 'ok') {

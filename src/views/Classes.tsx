@@ -86,6 +86,7 @@ export default function Classes() {
   const [editingStudentMarks, setEditingStudentMarks] = useState<Student | null>(null);
   const [isSeeding, setIsSeeding] = useState(false);
   const [assignToast, setAssignToast] = useState('');
+  const [pendingDeleteClassId, setPendingDeleteClassId] = useState<number | null>(null);
 
   const session = getCurrentSession();
   const isTeacher = session?.role === 'Teacher';
@@ -285,11 +286,16 @@ export default function Classes() {
     }
   };
 
-  const handleDeleteClass = async (id: number) => {
-    if (confirm(`Are you sure you want to delete this ${settings.systemMode === 'Tertiary' ? 'Program' : 'Class'}?`)) {
-      await db.classes.delete(id);
-      if (selectedClassId === id) setSelectedClassId(null);
-    }
+  const handleDeleteClass = (id: number) => {
+    setPendingDeleteClassId(id);
+  };
+
+  const confirmDeleteClass = async () => {
+    if (pendingDeleteClassId === null) return;
+    const id = pendingDeleteClassId;
+    setPendingDeleteClassId(null);
+    await db.classes.delete(id);
+    if (selectedClassId === id) setSelectedClassId(null);
   };
 
   return (
@@ -775,6 +781,35 @@ export default function Classes() {
           subjects={getSubjectsForClass(selectedClassObj!, settings.systemMode)}
           onClose={() => setEditingStudentMarks(null)}
         />
+      )}
+
+      {pendingDeleteClassId !== null && (
+        <div className="fixed inset-0 bg-black/50 z-[110] flex items-center justify-center p-4" onClick={() => setPendingDeleteClassId(null)}>
+          <div className="bg-white dark:bg-slate-900 border dark:border-cyan-900/40 rounded-xl shadow-xl w-full max-w-md p-5 space-y-4" onClick={(e) => e.stopPropagation()}>
+            <h4 className="font-bold text-gray-950 dark:text-white">
+              Delete {settings.systemMode === 'Tertiary' ? 'Program' : 'Class'}?
+            </h4>
+            <p className="text-sm text-gray-600 dark:text-slate-300">
+              Are you sure you want to delete this {settings.systemMode === 'Tertiary' ? 'Program' : 'Class'}?
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingDeleteClassId(null)}
+                className="px-4 py-2 border border-gray-300 dark:border-slate-700 rounded-lg text-sm font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void confirmDeleteClass()}
+                className="px-4 py-2 bg-rose-600 text-white rounded-lg text-sm font-bold cursor-pointer hover:bg-rose-700"
+              >
+                Delete
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

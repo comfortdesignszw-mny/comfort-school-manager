@@ -1,4 +1,6 @@
 import type { AssignmentAttachment, Student, FeeTransaction } from '../types';
+import { db } from '../db';
+import { resolveAttachmentDownloadUrl } from '../services/r2FileService';
 
 export const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024; // 4 MB safe local/offline limit
 
@@ -49,14 +51,41 @@ export function readFileAsAttachment(file: File): Promise<AssignmentAttachment> 
 }
 
 export function downloadAttachment(att: AssignmentAttachment) {
-  if (!att.dataUrl) return;
-  const safeName = att.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-  const a = document.createElement('a');
-  a.href = att.dataUrl;
-  a.download = safeName || 'attachment';
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
+  const safeName = (att.name || 'attachment').replace(/[^a-zA-Z0-9._-]/g, '_');
+  if (att.dataUrl) {
+    const a = document.createElement('a');
+    a.href = att.dataUrl;
+    a.download = safeName;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    return;
+  }
+  const remoteUrl = resolveAttachmentDownloadUrl(att);
+  if (remoteUrl) {
+    const a = document.createElement('a');
+    a.href = remoteUrl;
+    a.download = safeName;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    return;
+  }
+  if (att.pendingFileId) {
+    void db.fileOutbox.get(att.pendingFileId).then((item) => {
+      if (!item?.blob) return;
+      const objUrl = URL.createObjectURL(item.blob);
+      const a = document.createElement('a');
+      a.href = objUrl;
+      a.download = safeName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(objUrl), 2000);
+    });
+  }
 }
 
 export function calculateLetterGrade(percent: number): string {

@@ -42,6 +42,7 @@ import {
   startLiveAssignmentSync,
   syncAssignmentsDelta,
 } from '../services/assignmentSyncService';
+import { getR2FileUrl, queueOrUploadFile } from '../services/r2FileService';
 
 export default function Assignments() {
   const session = getCurrentSession();
@@ -143,6 +144,7 @@ export default function Assignments() {
   const [classNote, setClassNote] = useState('');
   const [noteSaved, setNoteSaved] = useState(false);
   const [publishToast, setPublishToast] = useState('');
+  const [deleteConfirmAssignment, setDeleteConfirmAssignment] = useState<Assignment | null>(null);
   const [gradingModeOverride, setGradingModeOverride] = useState<'auto' | 'standard' | 'units' | 'points'>('auto');
   const [syncStatus, setSyncStatus] = useState<{
     online: boolean;
@@ -163,7 +165,7 @@ export default function Assignments() {
     const stop = startLiveAssignmentSync({
       schoolId: activeSchoolId,
       classId: activeClassId,
-      intervalMs: 2500,
+      intervalMs: 20000,
       onSync: (res) => {
         setSyncStatus({
           online: res.online,
@@ -237,9 +239,26 @@ export default function Assignments() {
         continue;
       }
       try {
-        loaded.push(await readFileAsAttachment(file));
+        const uploaded = await queueOrUploadFile({
+          file,
+          schoolId: activeSchoolId,
+          entityType: 'assignment',
+          entityId: String(activeClassId || ''),
+        });
+        const inlinePreview = file.type.startsWith('image/') && file.size <= 350 * 1024
+          ? (await readFileAsAttachment(file)).dataUrl
+          : undefined;
+        loaded.push({
+          name: file.name,
+          type: file.type || 'application/octet-stream',
+          size: file.size,
+          dataUrl: inlinePreview,
+          r2Key: uploaded.r2Key,
+          url: uploaded.url,
+          pendingFileId: uploaded.pendingFileId,
+        });
       } catch (readErr) {
-        setUploadError(readErr instanceof Error ? readErr.message : 'Failed to read file.');
+        setUploadError(readErr instanceof Error ? readErr.message : 'Failed to prepare file.');
       }
     }
     setAttachments((prev) => [...prev, ...loaded]);
@@ -296,9 +315,15 @@ export default function Assignments() {
     setTimeout(() => setPublishToast(''), 5000);
   };
 
-  const handleDeleteAssignment = async (assignment: Assignment) => {
+  const handleDeleteAssignment = (assignment: Assignment) => {
     if (!assignment.id || !canWriteActiveClass) return;
-    if (!confirm(`Delete assignment "${assignment.title}" and all its submissions?`)) return;
+    setDeleteConfirmAssignment(assignment);
+  };
+
+  const confirmDeleteAssignment = async () => {
+    const assignment = deleteConfirmAssignment;
+    if (!assignment?.id || !canWriteActiveClass) return;
+    setDeleteConfirmAssignment(null);
     const syncIdToDelete = assignment.syncId;
     const classIdToDelete = assignment.classId;
     await db.transaction('rw', [db.assignments, db.assignmentSubmissions], async () => {
@@ -806,7 +831,15 @@ export default function Assignments() {
                                         <span className={isGraded ? 'text-emerald-700 dark:text-emerald-400 font-bold' : 'text-amber-700 dark:text-amber-300 font-bold'}>
                                           {isGraded ? 'Graded' : 'Submitted — Ready to Grade'}
                                         </span>
-                                        <span>&bull; {new Date(sub.submittedAt).toLocaleString()}</span>
+                                        <span>&bull; Device: {new Date(sub.deviceTime || sub.submittedAt).toLocaleString()}</span>
+                                        {sub.serverTime && (
+                                          <span>&bull; Server: {new Date(sub.serverTime).toLocaleString()}</span>
+                                        )}
+                                        {sub.isLateOffline && (
+                                          <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-black">
+                                            Late Offline Sync (Review Timestamps)
+                                          </span>
+                                        )}
                                         {sub.attachments.length > 0 && (
                                           <span className="inline-flex items-center gap-1 text-primary font-semibold">
                                             <Paperclip className="w-3 h-3" /> {sub.attachments.length} file(s)
@@ -1130,9 +1163,17 @@ export default function Assignments() {
                   <h3 className="text-lg sm:text-xl font-black text-[#111111] dark:text-white mt-0.5">
                     {gradingSubmission.studentName}
                   </h3>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    {subAssignment?.title || 'Assignment'} &bull; Submitted{' '}
-                    {new Date(gradingSubmission.submittedAt).toLocaleString()}
+                  <p className="text-xs text-slate-500 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <span>{subAssignment?.title || 'Assignment'}</span>
+                    <span>&bull; Device: {new Date(gradingSubmission.deviceTime || gradingSubmission.submittedAt).toLocaleString()}</span>
+                    {gradingSubmission.serverTime && (
+                      <span>&bull; Server: {new Date(gradingSubmission.serverTime).toLocaleString()}</span>
+                    )}
+                    {gradingSubmission.isLateOffline && (
+                      <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-black">
+                        Late Offline Sync
+                      </span>
+                    )}
                   </p>
                 </div>
                 <button
@@ -1173,9 +1214,9 @@ export default function Assignments() {
                           key={idx}
                           className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 overflow-hidden flex flex-col"
                         >
-                          {att.type?.startsWith('image/') && att.dataUrl && (
+                          {(att.dataUrl || att.r2Key) && att.type?.startsWith('image/') && (
                             <img
-                              src={att.dataUrl}
+                              src={att.dataUrl || (att.r2Key ? getR2FileUrl(att.r2Key) : '')}
                               alt={att.name}
                               className="w-full max-h-56 object-contain bg-slate-100 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-700"
                             />
@@ -1285,6 +1326,33 @@ export default function Assignments() {
           </div>
         );
       })()}
+
+      {deleteConfirmAssignment && (
+        <div className="fixed inset-0 bg-black/60 z-[80] flex items-center justify-center p-4" onClick={() => setDeleteConfirmAssignment(null)}>
+          <div className="bg-white dark:bg-slate-900 rounded-2xl shadow-2xl w-full max-w-md p-5 space-y-4 border border-slate-200 dark:border-slate-700" onClick={(e) => e.stopPropagation()}>
+            <h3 className="text-lg font-black text-[#111111] dark:text-white">Delete Assignment?</h3>
+            <p className="text-sm text-slate-600 dark:text-slate-300">
+              Delete <strong>{deleteConfirmAssignment.title}</strong> and all its submissions?
+            </p>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteConfirmAssignment(null)}
+                className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-sm font-bold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void confirmDeleteAssignment()}
+                className="px-4 py-2 rounded-xl bg-rose-600 text-white text-sm font-extrabold cursor-pointer hover:bg-rose-700"
+              >
+                Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

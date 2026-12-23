@@ -18,6 +18,7 @@ interface ServerAssignmentPayload {
   teacherId: string;
   teacherName: string;
   attachments: Assignment['attachments'];
+  version?: number;
   createdAt: string;
   updatedAt: string;
   deletedAt?: string;
@@ -34,6 +35,10 @@ interface ServerSubmissionPayload {
   answerText: string;
   attachments: AssignmentSubmission['attachments'];
   submittedAt: string;
+  deviceTime?: string;
+  serverTime?: string;
+  isLateOffline?: boolean;
+  version?: number;
   score?: number;
   maxScore?: number;
   grade?: string;
@@ -135,10 +140,6 @@ function writeCursor(kind: 'asg' | 'sub', scope: string, value: string): void {
   }
 }
 
-/**
- * Push a newly created/updated assignment directly to D1 (fast path),
- * or enqueue it for retry when offline.
- */
 export async function pushAssignmentToCloud(assignment: Assignment): Promise<boolean> {
   const syncId = assignment.syncId || generateSyncId('asg');
   const payload = {
@@ -166,10 +167,22 @@ export async function pushAssignmentToCloud(assignment: Assignment): Promise<boo
       return true;
     }
     if (res.offline || res.status === 401) {
-      await enqueueSyncAction('upsert_assignment', payload, assignment.schoolId);
+      await enqueueSyncAction('upsert_assignment', payload, assignment.schoolId, {
+        entity: 'assignments',
+        recordId: syncId,
+        operation: 'upsert',
+        baseVersion: assignment.version,
+        dependencyOrder: 60,
+      });
     }
   } else {
-    await enqueueSyncAction('upsert_assignment', payload, assignment.schoolId);
+    await enqueueSyncAction('upsert_assignment', payload, assignment.schoolId, {
+      entity: 'assignments',
+      recordId: syncId,
+      operation: 'upsert',
+      baseVersion: assignment.version,
+      dependencyOrder: 60,
+    });
   }
 
   broadcastAssignmentEvent({ type: 'assignment_published', classId: assignment.classId, assignmentSyncId: syncId });
@@ -186,24 +199,31 @@ export async function pushDeleteAssignmentToCloud(syncId: string, classId: numbe
       return true;
     }
     if (res.offline || res.status === 401) {
-      await enqueueSyncAction('delete_assignment', { syncId }, schoolId);
+      await enqueueSyncAction('delete_assignment', { syncId }, schoolId, {
+        entity: 'assignments',
+        recordId: syncId,
+        operation: 'delete',
+        dependencyOrder: 62,
+      });
     }
   } else {
-    await enqueueSyncAction('delete_assignment', { syncId }, schoolId);
+    await enqueueSyncAction('delete_assignment', { syncId }, schoolId, {
+      entity: 'assignments',
+      recordId: syncId,
+      operation: 'delete',
+      dependencyOrder: 62,
+    });
   }
   broadcastAssignmentEvent({ type: 'assignment_deleted', classId, assignmentSyncId: syncId });
   return false;
 }
 
-/**
- * Push a private student answer submission directly to D1 (fast path),
- * or queue for offline sync.
- */
 export async function pushSubmissionToCloud(
   submission: AssignmentSubmission,
   assignmentSyncId: string
 ): Promise<boolean> {
   const syncId = submission.syncId || generateSyncId('sub');
+  const deviceTime = submission.deviceTime || submission.submittedAt || new Date().toISOString();
   const payload = {
     syncId,
     assignmentSyncId,
@@ -214,6 +234,7 @@ export async function pushSubmissionToCloud(
     attachments: submission.attachments,
     maxScore: submission.maxScore,
     submittedAt: submission.submittedAt,
+    deviceTime,
   };
 
   if (await ensureCloudSession()) {
@@ -232,10 +253,22 @@ export async function pushSubmissionToCloud(
       return true;
     }
     if (res.offline || res.status === 401) {
-      await enqueueSyncAction('submit_assignment_answer', payload, submission.schoolId);
+      await enqueueSyncAction('submit_assignment_answer', payload, submission.schoolId, {
+        entity: 'assignmentSubmissions',
+        recordId: syncId,
+        operation: 'upsert',
+        baseVersion: submission.version,
+        dependencyOrder: 70,
+      });
     }
   } else {
-    await enqueueSyncAction('submit_assignment_answer', payload, submission.schoolId);
+    await enqueueSyncAction('submit_assignment_answer', payload, submission.schoolId, {
+      entity: 'assignmentSubmissions',
+      recordId: syncId,
+      operation: 'upsert',
+      baseVersion: submission.version,
+      dependencyOrder: 70,
+    });
   }
 
   broadcastAssignmentEvent({
@@ -247,9 +280,6 @@ export async function pushSubmissionToCloud(
   return false;
 }
 
-/**
- * Push a teacher grade directly to D1 (fast path), or queue for offline sync.
- */
 export async function pushGradeToCloud(params: {
   syncId: string;
   classId: number;
@@ -261,14 +291,19 @@ export async function pushGradeToCloud(params: {
   gradedBy: string;
   gradedAt: string;
   schoolId?: string;
+  baseVersion?: number;
 }): Promise<boolean> {
   const payload = {
     syncId: params.syncId,
+    classId: params.classId,
+    assignmentSyncId: params.assignmentSyncId,
+    studentId: params.studentId,
     score: params.score,
     maxScore: params.maxScore,
     feedback: params.feedback,
     gradedBy: params.gradedBy,
     gradedAt: params.gradedAt,
+    baseVersion: params.baseVersion,
   };
 
   if (await ensureCloudSession()) {
@@ -286,11 +321,23 @@ export async function pushGradeToCloud(params: {
       });
       return true;
     }
-    if (res.offline || res.status === 401) {
-      await enqueueSyncAction('grade_assignment_submission', payload, params.schoolId);
+    if (res.offline || res.status === 401 || res.status === 409) {
+      await enqueueSyncAction('grade_assignment_submission', payload, params.schoolId, {
+        entity: 'assignmentSubmissions',
+        recordId: params.syncId,
+        operation: 'upsert',
+        baseVersion: params.baseVersion,
+        dependencyOrder: 75,
+      });
     }
   } else {
-    await enqueueSyncAction('grade_assignment_submission', payload, params.schoolId);
+    await enqueueSyncAction('grade_assignment_submission', payload, params.schoolId, {
+      entity: 'assignmentSubmissions',
+      recordId: params.syncId,
+      operation: 'upsert',
+      baseVersion: params.baseVersion,
+      dependencyOrder: 75,
+    });
   }
 
   broadcastAssignmentEvent({
@@ -330,6 +377,8 @@ async function mergeAssignmentsFromServer(items: ServerAssignmentPayload[]): Pro
       teacherId: item.teacherId,
       teacherName: item.teacherName,
       attachments: item.attachments || [],
+      version: item.version ?? existing?.version ?? 1,
+      syncStatus: 'Synced',
       createdAt: item.createdAt,
       updatedAt: item.updatedAt,
     };
@@ -349,7 +398,6 @@ async function mergeSubmissionsFromServer(
   let changed = 0;
   let unmatched = 0;
   for (const item of items) {
-    // Resolve local assignment numeric id by syncId
     const assignment = await db.assignments.where('syncId').equals(item.assignmentSyncId).first();
     const existingBySync = await db.assignmentSubmissions.where('syncId').equals(item.syncId).first();
     const existing =
@@ -387,6 +435,11 @@ async function mergeSubmissionsFromServer(
       answerText: item.answerText,
       attachments: item.attachments || [],
       submittedAt: item.submittedAt,
+      deviceTime: item.deviceTime || existing?.deviceTime,
+      serverTime: item.serverTime || item.updatedAt,
+      isLateOffline: item.isLateOffline ?? existing?.isLateOffline,
+      version: item.version ?? existing?.version ?? 1,
+      syncStatus: 'Synced',
       score: item.score,
       maxScore: item.maxScore,
       grade: item.grade,
@@ -402,7 +455,6 @@ async function mergeSubmissionsFromServer(
       await db.assignmentSubmissions.add(record);
     }
 
-    // Propagate graded percentage directly into student's marks map
     if (item.score !== undefined && assignment.subject) {
       const student = await db.students.get(item.studentId);
       if (student?.id) {
@@ -430,11 +482,6 @@ async function mergeSubmissionsFromServer(
 
 const ASSIGNMENT_PUSH_ROLES = new Set(['PlatformOwner', 'TenantAdmin', 'HeadTeacher', 'Teacher']);
 
-/**
- * Safely backfill any pre-existing local assignments & submissions (including legacy rows
- * created before cloud sync hooks existed) that are completely absent from D1.
- * Never overwrites existing cloud records.
- */
 export async function backfillLocalAssignmentsAndSubmissions(
   schoolId: string,
   knownServerAsgIds?: Set<string>,
@@ -466,7 +513,6 @@ export async function backfillLocalAssignmentsAndSubmissions(
     (a) => !a.schoolId || a.schoolId === schoolId
   );
 
-  // Map local numeric assignment.id -> syncId so submissions always reference the right server assignment
   const asgSyncByLocalId = new Map<number, string>();
 
   for (const a of localAssignments) {
@@ -510,7 +556,6 @@ export async function backfillLocalAssignmentsAndSubmissions(
     const myNameLower = (session.fullName || '').trim().toLowerCase();
 
     for (const s of localSubs) {
-      // Students may only backfill their own submission
       if (session.role === 'Student') {
         const matchesUser =
           (s.studentUserId && s.studentUserId === session.userId) ||
@@ -543,6 +588,7 @@ export async function backfillLocalAssignmentsAndSubmissions(
             attachments: s.attachments || [],
             maxScore: s.maxScore,
             submittedAt: s.submittedAt,
+            deviceTime: s.deviceTime || s.submittedAt,
           },
           timeoutMs: 10000,
         });
@@ -551,7 +597,6 @@ export async function backfillLocalAssignmentsAndSubmissions(
           serverSubIds.add(finalId);
           pushed += 1;
 
-          // If this legacy submission was already graded locally, preserve the grade in D1 too
           if (canWriteAssignments && s.score !== undefined) {
             await apiFetch(`/api/assignment-submissions/${encodeURIComponent(finalId)}/grade`, {
               method: 'PATCH',
@@ -573,11 +618,6 @@ export async function backfillLocalAssignmentsAndSubmissions(
   return pushed;
 }
 
-/**
- * Fast delta sync pull — fetches ONLY assignments & submissions updated since last cursor.
- * Uses a unified school-scoped cursor (except Parents, who stay scoped to their linked studentId).
- * Never reports online: true when either API endpoint returns an error.
- */
 export async function syncAssignmentsDelta(options: {
   schoolId: string;
   classId?: number | null;
@@ -617,7 +657,6 @@ export async function syncAssignmentsDelta(options: {
   const session = getCurrentSession();
   const isParent = session?.role === 'Parent';
   const isRestricted = session?.role === 'Student' || isParent;
-  // Unified cursor by school so switching classes or devices never skips rows
   const scope = isParent && options.studentId
     ? `${options.schoolId}_parent_${options.studentId}`
     : `${options.schoolId}`;
@@ -645,7 +684,7 @@ export async function syncAssignmentsDelta(options: {
     ),
   ]);
 
-  if (asgRes.status === 401 || subRes.status === 401) {
+  if (asgRes.authFailure || subRes.authFailure) {
     return { online: false, offline: false, updatedCount: 0, syncedAt, authRequired: true };
   }
 
@@ -668,7 +707,6 @@ export async function syncAssignmentsDelta(options: {
   let serverAsgIds: Set<string> | undefined;
   let serverSubIds: Set<string> | undefined;
 
-  // Always merge assignments FIRST so submissions can resolve their local parent assignment.id
   if (asgRes.data) {
     const serverAssignments = asgRes.data.assignments || [];
     serverAsgIds = new Set(serverAssignments.map((a) => a.syncId));
@@ -681,23 +719,21 @@ export async function syncAssignmentsDelta(options: {
     serverSubIds = new Set(serverSubmissions.map((s) => s.syncId));
     const merged = await mergeSubmissionsFromServer(serverSubmissions);
     updatedCount += merged.changed;
-    // Only advance the submission cursor if every submission matched a local parent assignment
     if (subRes.data.serverTime && merged.unmatched === 0) {
       writeCursor('sub', scope, subRes.data.serverTime);
     }
   }
 
-  // On full sync, reconcile ALL devices against authoritative D1 while preserving queued unsynced items.
   if (options.forceFull && serverAsgIds && serverSubIds) {
     const queued = await db.syncQueue.toArray();
     const pendingAsgSyncIds = new Set(
       queued
-        .filter((q) => q.type === 'upsert_assignment' && typeof q.payload?.syncId === 'string')
+        .filter((q) => (q.type === 'upsert_assignment' || q.entity === 'assignments') && typeof q.payload?.syncId === 'string')
         .map((q) => String(q.payload.syncId))
     );
     const pendingSubSyncIds = new Set(
       queued
-        .filter((q) => q.type === 'submit_assignment_answer' && typeof q.payload?.syncId === 'string')
+        .filter((q) => (q.type === 'submit_assignment_answer' || q.entity === 'assignmentSubmissions') && typeof q.payload?.syncId === 'string')
         .map((q) => String(q.payload.syncId))
     );
 
@@ -748,7 +784,7 @@ export async function syncAssignmentsDelta(options: {
 }
 
 /**
- * Subscribe to live assignment sync: instant BroadcastChannel + fast 2.5s delta polling while visible.
+ * Subscribe to live assignment sync: BroadcastChannel + 20s visible-only polling + instant focus/online return sync.
  */
 export function startLiveAssignmentSync(options: {
   schoolId: string;
@@ -790,7 +826,7 @@ export function startLiveAssignmentSync(options: {
     if (typeof document === 'undefined' || document.visibilityState === 'visible') {
       void runPull(false);
     }
-  }, options.intervalMs ?? 2500);
+  }, options.intervalMs ?? 20000);
 
   const handleFocus = () => void runPull(false);
   const handleOnline = () => void runPull(true);
