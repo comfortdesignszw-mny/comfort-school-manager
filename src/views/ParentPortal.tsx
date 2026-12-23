@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { db, getCurrentSession, getSettings } from '../db';
+import { db, getCurrentSession } from '../db';
+import { useCloudSettings } from '../hooks/useCloudSettings';
 import {
   Users,
   FileText,
@@ -27,7 +28,7 @@ export default function ParentPortal() {
   const session = getCurrentSession();
   const activeSchoolId = session?.schoolId || 'comfort-academy';
   const schoolRecord = useLiveQuery(() => db.schools.get(activeSchoolId), [activeSchoolId]);
-  const settings = getSettings(activeSchoolId);
+  const settings = useCloudSettings(activeSchoolId);
   const currency = schoolRecord?.currency || settings.currency || 'USD';
   const standardFee = schoolRecord?.standardFeeAmount ?? settings.standardFeeAmount ?? 450;
 

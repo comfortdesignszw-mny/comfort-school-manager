@@ -8,6 +8,7 @@ import Papa from 'papaparse';
 import { db } from '../db';
 import Tooltip from '../components/Tooltip';
 import { apiFetch, canCallCloudApi } from '../services/apiClient';
+import { flushPendingCloudMutations, subscribeCloudDataUpdated } from '../services/cloudSyncService';
 import UserManagement from './UserManagement';
 
 interface SettingsProps {
@@ -127,6 +128,14 @@ export default function Settings({ onSignOut }: SettingsProps) {
     saveSettings(settings);
   }, [settings, isLimitedUser]);
 
+  useEffect(() => {
+    return subscribeCloudDataUpdated((detail) => {
+      if (detail?.settingsUpdated && detail.schoolId.toLowerCase() === activeSchoolId.toLowerCase()) {
+        setSettings(getSettings(activeSchoolId));
+      }
+    });
+  }, [activeSchoolId]);
+
   const handleSaveStudentProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!session?.userId) return;
@@ -157,7 +166,7 @@ export default function Settings({ onSignOut }: SettingsProps) {
     setSchoolSaving(true);
     setSchoolSaveStatus('');
     try {
-      saveSettings({ ...settings, schoolId: activeSchoolId });
+      saveSettings({ ...settings, schoolId: activeSchoolId, setupCompleted: true });
       const existingSchool = await db.schools.get(activeSchoolId);
       if (existingSchool) {
         await db.schools.update(activeSchoolId, {
@@ -198,6 +207,7 @@ export default function Settings({ onSignOut }: SettingsProps) {
             logo: settings.schoolLogo,
           },
         });
+        await flushPendingCloudMutations();
       }
       localStorage.setItem(`school_setup_done_${activeSchoolId}`, 'true');
       window.dispatchEvent(new CustomEvent('comfort:school-setup-done', { detail: { schoolId: activeSchoolId } }));

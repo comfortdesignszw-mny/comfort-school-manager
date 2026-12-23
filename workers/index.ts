@@ -1174,9 +1174,18 @@ async function computeSchoolSyncVersion(db: D1Database, schoolId: string): Promi
          SELECT MAX(updated_at) AS u FROM assignments WHERE LOWER(school_id) = LOWER(?)
          UNION ALL
          SELECT MAX(updated_at) AS u FROM assignment_submissions WHERE LOWER(school_id) = LOWER(?)
+         UNION ALL
+         SELECT MAX(updated_at) AS u FROM schools WHERE LOWER(id) = LOWER(?)
+         UNION ALL
+         SELECT MAX(updated_at) AS u FROM user_school_memberships WHERE LOWER(school_id) = LOWER(?)
+         UNION ALL
+         SELECT MAX(u.updated_at) AS u
+         FROM users u
+         INNER JOIN user_school_memberships m ON m.user_id = u.id
+         WHERE LOWER(m.school_id) = LOWER(?)
        )`
     )
-    .bind(schoolId, schoolId, schoolId)
+    .bind(schoolId, schoolId, schoolId, schoolId, schoolId, schoolId)
     .first<{ version: string | null }>();
   return row?.version || "0";
 }
@@ -2712,9 +2721,9 @@ export default {
                 return;
               }
 
-              // Keep SSE open for ~24s (20 x 1.2s) then cleanly close so EventSource reconnects automatically
-              for (let i = 0; i < 20 && !closed && !signal.aborted; i++) {
-                await new Promise((resolve) => setTimeout(resolve, 1200));
+              // Keep SSE open for ~24s (32 x 750ms) then cleanly close so EventSource reconnects automatically
+              for (let i = 0; i < 32 && !closed && !signal.aborted; i++) {
+                await new Promise((resolve) => setTimeout(resolve, 750));
                 if (closed || signal.aborted) break;
 
                 const currentVersion = await computeSchoolSyncVersion(env.DB, schoolId);
@@ -2727,7 +2736,7 @@ export default {
                   ) {
                     break;
                   }
-                } else if (i % 5 === 4) {
+                } else if (i % 8 === 7) {
                   if (!safeEnqueue(": keepalive\n\n")) break;
                 }
               }

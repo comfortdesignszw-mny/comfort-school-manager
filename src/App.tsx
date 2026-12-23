@@ -44,6 +44,7 @@ import {
   pullCloudTruth,
   runWithoutCloudSyncEcho,
   startCloudRealtimeStream,
+  subscribeCloudDataUpdated,
 } from './services/cloudSyncService';
 
 const STUDENT_ALLOWED_VIEWS = new Set<ViewType>([
@@ -255,7 +256,48 @@ export default function App() {
     installCloudSyncHooks();
     registerOnlineSyncHandler(async (forceFull) => {
       const current = getCurrentSession();
-      if (!current) return;
+      if (!current) {
+        const health = await getApiHealthStatus();
+        if (cancelled) return;
+        setSyncStatusPatch({
+          state: health.offline ? 'offline' : 'online',
+          source: health.offline ? 'local' : 'cloud',
+          lastError: health.offline || health.ok ? null : health.detail || 'Cloud database needs attention.',
+        });
+        return;
+      }
+
+      if (current.authMode === 'online' && !canCallCloudApi()) {
+        const restored = await restoreOnlineSession();
+        if (cancelled) return;
+        if (restored.status === 'authenticated') {
+          localStorage.setItem('skip_demo_seed', 'true');
+          if (restored.user) {
+            await cacheUserFromServer({
+              ...restored.user,
+              role: restored.user.role as UserSession['role'],
+            });
+          }
+          setCloudSessionReady(true);
+          const pulled = await pullCloudTruth({
+            schoolId: restored.user?.schoolId || current.schoolId,
+            forceFull: true,
+          });
+          if (!cancelled) applyPullResultToStatus(pulled);
+        } else if (restored.status === 'unauthenticated') {
+          setCloudSessionReady(false);
+          setSyncStatusPatch({
+            state: 'offline',
+            source: 'local',
+            authRequired: true,
+            lastError: 'Session expired — sign in again to resume real-time sync.',
+          });
+        } else {
+          setSyncStatusPatch({ state: 'offline', source: 'local', lastError: null });
+        }
+        return;
+      }
+
       const result = forceFull
         ? await pullCloudTruth({ schoolId: current.schoolId, forceFull: true })
         : await checkCloudVersionAndPull(current.schoolId);
@@ -392,7 +434,13 @@ export default function App() {
   useEffect(() => {
     const onSetupDone = () => setSetupDoneVersion((v) => v + 1);
     window.addEventListener('comfort:school-setup-done', onSetupDone);
-    return () => window.removeEventListener('comfort:school-setup-done', onSetupDone);
+    const unsubCloud = subscribeCloudDataUpdated(() => {
+      setSetupDoneVersion((v) => v + 1);
+    });
+    return () => {
+      window.removeEventListener('comfort:school-setup-done', onSetupDone);
+      unsubCloud();
+    };
   }, []);
 
   if (!session) {
@@ -575,6 +623,10 @@ export default function App() {
                 </>
               ) : (
                 <>
+                  <span className="relative flex h-2 w-2">
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                    <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500" />
+                  </span>
                   <Cloud className="w-3.5 h-3.5" />
                   <span>Cloud Live</span>
                 </>

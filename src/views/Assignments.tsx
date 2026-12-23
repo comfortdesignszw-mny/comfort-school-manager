@@ -20,7 +20,8 @@ import {
   Wifi,
   WifiOff,
 } from 'lucide-react';
-import { db, getCurrentSession, getSettings } from '../db';
+import { db, getCurrentSession } from '../db';
+import { useCloudSettings } from '../hooks/useCloudSettings';
 import type { Assignment, AssignmentAttachment, AssignmentSubmission } from '../types';
 import {
   validateAttachmentFile,
@@ -45,7 +46,7 @@ import {
 export default function Assignments() {
   const session = getCurrentSession();
   const activeSchoolId = session?.schoolId || 'comfort-academy';
-  const settings = getSettings(activeSchoolId);
+  const settings = useCloudSettings(activeSchoolId);
   const role = session?.role;
   const isTeacher = role === 'Teacher';
   const isAdmin = !!role && ['TenantAdmin', 'HeadTeacher', 'PlatformOwner'].includes(role);

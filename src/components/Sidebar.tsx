@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import {
   LayoutDashboard,
   Users,
@@ -17,9 +17,9 @@ import {
   LogOut,
   FileText,
 } from 'lucide-react';
-import { getSettings, getCurrentSession } from '../db';
+import { getCurrentSession } from '../db';
 import { PWAInstallButton } from './PWAInstallButton';
-import type { AppSettings } from '../types';
+import { useCloudSettings } from '../hooks/useCloudSettings';
 
 export type ViewType =
   | 'dashboard'
@@ -58,16 +58,8 @@ export default function Sidebar({
 }: SidebarProps) {
   const session = getCurrentSession();
   const activeSchoolId = session?.schoolId || 'comfort-academy';
-  const [settings, setSettings] = useState<AppSettings>(() => getSettings(activeSchoolId));
+  const settings = useCloudSettings(activeSchoolId);
   const [fontSizeClass, setFontSizeClass] = useState<string>(() => localStorage.getItem('app_font_size') || 'text-base');
-
-  useEffect(() => {
-    setSettings(getSettings(activeSchoolId));
-    const interval = setInterval(() => {
-      setSettings(getSettings(activeSchoolId));
-    }, 2000);
-    return () => clearInterval(interval);
-  }, [activeSchoolId]);
 
   const changeFontSize = (size: string) => {
     setFontSizeClass(size);

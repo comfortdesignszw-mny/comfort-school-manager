@@ -14,7 +14,8 @@ import {
   Workflow,
   MapPin,
 } from 'lucide-react';
-import { getCurrentSession, getSettings } from '../db';
+import { getCurrentSession } from '../db';
+import { useCloudSettings } from '../hooks/useCloudSettings';
 import LegalModal, { type LegalDocType } from '../components/LegalModal';
 
 interface SchoolWebsiteProps {
@@ -32,7 +33,8 @@ export default function SchoolWebsite({
 }: SchoolWebsiteProps) {
   const [activeLegalDoc, setActiveLegalDoc] = useState<LegalDocType | null>(null);
   const session = isLandingPage ? null : getCurrentSession();
-  const currentSchoolSettings = session ? getSettings(session.schoolId || 'comfort-academy') : null;
+  const liveSchoolSettings = useCloudSettings(session?.schoolId || 'comfort-academy');
+  const currentSchoolSettings = session ? liveSchoolSettings : null;
 
   const handleAction = (mode: 'signin' | 'register') => {
     if (onNavigateToAuth) {

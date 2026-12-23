@@ -436,9 +436,13 @@ export function startAutoSync(): () => void {
     try {
       const wasOffline = currentState.state === 'offline';
       const result = await syncPendingQueue();
-      if (!result.offline && onOnlineSyncTick) {
-        // On startup, reconnect after offline, or explicit refresh, pull full cloud truth
-        await onOnlineSyncTick(forceFull || wasOffline);
+      if (!result.offline) {
+        if (onOnlineSyncTick) {
+          // On startup, reconnect after offline, or explicit refresh, pull full cloud truth
+          await onOnlineSyncTick(forceFull || wasOffline);
+        } else if (!currentState.authRequired) {
+          emit({ state: 'online', source: 'cloud', lastError: null });
+        }
       }
     } finally {
       tickRunning = false;
@@ -449,7 +453,7 @@ export function startAutoSync(): () => void {
     void runSyncCycle(true);
   };
   const handleOffline = () => {
-    emit({ state: 'offline', source: 'local' });
+    emit({ state: 'offline', source: 'local', lastError: null });
   };
   const handleVisibility = () => {
     if (document.visibilityState === 'visible') {

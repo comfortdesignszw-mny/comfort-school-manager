@@ -1,7 +1,7 @@
 import { db, autoLinkStudentAccounts, getCurrentSession, applyTheme } from '../db';
 import type { School, UserAccount } from '../types';
 import { apiFetch, canCallCloudApi, getApiHealthStatus } from './apiClient';
-import { enqueueSyncAction, refreshPendingCount } from './syncService';
+import { enqueueSyncAction, refreshPendingCount, setSyncStatusPatch } from './syncService';
 import { syncAssignmentsDelta } from './assignmentSyncService';
 
 export type SyncedTableName =
@@ -155,6 +155,13 @@ export async function flushPendingCloudMutations(): Promise<{ pushed: number; of
     }
     const tables = new Set(batch.map((b) => b.table));
     tables.forEach((t) => broadcastChange(t, schoolId));
+    setSyncStatusPatch({
+      state: 'online',
+      source: 'cloud',
+      authRequired: false,
+      lastError: null,
+      lastSyncedAt: res.data?.serverTime || new Date().toISOString(),
+    });
     // Flush any remaining items if >200 accumulated
     if (pendingMutations.length > 0) {
       void flushPendingCloudMutations();
@@ -164,7 +171,19 @@ export async function flushPendingCloudMutations(): Promise<{ pushed: number; of
 
   if (res.offline) {
     await enqueueSyncAction('sync_batch', { schoolId, mutations: batch }, schoolId);
+    setSyncStatusPatch({ state: 'offline', source: 'local', lastError: null });
     return { pushed: 0, offline: true };
+  }
+
+  if (res.status === 401) {
+    setSyncStatusPatch({
+      state: 'offline',
+      source: 'local',
+      authRequired: true,
+      lastError: 'Session expired — sign in again to resume real-time sync.',
+    });
+  } else if (res.error) {
+    setSyncStatusPatch({ lastError: res.error });
   }
 
   return { pushed: 0, offline: false };
@@ -312,6 +331,7 @@ async function pullSchoolsAndUsersFromCloud(schoolId: string): Promise<number> {
         if (res.ok && Array.isArray(res.data?.users)) {
           isApplyingCloudPull = true;
           try {
+            const serverUserIds = new Set(res.data.users.map((u) => u.id));
             for (const u of res.data.users) {
               const existing = await db.users.get(u.id);
               await db.users.put({
@@ -324,6 +344,20 @@ async function pullSchoolsAndUsersFromCloud(schoolId: string): Promise<number> {
                 assignedClassIds: existing?.assignedClassIds,
               });
               updated += 1;
+            }
+            if (session.role !== 'PlatformOwner') {
+              const localUsers = await db.users.toArray();
+              const staleUserIds = localUsers
+                .filter(
+                  (u) =>
+                    (!u.schoolId || u.schoolId.toLowerCase() === schoolId.toLowerCase()) &&
+                    !serverUserIds.has(u.id)
+                )
+                .map((u) => u.id);
+              if (staleUserIds.length > 0) {
+                await db.users.bulkDelete(staleUserIds);
+                updated += staleUserIds.length;
+              }
             }
           } finally {
             isApplyingCloudPull = false;
@@ -594,7 +628,7 @@ export async function pullCloudTruth(options?: {
         schoolId,
         forceFull,
       }),
-      forceFull ? pullSchoolsAndUsersFromCloud(schoolId) : Promise.resolve(0),
+      pullSchoolsAndUsersFromCloud(schoolId),
     ]);
 
     if (pullRes.status === 401 || assignmentsRes.authRequired) {
@@ -623,6 +657,7 @@ export async function pullCloudTruth(options?: {
     }
 
     let updatedCount = metaUpdated + assignmentsRes.updatedCount;
+    let settingsUpdated = false;
     const dirtyKeys = await getDirtyRecordKeys();
     const records = pullRes.data.records || [];
     const serverKeys = new Set<string>(records.map((r) => `${r.table}:${r.recordId}`));
@@ -641,9 +676,16 @@ export async function pullCloudTruth(options?: {
                 `school_settings_${targetId}`,
                 JSON.stringify({ ...rec.data, schoolId: targetId })
               );
+              if (rec.data.setupCompleted === true) {
+                localStorage.setItem(`school_setup_done_${targetId}`, 'true');
+                if (typeof window !== 'undefined') {
+                  window.dispatchEvent(new CustomEvent('comfort:school-setup-done', { detail: { schoolId: targetId } }));
+                }
+              }
               if (typeof rec.data.themeColor === 'string') {
                 applyTheme(rec.data.themeColor);
               }
+              settingsUpdated = true;
               updatedCount += 1;
             }
             continue;
@@ -699,13 +741,26 @@ export async function pullCloudTruth(options?: {
       }
     }
 
-    if (updatedCount > 0) {
+    if (updatedCount > 0 || settingsUpdated) {
       broadcastChange('all', schoolId);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('comfort:cloud-data-updated', {
+            detail: {
+              schoolId,
+              updatedCount,
+              settingsUpdated,
+              syncedAt: lastOnlineTruthAt || syncedAt,
+            },
+          })
+        );
+      }
     }
 
     await refreshPendingCount();
     return {
       online: true,
+      offline: false,
       updatedCount,
       syncedAt: lastOnlineTruthAt || syncedAt,
       fullRefresh: forceFull,
@@ -859,4 +914,28 @@ export function subscribeCloudSyncEvents(cb: (evt: { table: string; schoolId: st
   };
   ch.addEventListener('message', handler);
   return () => ch.removeEventListener('message', handler);
+}
+
+/**
+ * Subscribe to live cloud pull updates inside any React view (settings, branding, setup state).
+ */
+export function subscribeCloudDataUpdated(
+  cb: (detail: { schoolId: string; updatedCount: number; settingsUpdated?: boolean; syncedAt: string }) => void
+): () => void {
+  if (typeof window === 'undefined') return () => {};
+  const handler = (evt: Event) => {
+    const custom = evt as CustomEvent<{
+      schoolId: string;
+      updatedCount: number;
+      settingsUpdated?: boolean;
+      syncedAt: string;
+    }>;
+    if (custom?.detail) cb(custom.detail);
+  };
+  window.addEventListener('comfort:cloud-data-updated', handler);
+  window.addEventListener('comfort:settings-updated', handler as EventListener);
+  return () => {
+    window.removeEventListener('comfort:cloud-data-updated', handler);
+    window.removeEventListener('comfort:settings-updated', handler as EventListener);
+  };
 }

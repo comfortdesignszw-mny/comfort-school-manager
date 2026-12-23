@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { db, autoLinkStudentAccounts, getCurrentSession, getSettings } from '../db';
+import { db, autoLinkStudentAccounts, getCurrentSession } from '../db';
 import {
   GraduationCap,
   Award,
@@ -33,11 +33,13 @@ import {
   startLiveAssignmentSync,
 } from '../services/assignmentSyncService';
 import { pullCloudTruth } from '../services/cloudSyncService';
+import { useCloudSettings } from '../hooks/useCloudSettings';
+import { subscribeSyncStatus } from '../services/syncService';
 
 export default function StudentPortal() {
   const session = getCurrentSession();
   const activeSchoolId = session?.schoolId || 'comfort-academy';
-  const settings = getSettings(activeSchoolId);
+  const settings = useCloudSettings(activeSchoolId);
 
   const student = useLiveQuery(async () => {
     if (!session) return null;
@@ -176,6 +178,28 @@ export default function StudentPortal() {
       cancelled = true;
     };
   }, [activeSchoolId, session?.userId]);
+
+  useEffect(() => {
+    return subscribeSyncStatus((globalSync) => {
+      if (globalSync.state === 'offline' && !globalSync.lastError && !globalSync.authRequired) {
+        setSyncStatus((prev) => ({
+          ...prev,
+          online: false,
+          syncing: false,
+          error: undefined,
+        }));
+      } else if (globalSync.state === 'online' && !globalSync.lastError) {
+        setSyncStatus((prev) => ({
+          ...prev,
+          online: true,
+          syncing: false,
+          lastSyncedAt: globalSync.lastSyncedAt || prev.lastSyncedAt,
+          error: undefined,
+          authRequired: false,
+        }));
+      }
+    });
+  }, []);
 
   useEffect(() => {
     if (!activeSchoolId) return;
@@ -355,8 +379,20 @@ export default function StudentPortal() {
             {studentClass?.assignedTeacherName ? ` • Teacher: ${studentClass.assignedTeacherName}` : ''}
           </p>
         </div>
-        <div className="text-xs font-bold bg-white/15 px-3.5 py-2 rounded-xl text-emerald-50">
-          {assignments.length} Assignment{assignments.length === 1 ? '' : 's'} &bull; {mySubmissions.length} Submitted
+        <div className="flex flex-wrap items-center gap-2">
+          <span
+            className={`inline-flex items-center gap-1.5 text-xs font-bold px-3 py-1.5 rounded-xl ${
+              syncStatus.online
+                ? 'bg-emerald-950/35 text-emerald-100 border border-white/20'
+                : 'bg-amber-500/25 text-amber-100 border border-amber-300/30'
+            }`}
+          >
+            {syncStatus.online ? <Wifi className="w-3.5 h-3.5" /> : <WifiOff className="w-3.5 h-3.5" />}
+            {syncStatus.syncing ? 'Syncing...' : syncStatus.online ? 'D1 Live' : 'Local Cache'}
+          </span>
+          <div className="text-xs font-bold bg-white/15 px-3.5 py-2 rounded-xl text-emerald-50">
+            {assignments.length} Assignment{assignments.length === 1 ? '' : 's'} &bull; {mySubmissions.length} Submitted
+          </div>
         </div>
       </div>
 
