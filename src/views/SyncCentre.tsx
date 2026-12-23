@@ -254,7 +254,7 @@ export default function SyncCentre() {
             Sync Centre &amp; Offline Outbox
           </h2>
           <p className="text-sm text-slate-600 dark:text-slate-400">
-            Track pending offline actions, R2 file uploads, failed retries, and version conflicts.
+            Track pending offline actions, compressed D1 file uploads, failed retries, and version conflicts.
           </p>
         </div>
 
@@ -299,7 +299,7 @@ export default function SyncCentre() {
               {isOffline
                 ? 'Offline Mode (Local Device Outbox Active)'
                 : syncStatus.state === 'syncing'
-                  ? 'Syncing with Cloudflare D1 & R2...'
+                  ? 'Syncing with Cloudflare D1...'
                   : 'Connected to Cloud D1'}
             </p>
             <p className="text-xs text-slate-600 dark:text-slate-400">
@@ -478,7 +478,7 @@ export default function SyncCentre() {
             { id: 'Failed', label: `Failed (${queueItems.filter((q) => q.status === 'Failed').length})` },
             { id: 'Conflict', label: `Conflicts (${queueItems.filter((q) => q.status === 'Conflict').length})` },
             { id: 'Synced', label: `Synced (${queueItems.filter((q) => q.status === 'Synced').length})` },
-            { id: 'files', label: `R2 File Queue (${fileItems.length})` },
+            { id: 'files', label: `D1 File Queue (${fileItems.length})` },
           ] as Array<{ id: TabFilter; label: string }>
         ).map((t) => (
           <button
@@ -496,7 +496,7 @@ export default function SyncCentre() {
         ))}
       </div>
 
-      {/* Outbox List or R2 File Queue */}
+      {/* Outbox List or D1 File Queue */}
       {tab === 'files' ? (
         <div className="card overflow-hidden">
           {fileItems.length === 0 ? (
@@ -521,7 +521,7 @@ export default function SyncCentre() {
                       </p>
                       {f.r2Key && (
                         <p className="text-[11px] font-mono text-emerald-700 dark:text-emerald-400 truncate">
-                          R2 Ref: {f.r2Key}
+                          D1 File Ref: {f.r2Key}
                         </p>
                       )}
                       {f.lastError && (

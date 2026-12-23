@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { getSettings, saveSettings, getCurrentSession, setCurrentSession, wipeOtherSchoolsLocalData } from '../db';
 import { backupData, restoreData } from '../utils/backup';
+import { compressImageToDataUrl } from '../utils/imageCompression';
 import { Download, Upload, Lock, Unlock, ShieldCheck, FilePlus, AlertTriangle, RotateCcw, Trash2, X, UserCircle, Save, CheckCircle2, Clock, Banknote, Camera, Users, Link2, Monitor, WifiOff, KeyRound, LogOut } from 'lucide-react';
 import type { ActiveSessionInfo, AppSettings } from '../types';
 import Papa from 'papaparse';
@@ -1127,12 +1128,11 @@ export default function Settings({ onSignOut }: SettingsProps) {
                 type="file"
                 accept="image/*"
                 className="hidden"
-                onChange={(e) => {
+                onChange={async (e) => {
                   const file = e.target.files?.[0];
                   if (file) {
-                    const reader = new FileReader();
-                    reader.onloadend = () => setProfilePhoto(String(reader.result || ''));
-                    reader.readAsDataURL(file);
+                    const dataUrl = await compressImageToDataUrl(file, { maxDimension: 512, targetMaxBytes: 90 * 1024 });
+                    setProfilePhoto(dataUrl);
                   }
                 }}
               />
@@ -1235,12 +1235,11 @@ export default function Settings({ onSignOut }: SettingsProps) {
                 <input 
                   type="file" 
                   accept="image/*"
-                  onChange={(e) => {
+                  onChange={async (e) => {
                     const file = e.target.files?.[0];
                     if (file) {
-                      const reader = new FileReader();
-                      reader.onloadend = () => handleChange('schoolLogo', reader.result as string);
-                      reader.readAsDataURL(file);
+                      const dataUrl = await compressImageToDataUrl(file, { maxDimension: 512, targetMaxBytes: 90 * 1024 });
+                      handleChange('schoolLogo', dataUrl);
                     }
                   }}
                   className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"

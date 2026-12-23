@@ -63,6 +63,7 @@ CREATE TABLE file_assets (
   uploaded_by TEXT NOT NULL,
   entity_type TEXT,
   entity_id TEXT,
+  content_base64 TEXT,
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 PRAGMA foreign_keys = ON;

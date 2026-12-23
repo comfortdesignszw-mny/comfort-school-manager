@@ -1,6 +1,7 @@
 import type { AssignmentAttachment, Student, FeeTransaction } from '../types';
 import { db } from '../db';
 import { resolveAttachmentDownloadUrl } from '../services/r2FileService';
+import { compressImageFile } from './imageCompression';
 
 export const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024; // 4 MB safe local/offline limit
 
@@ -34,19 +35,27 @@ export function validateAttachmentFile(file: File): string | null {
   return null;
 }
 
-export function readFileAsAttachment(file: File): Promise<AssignmentAttachment> {
+export async function readFileAsAttachment(file: File): Promise<AssignmentAttachment> {
+  const prepared = file.type.startsWith('image/')
+    ? await compressImageFile(file, {
+        maxDimension: 1280,
+        targetMaxBytes: 240 * 1024,
+        initialQuality: 0.7,
+      })
+    : file;
+
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => {
       resolve({
-        name: file.name,
-        type: file.type || 'application/octet-stream',
-        size: file.size,
+        name: prepared.name,
+        type: prepared.type || 'application/octet-stream',
+        size: prepared.size,
         dataUrl: String(reader.result || ''),
       });
     };
-    reader.onerror = () => reject(new Error(`Could not read "${file.name}".`));
-    reader.readAsDataURL(file);
+    reader.onerror = () => reject(new Error(`Could not read "${prepared.name}".`));
+    reader.readAsDataURL(prepared);
   });
 }
 

@@ -17,9 +17,3 @@ run_worker_first = ["/api/*"]
 binding = "DB"
 database_name = "comfort-school-manager"
 database_id = "b6b59774-df28-4f8d-af9c-4a4da67b88f7"
-
-[[r2_buckets]]
-binding = "FILES_BUCKET"
-bucket_name = "comfort-school-files"
-
-

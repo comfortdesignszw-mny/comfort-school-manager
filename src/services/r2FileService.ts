@@ -1,6 +1,7 @@
 import { db, getCurrentSession, getLowDataMode } from '../db';
 import type { FileOutboxItem } from '../types';
 import { canCallCloudApi, getOnlineToken, resolveApiUrl } from './apiClient';
+import { compressImageFile, D1_MAX_FILE_BYTES } from '../utils/imageCompression';
 
 function arrayBufferToBase64(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
@@ -25,8 +26,8 @@ export interface UploadedFileRef {
 }
 
 /**
- * Queue a file in IndexedDB (`db.fileOutbox`) and immediately upload to R2 if online.
- * Never embeds huge raw blobs into D1 when R2 is available; offline files sync cleanly on reconnect.
+ * Compress images to WebP (or JPEG fallback), queue in IndexedDB (`db.fileOutbox`),
+ * and immediately upload to Cloudflare D1 (`file_assets`) when online.
  */
 export async function queueOrUploadFile(params: {
   file: File;
@@ -43,6 +44,21 @@ export async function queueOrUploadFile(params: {
   const resolvedRecordId = params.entityId || params.linkedRecordId || 'pending';
   const id = `fob-${typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
 
+  // Compress images/photos to compact WebP (JPEG fallback) to save space in D1
+  const preparedFile = params.file.type.startsWith('image/')
+    ? await compressImageFile(params.file, {
+        maxDimension: 1280,
+        targetMaxBytes: 280 * 1024,
+        initialQuality: 0.72,
+      })
+    : params.file;
+
+  if (preparedFile.size > D1_MAX_FILE_BYTES) {
+    throw new Error(
+      `"${params.file.name}" is larger than 750 KB${params.file.type.startsWith('image/') ? ' even after compression' : ''}. Please choose a smaller file.`
+    );
+  }
+
   const item: FileOutboxItem = {
     id,
     schoolId,
@@ -50,10 +66,10 @@ export async function queueOrUploadFile(params: {
     entityType: resolvedEntityType,
     entityRecordId: resolvedRecordId,
     entityId: resolvedRecordId,
-    fileName: params.file.name || 'attachment.bin',
-    mimeType: params.file.type || 'application/octet-stream',
-    sizeBytes: params.file.size,
-    blob: params.file,
+    fileName: preparedFile.name || 'attachment.bin',
+    mimeType: preparedFile.type || 'application/octet-stream',
+    sizeBytes: preparedFile.size,
+    blob: preparedFile,
     status: 'Pending',
     attempts: 0,
     createdAt: new Date().toISOString(),

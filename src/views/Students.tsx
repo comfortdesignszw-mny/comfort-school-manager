@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db, autoLinkStudentAccounts, getCurrentSession, getSettings } from '../db';
+import { compressImageToDataUrl } from '../utils/imageCompression';
 import {
   Search,
   Plus,
@@ -1179,14 +1180,11 @@ function StudentModal({
     setNewClassFee('');
   };
 
-  const handlePhotoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) {
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        setProfilePhoto(reader.result as string);
-      };
-      reader.readAsDataURL(file);
+      const dataUrl = await compressImageToDataUrl(file, { maxDimension: 512, targetMaxBytes: 90 * 1024 });
+      setProfilePhoto(dataUrl);
     }
   };
 

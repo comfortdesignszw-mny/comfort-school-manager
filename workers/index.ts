@@ -3,7 +3,6 @@ import { GoogleGenAI } from "@google/genai";
 interface Env {
   ASSETS: Fetcher;
   DB: D1Database;
-  FILES_BUCKET?: R2Bucket;
   GEMINI_API_KEY?: string;
 }
 
@@ -395,6 +394,9 @@ const REQUIRED_COLUMNS: Record<string, Array<{ name: string; ddl: string }>> = {
     { name: "version", ddl: "INTEGER NOT NULL DEFAULT 1" },
     { name: "device_time", ddl: "TEXT" },
     { name: "server_time", ddl: "TEXT" },
+  ],
+  file_assets: [
+    { name: "content_base64", ddl: "TEXT" },
   ],
 };
 
@@ -817,6 +819,7 @@ async function ensureCoreSchema(db: D1Database): Promise<void> {
       uploaded_by TEXT NOT NULL,
       entity_type TEXT,
       entity_id TEXT,
+      content_base64 TEXT,
       created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     )`),
     db.prepare(`CREATE TABLE IF NOT EXISTS payment_approvals (
@@ -893,6 +896,7 @@ async function ensureCoreSchema(db: D1Database): Promise<void> {
           uploaded_by TEXT NOT NULL,
           entity_type TEXT,
           entity_id TEXT,
+          content_base64 TEXT,
           created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
         )`
       ).run();
@@ -4195,14 +4199,11 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
       }
 
       // -------------------------------------------------------------
-      // R2 FILE STORAGE (Assignments & Payment Proof Attachments)
+      // D1 FILE STORAGE (Compressed WebP Images & Small Documents)
       // -------------------------------------------------------------
       if (url.pathname === "/api/files/upload" && request.method === "POST") {
         const session = await getAuthenticatedSession(request, env);
         if (!session) return noStoreJson({ error: "Unauthorized" }, 401);
-        if (!env.FILES_BUCKET) {
-          return noStoreJson({ error: "R2 file storage bucket is not configured." }, 503);
-        }
 
         const schoolId = resolveSchoolIdForSession(session, url.searchParams.get("schoolId"));
         if (!schoolId) return noStoreJson({ error: "Missing active school." }, 400);
@@ -4243,48 +4244,39 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           entityId = String(body.entityId || "").slice(0, 120);
 
           const rawBase64 = body.base64.includes(",") ? body.base64.split(",")[1] : body.base64;
-          const binaryStr = atob(rawBase64);
-          bytes = new Uint8Array(binaryStr.length);
-          for (let i = 0; i < binaryStr.length; i++) {
-            bytes[i] = binaryStr.charCodeAt(i);
-          }
+          bytes = base64ToBytes(rawBase64);
         }
 
         if (!bytes || bytes.byteLength === 0) {
-          return noStoreJson({ error: "Empty file cannot be stored." }, 400);
+          return noStoreJson({ error: "Empty or invalid file cannot be stored." }, 400);
         }
-        if (bytes.byteLength > 10 * 1024 * 1024) {
-          return noStoreJson({ error: "File exceeds 10 MB limit." }, 413);
+        // D1 row-safe limit (750 KB binary ~= 1 MB base64)
+        if (bytes.byteLength > 750 * 1024) {
+          return noStoreJson(
+            { error: "File exceeds the 750 KB D1 storage limit. Please upload a smaller file or compressed photo." },
+            413
+          );
         }
 
         const safeFileName = fileName.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 80);
         const fileId = `file-${crypto.randomUUID()}`;
-        const r2Key = `${schoolId}/${entityType}/${fileId}-${safeFileName}`;
+        const storageKey = `${schoolId}/${entityType}/${fileId}-${safeFileName}`;
+        const contentBase64 = bytesToBase64(bytes);
         const ts = nowIso();
-
-        await env.FILES_BUCKET.put(r2Key, bytes, {
-          httpMetadata: { contentType: mimeType },
-          customMetadata: {
-            schoolId,
-            uploadedBy: session.user_id,
-            entityType,
-            entityId,
-          },
-        });
 
         await env.DB.batch([
           env.DB.prepare(
-            `INSERT INTO file_assets (id, school_id, r2_key, file_name, mime_type, size_bytes, uploaded_by, entity_type, entity_id, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-          ).bind(fileId, schoolId, r2Key, safeFileName, mimeType, bytes.byteLength, session.user_id, entityType, entityId || null, ts),
+            `INSERT INTO file_assets (id, school_id, r2_key, file_name, mime_type, size_bytes, uploaded_by, entity_type, entity_id, content_base64, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ).bind(fileId, schoolId, storageKey, safeFileName, mimeType, bytes.byteLength, session.user_id, entityType, entityId || null, contentBase64, ts),
           writeAuditStmt(env.DB, {
             schoolId,
             actorId: session.user_id,
             actorName: session.full_name,
-            action: "FILE_UPLOADED_R2",
+            action: "FILE_UPLOADED_D1",
             entityType,
             entityId: fileId,
-            details: `Uploaded file "${safeFileName}" (${bytes.byteLength} bytes) to R2.`,
+            details: `Stored compressed file "${safeFileName}" (${bytes.byteLength} bytes, ${mimeType}) in D1.`,
             request,
             time: ts,
           }),
@@ -4294,11 +4286,11 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           {
             ok: true,
             id: fileId,
-            r2Key,
+            r2Key: storageKey,
             fileName: safeFileName,
             mimeType,
             sizeBytes: bytes.byteLength,
-            url: `/api/files/${encodeURIComponent(r2Key)}`,
+            url: `/api/files/${encodeURIComponent(storageKey)}`,
           },
           201
         );
@@ -4307,18 +4299,15 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
       if (url.pathname.startsWith("/api/files/") && request.method === "GET") {
         const session = await getAuthenticatedSession(request, env);
         if (!session) return noStoreJson({ error: "Unauthorized" }, 401);
-        if (!env.FILES_BUCKET) {
-          return noStoreJson({ error: "R2 file storage bucket is not configured." }, 503);
-        }
 
-        const r2Key = decodeURIComponent(url.pathname.slice("/api/files/".length));
-        if (!r2Key) return noStoreJson({ error: "Missing file key." }, 400);
+        const storageKey = decodeURIComponent(url.pathname.slice("/api/files/".length));
+        if (!storageKey) return noStoreJson({ error: "Missing file key." }, 400);
 
         const asset = await env.DB.prepare(
-          `SELECT id, school_id, r2_key, file_name, mime_type, uploaded_by, entity_type, entity_id
+          `SELECT id, school_id, r2_key, file_name, mime_type, uploaded_by, entity_type, entity_id, content_base64
            FROM file_assets WHERE r2_key = ? LIMIT 1`
         )
-          .bind(r2Key)
+          .bind(storageKey)
           .first<{
             id: string;
             school_id: string;
@@ -4328,6 +4317,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
             uploaded_by: string;
             entity_type: string | null;
             entity_id: string | null;
+            content_base64: string | null;
           }>();
 
         if (!asset) {
@@ -4368,14 +4358,20 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           }
         }
 
-        const obj = await env.FILES_BUCKET.get(r2Key);
-        if (!obj) return noStoreJson({ error: "File object missing from R2." }, 404);
+        if (!asset.content_base64) {
+          return noStoreJson({ error: "File content not found in D1 storage." }, 404);
+        }
+
+        const bytes = base64ToBytes(asset.content_base64);
+        if (!bytes) {
+          return noStoreJson({ error: "Stored file data could not be decoded." }, 500);
+        }
 
         const headers = new Headers();
         headers.set("Content-Type", asset.mime_type || "application/octet-stream");
         headers.set("Content-Disposition", `inline; filename="${asset.file_name}"`);
         headers.set("Cache-Control", "private, max-age=3600");
-        return new Response(obj.body, { status: 200, headers });
+        return new Response(bytes, { status: 200, headers });
       }
 
       // -------------------------------------------------------------
