@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db, getCurrentSession, wipeOtherSchoolsLocalData } from '../db';
 import type { School, SchoolStatus, UserAccount } from '../types';
@@ -15,13 +15,17 @@ import {
   ArrowDownCircle,
   AlertTriangle,
   Trash2,
+  RefreshCw,
+  Database,
+  WifiOff,
 } from 'lucide-react';
 import { apiFetch, canCallCloudApi, ensureCloudSession } from '../services/apiClient';
 import { subscribeCloudDataUpdated } from '../services/cloudSyncService';
 import { cacheSchoolFromServer, cacheUserFromServer, getSyncStatus, subscribeSyncStatus, type SyncStatusState } from '../services/syncService';
-import { countUnifiedStudents } from '../utils/studentStats';
 
 interface PlatformStatsPayload {
+  serverTime?: string;
+  verifiedSource?: string;
   totals: {
     schools: number;
     pendingSchools: number;
@@ -31,6 +35,7 @@ interface PlatformStatsPayload {
     staff: number;
     users: number;
     feesCollected: number;
+    pendingProofs: number;
   };
   bySchool: Record<
     string,
@@ -40,6 +45,7 @@ interface PlatformStatsPayload {
       staff: number;
       users: number;
       feesCollected: number;
+      pendingProofs: number;
     }
   >;
 }
@@ -51,12 +57,10 @@ export default function SuperAdminPortal() {
 
   const schools = useLiveQuery(() => db.schools.toArray()) || [];
   const allUsers = useLiveQuery(() => db.users.toArray()) || [];
-  const allStudents = useLiveQuery(() => db.students.toArray()) || [];
-  const allClasses = useLiveQuery(() => db.classes.toArray()) || [];
-  const allStaff = useLiveQuery(() => db.staff.toArray()) || [];
-  const allFees = useLiveQuery(() => db.fees.toArray()) || [];
 
   const [platformStats, setPlatformStats] = useState<PlatformStatsPayload | null>(null);
+  const [statsLoading, setStatsLoading] = useState(false);
+  const [statsError, setStatsError] = useState<string | null>(null);
   const [filter, setFilter] = useState<'All' | 'Pending' | 'Approved' | 'Suspended'>('All');
   const [notice, setNotice] = useState<{ type: 'info' | 'error' | 'success'; text: string } | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -68,52 +72,65 @@ export default function SuperAdminPortal() {
   useEffect(() => subscribeSyncStatus(setSyncStatus), []);
   const isOfflineBlocked = syncStatus.state === 'offline' || !!syncStatus.noBackend || !canCallCloudApi();
 
+  const refreshPlatformFromD1 = useCallback(async () => {
+    if (!isPlatformOwner) return;
+    setStatsLoading(true);
+    try {
+      const ready = await ensureCloudSession();
+      if (!ready) {
+        setPlatformStats(null);
+        setStatsError('Connect online to load verified D1 statistics.');
+        return;
+      }
+      const [schoolsRes, usersRes, statsRes] = await Promise.all([
+        apiFetch<{ schools: School[] }>('/api/schools', { timeoutMs: 8000 }),
+        apiFetch<{
+          users: Array<{
+            id: string;
+            schoolId?: string;
+            username: string;
+            fullName: string;
+            role: UserAccount['role'];
+            mustChangePin?: boolean;
+            email?: string;
+            phone?: string;
+          }>;
+        }>('/api/users', { timeoutMs: 8000 }),
+        apiFetch<PlatformStatsPayload>('/api/platform/stats', { timeoutMs: 8000 }),
+      ]);
+
+      if (schoolsRes.ok && schoolsRes.data?.schools) {
+        for (const s of schoolsRes.data.schools) {
+          await cacheSchoolFromServer(s);
+        }
+      }
+      if (usersRes.ok && usersRes.data?.users) {
+        for (const u of usersRes.data.users) {
+          await cacheUserFromServer(u);
+        }
+      }
+      if (
+        statsRes.ok &&
+        statsRes.data?.totals &&
+        statsRes.data.verifiedSource === 'cloudflare-d1'
+      ) {
+        setPlatformStats(statsRes.data);
+        setStatsError(null);
+      } else {
+        setPlatformStats(null);
+        setStatsError(
+          statsRes.offline
+            ? 'Connect online to load verified D1 statistics.'
+            : statsRes.error || 'Could not verify statistics from Cloudflare D1.'
+        );
+      }
+    } finally {
+      setStatsLoading(false);
+    }
+  }, [isPlatformOwner]);
+
   useEffect(() => {
     if (!isPlatformOwner) return;
-    let cancelled = false;
-    let fetching = false;
-
-    const refreshPlatformFromD1 = async () => {
-      if (fetching || cancelled) return;
-      if (!(await ensureCloudSession())) return;
-      fetching = true;
-      try {
-        const [schoolsRes, usersRes, statsRes] = await Promise.all([
-          apiFetch<{ schools: School[] }>('/api/schools', { timeoutMs: 8000 }),
-          apiFetch<{
-            users: Array<{
-              id: string;
-              schoolId?: string;
-              username: string;
-              fullName: string;
-              role: UserAccount['role'];
-              mustChangePin?: boolean;
-              email?: string;
-              phone?: string;
-            }>;
-          }>('/api/users', { timeoutMs: 8000 }),
-          apiFetch<PlatformStatsPayload>('/api/platform/stats', { timeoutMs: 8000 }),
-        ]);
-
-        if (cancelled) return;
-        if (schoolsRes.ok && schoolsRes.data?.schools) {
-          for (const s of schoolsRes.data.schools) {
-            await cacheSchoolFromServer(s);
-          }
-        }
-        if (usersRes.ok && usersRes.data?.users) {
-          for (const u of usersRes.data.users) {
-            await cacheUserFromServer(u);
-          }
-        }
-        if (statsRes.ok && statsRes.data?.totals) {
-          setPlatformStats(statsRes.data);
-        }
-      } finally {
-        fetching = false;
-      }
-    };
-
     void refreshPlatformFromD1();
     const timer = setInterval(() => {
       if (typeof document === 'undefined' || document.visibilityState === 'visible') {
@@ -125,11 +142,10 @@ export default function SuperAdminPortal() {
     });
 
     return () => {
-      cancelled = true;
       clearInterval(timer);
       unsubCloud();
     };
-  }, [isPlatformOwner]);
+  }, [isPlatformOwner, refreshPlatformFromD1]);
 
   if (!isPlatformOwner) {
     return (
@@ -241,75 +257,123 @@ export default function SuperAdminPortal() {
     (u) => u.role === 'TenantAdmin' || u.role === 'PlatformOwner' || u.role === 'HeadTeacher'
   );
 
-  const localTotalFees = allFees
-    .filter((f) => (f.status === 'Paid' || f.status === 'Partial') && f.reversalStatus !== 'Reversed')
-    .reduce((sum, f) => sum + (f.amount || 0), 0);
-
-  const displayTotals = {
-    schools: platformStats?.totals.schools ?? schools.length,
-    pendingSchools: platformStats?.totals.pendingSchools ?? schools.filter((s) => s.status === 'Pending').length,
-    students: platformStats?.totals.students ?? countUnifiedStudents(allStudents, allUsers),
-    classes: platformStats?.totals.classes ?? allClasses.length,
-    staff: platformStats?.totals.staff ?? allStaff.length,
-    users: platformStats?.totals.users ?? allUsers.length,
-    feesCollected: platformStats?.totals.feesCollected ?? localTotalFees,
-  };
+  const hasVerifiedStats =
+    !!platformStats && platformStats.verifiedSource === 'cloudflare-d1';
+  const verifiedTotals = hasVerifiedStats ? platformStats.totals : null;
 
   return (
     <div className="space-y-6 pb-12">
       {/* Header */}
       <div className="bg-gradient-to-r from-slate-900 to-indigo-950 text-white p-6 rounded-2xl shadow-xl flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4">
         <div>
-          <span className="bg-cyan-500/20 text-cyan-300 text-xs px-2.5 py-1 rounded-full font-bold uppercase tracking-wider inline-flex items-center gap-1.5 mb-2">
-            <ShieldCheck className="w-4 h-4" /> Platform Super Admin ({session?.fullName || session?.username})
-          </span>
+          <div className="flex flex-wrap items-center gap-2 mb-2">
+            <span className="bg-cyan-500/20 text-cyan-300 text-xs px-2.5 py-1 rounded-full font-bold uppercase tracking-wider inline-flex items-center gap-1.5">
+              <ShieldCheck className="w-4 h-4" /> Platform Super Admin ({session?.fullName || session?.username})
+            </span>
+            {hasVerifiedStats ? (
+              <span className="bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 text-[11px] px-2.5 py-1 rounded-full font-bold inline-flex items-center gap-1.5">
+                <Database className="w-3.5 h-3.5" />
+                Verified from D1
+                {platformStats.serverTime
+                  ? ` • ${new Date(platformStats.serverTime).toLocaleTimeString()}`
+                  : ''}
+              </span>
+            ) : (
+              <span className="bg-amber-500/20 text-amber-200 border border-amber-400/30 text-[11px] px-2.5 py-1 rounded-full font-bold inline-flex items-center gap-1.5">
+                <WifiOff className="w-3.5 h-3.5" />
+                D1 Stats Unverified
+              </span>
+            )}
+          </div>
           <h1 className="text-2xl font-black">Multi-School Tenant Management</h1>
           <p className="text-sm text-slate-300 mt-1">
-            Live metrics from real registered schools. Approve new tenants and control who holds Super Admin privileges.
+            All dashboard figures come exclusively from verified live Cloudflare D1 queries—no unverified local estimates.
           </p>
         </div>
-        <div className="flex flex-wrap gap-2 bg-white/10 p-1 rounded-xl">
-          {(['All', 'Pending', 'Approved', 'Suspended'] as const).map((tab) => (
-            <button
-              key={tab}
-              onClick={() => setFilter(tab)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                filter === tab ? 'bg-cyan-500 text-white shadow' : 'text-slate-300 hover:bg-white/10'
-              }`}
-            >
-              {tab} ({schools.filter((s) => tab === 'All' || s.status === tab).length})
-            </button>
-          ))}
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={statsLoading}
+            onClick={() => void refreshPlatformFromD1()}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-bold cursor-pointer disabled:opacity-60"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${statsLoading ? 'animate-spin' : ''}`} />
+            {statsLoading ? 'Refreshing...' : 'Refresh D1 Stats'}
+          </button>
+          <div className="flex flex-wrap gap-1.5 bg-white/10 p-1 rounded-xl">
+            {(['All', 'Pending', 'Approved', 'Suspended'] as const).map((tab) => (
+              <button
+                key={tab}
+                onClick={() => setFilter(tab)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                  filter === tab ? 'bg-cyan-500 text-white shadow' : 'text-slate-300 hover:bg-white/10'
+                }`}
+              >
+                {tab} ({schools.filter((s) => tab === 'All' || s.status === tab).length})
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
-      {/* Platform-wide real stats */}
+      {(!hasVerifiedStats || statsError) && (
+        <div className="px-4 py-3 rounded-2xl border border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-950/30 flex flex-wrap items-center justify-between gap-3 text-xs font-bold text-amber-900 dark:text-amber-200">
+          <div className="flex items-center gap-2">
+            <WifiOff className="w-4 h-4 shrink-0 text-amber-700 dark:text-amber-400" />
+            <span>{statsError || 'Connect online to load verified D1 statistics.'}</span>
+          </div>
+          <button
+            type="button"
+            disabled={statsLoading}
+            onClick={() => void refreshPlatformFromD1()}
+            className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold cursor-pointer disabled:opacity-60"
+          >
+            Retry D1 Query
+          </button>
+        </div>
+      )}
+
+      {/* Platform-wide verified D1 stats ONLY */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-xs">
           <div className="flex items-center gap-2 text-primary mb-1">
             <Building2 className="w-5 h-5" />
             <span className="text-xs font-bold uppercase text-slate-500">Registered Schools</span>
           </div>
-          <span className="text-3xl font-black text-[#111111] dark:text-white">{displayTotals.schools}</span>
+          <span className="text-3xl font-black text-[#111111] dark:text-white">
+            {verifiedTotals ? verifiedTotals.schools : '—'}
+          </span>
           <span className="block text-xs text-amber-600 dark:text-amber-400 font-bold mt-1">
-            {displayTotals.pendingSchools} awaiting approval
+            {verifiedTotals
+              ? `${verifiedTotals.approvedSchools} approved • ${verifiedTotals.pendingSchools} pending`
+              : 'Waiting for D1 verification'}
           </span>
         </div>
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-xs">
           <div className="flex items-center gap-2 text-emerald-600 mb-1">
             <GraduationCap className="w-5 h-5" />
-            <span className="text-xs font-bold uppercase text-slate-500">Total Students</span>
+            <span className="text-xs font-bold uppercase text-slate-500">Verified Students</span>
           </div>
-          <span className="text-3xl font-black text-[#111111] dark:text-white">{displayTotals.students}</span>
-          <span className="block text-xs text-slate-500 font-medium mt-1">Across {displayTotals.classes} classes</span>
+          <span className="text-3xl font-black text-[#111111] dark:text-white">
+            {verifiedTotals ? verifiedTotals.students : '—'}
+          </span>
+          <span className="block text-xs text-slate-500 font-medium mt-1">
+            {verifiedTotals ? `Across ${verifiedTotals.classes} classes` : 'Waiting for D1 verification'}
+          </span>
         </div>
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-xs">
           <div className="flex items-center gap-2 text-indigo-600 mb-1">
             <Users className="w-5 h-5" />
-            <span className="text-xs font-bold uppercase text-slate-500">Total Accounts</span>
+            <span className="text-xs font-bold uppercase text-slate-500">Staff &amp; Accounts</span>
           </div>
-          <span className="text-3xl font-black text-[#111111] dark:text-white">{displayTotals.users}</span>
-          <span className="block text-xs text-slate-500 font-medium mt-1">{displayTotals.staff} staff records</span>
+          <span className="text-3xl font-black text-[#111111] dark:text-white">
+            {verifiedTotals ? verifiedTotals.staff : '—'}
+          </span>
+          <span className="block text-xs text-slate-500 font-medium mt-1">
+            {verifiedTotals
+              ? `Deduplicated staff • ${verifiedTotals.users} total accounts`
+              : 'Waiting for D1 verification'}
+          </span>
         </div>
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-xs">
           <div className="flex items-center gap-2 text-teal-600 mb-1">
@@ -317,9 +381,15 @@ export default function SuperAdminPortal() {
             <span className="text-xs font-bold uppercase text-slate-500">Fees Collected</span>
           </div>
           <span className="text-3xl font-black text-[#111111] dark:text-white">
-            ${displayTotals.feesCollected.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+            {verifiedTotals
+              ? `$${verifiedTotals.feesCollected.toLocaleString(undefined, { minimumFractionDigits: 2 })}`
+              : '—'}
           </span>
-          <span className="block text-xs text-slate-500 font-medium mt-1">Live D1 ledger total</span>
+          <span className="block text-xs font-medium mt-1 text-slate-500">
+            {verifiedTotals
+              ? `${verifiedTotals.pendingProofs} pending proof${verifiedTotals.pendingProofs === 1 ? '' : 's'} to verify`
+              : 'Waiting for D1 verification'}
+          </span>
         </div>
       </div>
 
@@ -354,16 +424,10 @@ export default function SuperAdminPortal() {
           </div>
         ) : (
           filteredSchools.map((school) => {
-            const d1Stats = platformStats?.bySchool?.[school.id];
-            const schoolStudentsCount = d1Stats?.students ?? allStudents.filter((st) => (st.schoolId || '') === school.id).length;
-            const schoolClassesCount = d1Stats?.classes ?? allClasses.filter((cl) => (cl.schoolId || '') === school.id).length;
+            const d1Stats = hasVerifiedStats
+              ? platformStats.bySchool?.[school.id.toLowerCase()]
+              : undefined;
             const schoolUsers = allUsers.filter((u) => (u.schoolId || '') === school.id);
-            const schoolUsersCount = d1Stats?.users ?? schoolUsers.length;
-            const schoolFeesPaid =
-              d1Stats?.feesCollected ??
-              allFees
-                .filter((f) => (f.schoolId || '') === school.id && (f.status === 'Paid' || f.status === 'Partial') && f.reversalStatus !== 'Reversed')
-                .reduce((sum, f) => sum + (f.amount || 0), 0);
             const primaryAdmin = schoolUsers.find((u) => u.role === 'PlatformOwner' || u.role === 'TenantAdmin');
 
             return (
@@ -397,18 +461,22 @@ export default function SuperAdminPortal() {
                   <p className="text-xs font-mono text-slate-500">{school.id}</p>
                   {school.motto && <p className="text-xs text-gray-500 italic mt-0.5">"{school.motto}"</p>}
 
-                  {/* Real Per-School Stats */}
-                  <div className="grid grid-cols-3 gap-2 mt-4">
+                  {/* Verified Per-School D1 Stats Only */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mt-4">
                     <div className="p-2 rounded-xl bg-slate-50 dark:bg-slate-800 text-center">
-                      <span className="text-base font-black text-primary block">{schoolStudentsCount}</span>
+                      <span className="text-base font-black text-primary block">{d1Stats ? d1Stats.students : '—'}</span>
                       <span className="text-[10px] font-bold uppercase text-slate-500">Students</span>
                     </div>
                     <div className="p-2 rounded-xl bg-slate-50 dark:bg-slate-800 text-center">
-                      <span className="text-base font-black text-emerald-600 block">{schoolClassesCount}</span>
+                      <span className="text-base font-black text-emerald-600 block">{d1Stats ? d1Stats.classes : '—'}</span>
                       <span className="text-[10px] font-bold uppercase text-slate-500">Classes</span>
                     </div>
                     <div className="p-2 rounded-xl bg-slate-50 dark:bg-slate-800 text-center">
-                      <span className="text-base font-black text-indigo-600 block">{schoolUsersCount}</span>
+                      <span className="text-base font-black text-indigo-600 block">{d1Stats ? d1Stats.staff : '—'}</span>
+                      <span className="text-[10px] font-bold uppercase text-slate-500">Staff</span>
+                    </div>
+                    <div className="p-2 rounded-xl bg-slate-50 dark:bg-slate-800 text-center">
+                      <span className="text-base font-black text-slate-700 dark:text-slate-200 block">{d1Stats ? d1Stats.users : '—'}</span>
                       <span className="text-[10px] font-bold uppercase text-slate-500">Users</span>
                     </div>
                   </div>
@@ -420,7 +488,16 @@ export default function SuperAdminPortal() {
                       🏫 Level: <strong className="text-gray-800 dark:text-gray-200">{school.level}</strong> ({school.ownership})
                     </p>
                     <p>
-                      💰 Fees Collected: <strong className="text-emerald-700 dark:text-emerald-400">{school.currency} {schoolFeesPaid.toFixed(2)}</strong>
+                      💰 Fees Collected:{' '}
+                      <strong className="text-emerald-700 dark:text-emerald-400">
+                        {d1Stats ? `${school.currency} ${d1Stats.feesCollected.toFixed(2)}` : '—'}
+                      </strong>
+                    </p>
+                    <p>
+                      🧾 Pending Fee Proofs:{' '}
+                      <strong className={d1Stats && d1Stats.pendingProofs > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-gray-800 dark:text-gray-200'}>
+                        {d1Stats ? d1Stats.pendingProofs : '—'}
+                      </strong>
                     </p>
                     {primaryAdmin && (
                       <p>

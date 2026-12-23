@@ -19,7 +19,8 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { useEffect } from 'react';
-import { getCurrentSession } from '../db';
+import { useLiveQuery } from 'dexie-react-hooks';
+import { db, getCurrentSession } from '../db';
 import { PWAInstallButton } from './PWAInstallButton';
 import { useCloudSettings } from '../hooks/useCloudSettings';
 import { getSyncStatus, subscribeSyncStatus } from '../services/syncService';
@@ -87,6 +88,19 @@ export default function Sidebar({
   const isParent = role === 'Parent';
   const isTeacher = role === 'Teacher';
   const isBursar = role === 'Bursar';
+  const canVerifyFees =
+    isBursar || isPlatformOwner || role === 'TenantAdmin' || role === 'HeadTeacher';
+
+  const pendingProofCount =
+    useLiveQuery(async () => {
+      if (!canVerifyFees) return 0;
+      const all = await db.paymentProofs.toArray();
+      return all.filter(
+        (p) =>
+          p.status === 'Pending' &&
+          (!p.schoolId || p.schoolId.toLowerCase() === activeSchoolId.toLowerCase())
+      ).length;
+    }, [canVerifyFees, activeSchoolId]) || 0;
 
   let menuItems: ReadonlyArray<{ id: ViewType; label: string; icon: typeof LayoutDashboard }>;
 
@@ -111,6 +125,7 @@ export default function Sidebar({
       { id: 'classes', label: 'My Classes', icon: GraduationCap },
       { id: 'assignments', label: 'Assignments & Grading', icon: FileText },
       { id: 'students', label: 'Students & Attendance', icon: Users },
+      { id: 'parent-portal', label: 'Parents (Read-Only)', icon: Users },
       { id: 'fees', label: 'Fees Status (Read-Only)', icon: Banknote },
       { id: 'notices', label: 'Noticeboard', icon: ClipboardList },
       { id: 'school-website', label: 'School Website', icon: Globe },
@@ -123,6 +138,7 @@ export default function Sidebar({
       { id: 'fees', label: 'Fees Ledger', icon: Banknote },
       { id: 'fee-verification', label: 'Fee Verification', icon: DollarSign },
       { id: 'students', label: 'Students', icon: Users },
+      { id: 'parent-portal', label: 'Parents (Read-Only)', icon: Users },
       { id: 'notices', label: 'Noticeboard', icon: ClipboardList },
       { id: 'school-website', label: 'School Website', icon: Globe },
       { id: 'school-ai', label: 'Quick Answers', icon: MessageSquareText },
@@ -227,6 +243,14 @@ export default function Sidebar({
                   >
                     <Icon className="w-5 h-5 shrink-0" />
                     <span className="truncate flex-1 text-left">{item.label}</span>
+                    {item.id === 'fee-verification' && pendingProofCount > 0 && (
+                      <span
+                        className="px-1.5 py-0.5 rounded-full bg-rose-600 text-white text-[10px] font-black shadow-xs"
+                        title={`${pendingProofCount} parent payment proof(s) awaiting verification`}
+                      >
+                        {pendingProofCount}
+                      </span>
+                    )}
                     {item.id === 'sync-centre' && syncBadgeCount > 0 && (
                       <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300 text-[10px] font-black">
                         {syncBadgeCount}

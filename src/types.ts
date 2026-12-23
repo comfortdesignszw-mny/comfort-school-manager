@@ -341,6 +341,13 @@ export interface PaymentProof {
   serverTime?: string;
   submittedBy: string;
   submittedById?: string;
+  submittedByUsername?: string;
+  submittedByPhone?: string;
+  submittedByEmail?: string;
+  studentClassName?: string;
+  termOrMonth?: string;
+  reviewedBy?: string;
+  reviewedAt?: string;
   verifiedBy?: string;
   verifiedAt?: string;
   version?: number;
@@ -356,8 +363,8 @@ export interface Notice {
   authorId?: string;
   title: string;
   content: string;
-  audience: 'All' | 'Parents' | 'Teachers' | 'Students';
-  category?: 'general' | 'fee_balance' | 'result' | 'deadline';
+  audience: 'All' | 'Parents' | 'Teachers' | 'Students' | 'Bursar';
+  category?: 'general' | 'fee_balance' | 'result' | 'deadline' | 'payment_proof';
   targetStudentIds?: number[];
   version?: number;
   syncStatus?: SyncItemStatus;

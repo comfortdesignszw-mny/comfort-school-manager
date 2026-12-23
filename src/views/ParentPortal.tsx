@@ -21,6 +21,11 @@ import {
   Share2,
   Eye,
   AlertTriangle,
+  Search,
+  Phone,
+  Mail,
+  ShieldCheck,
+  GraduationCap,
 } from 'lucide-react';
 import {
   computeStudentFeeStatus,
@@ -30,7 +35,8 @@ import {
   readFileAsAttachment,
   validateAttachmentFile,
 } from '../utils/grading';
-import { pullCloudTruth } from '../services/cloudSyncService';
+import { apiFetch, canCallCloudApi } from '../services/apiClient';
+import { flushPendingCloudMutations, pullCloudTruth } from '../services/cloudSyncService';
 import { startLiveAssignmentSync } from '../services/assignmentSyncService';
 import { enqueueSyncAction, getSyncStatus, subscribeSyncStatus, syncPendingQueue } from '../services/syncService';
 import { getR2FileUrl, queueOrUploadFile } from '../services/r2FileService';
@@ -41,15 +47,81 @@ import {
   saveHtmlAsPdfFile,
 } from '../utils/pdf';
 
+interface ParentDirectoryChild {
+  id: number | string;
+  fullName: string;
+  nationalId: string;
+  className: string;
+  feeStatus: 'Paid' | 'Part Paid' | 'Not Paid';
+  totalPaid: number;
+}
+
+interface ParentDirectoryEntry {
+  id: string;
+  username: string;
+  fullName: string;
+  email: string;
+  phone: string;
+  linkedChildren: ParentDirectoryChild[];
+}
+
+function normalizeMatchText(value?: string | null): string {
+  return String(value || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ');
+}
+
+function phoneTail7(value?: string | null): string {
+  const digits = String(value || '').replace(/\D/g, '');
+  return digits.length >= 7 ? digits.slice(-7) : '';
+}
+
+function studentMatchesGuardian(
+  student: { guardianData?: Array<{ userId?: string; name?: string; email?: string; phone?: string }> },
+  parent: { id?: string; fullName?: string; email?: string; phone?: string }
+): boolean {
+  const guardians = Array.isArray(student.guardianData) ? student.guardianData : [];
+  const pName = normalizeMatchText(parent.fullName);
+  const pEmail = normalizeMatchText(parent.email);
+  const pPhone = phoneTail7(parent.phone);
+
+  return guardians.some((g) => {
+    if (parent.id && g.userId && g.userId === parent.id) return true;
+    const gName = normalizeMatchText(g.name);
+    if (pName.length >= 3 && gName && gName === pName) return true;
+    const gEmail = normalizeMatchText(g.email);
+    if (pEmail.includes('@') && gEmail && gEmail === pEmail) return true;
+    const gPhone = phoneTail7(g.phone);
+    if (pPhone && gPhone && gPhone === pPhone) return true;
+    return false;
+  });
+}
+
 export default function ParentPortal() {
   const session = getCurrentSession();
   const activeSchoolId = session?.schoolId || 'comfort-academy';
+  const isParent = session?.role === 'Parent';
+  const isStaffReadOnly = session?.role === 'Teacher' || session?.role === 'Bursar';
+  const isAdmin =
+    session?.role === 'PlatformOwner' ||
+    session?.role === 'TenantAdmin' ||
+    session?.role === 'HeadTeacher';
+  const canViewDirectory = isStaffReadOnly || isAdmin;
+
   const schoolRecord = useLiveQuery(() => db.schools.get(activeSchoolId), [activeSchoolId]);
   const settings = useCloudSettings(activeSchoolId);
   const currency = schoolRecord?.currency || settings.currency || 'USD';
   const standardFee = schoolRecord?.standardFeeAmount ?? settings.standardFeeAmount ?? 450;
 
   const [selectedChildId, setSelectedChildId] = useState<number | null>(null);
+  const [viewMode, setViewMode] = useState<'directory' | 'portal'>(
+    isStaffReadOnly || isAdmin ? 'directory' : 'portal'
+  );
+  const [directoryParents, setDirectoryParents] = useState<ParentDirectoryEntry[]>([]);
+  const [directorySource, setDirectorySource] = useState<'cloud' | 'local'>('local');
+  const [directoryLoading, setDirectoryLoading] = useState(false);
+  const [directorySearch, setDirectorySearch] = useState('');
   const [syncStatus, setSyncStatus] = useState<{
     online: boolean;
     offline?: boolean;
@@ -115,20 +187,162 @@ export default function ParentPortal() {
     });
   }, []);
 
-  // Fetch students strictly linked to parent (admins previewing get up to 3 school students)
+  // Fetch students strictly linked to parent (admins previewing get school students)
   const students = useLiveQuery(async () => {
     if (!session) return [];
     const all = await db.students.toArray();
     const scoped = all.filter((s) => !s.schoolId || s.schoolId === activeSchoolId);
     if (session.role === 'Parent' && session.userId) {
       const user = await db.users.get(session.userId);
-      if (user?.linkedStudentIds && user.linkedStudentIds.length > 0) {
-        return scoped.filter((s) => s.id !== undefined && user.linkedStudentIds!.includes(s.id));
-      }
-      return [];
+      const explicitIds = new Set<number>();
+      (session.linkedStudentIds || []).forEach((id) => {
+        const n = Number(id);
+        if (Number.isFinite(n)) explicitIds.add(n);
+      });
+      (user?.linkedStudentIds || []).forEach((id) => {
+        const n = Number(id);
+        if (Number.isFinite(n)) explicitIds.add(n);
+      });
+      const parentIdentity = {
+        id: session.userId,
+        fullName: user?.fullName || session.fullName,
+        email: user?.email || '',
+        phone: user?.phone || '',
+      };
+      return scoped.filter(
+        (s) =>
+          (s.id !== undefined && explicitIds.has(Number(s.id))) ||
+          studentMatchesGuardian(s, parentIdentity)
+      );
     }
-    return scoped.slice(0, 3);
-  }, [session?.userId, session?.role, activeSchoolId]) || [];
+    return scoped;
+  }, [session?.userId, session?.role, session?.fullName, activeSchoolId]) || [];
+
+  const allClasses = useLiveQuery(async () => {
+    const rows = await db.classes.toArray();
+    return rows.filter((c) => !c.schoolId || c.schoolId === activeSchoolId);
+  }, [activeSchoolId]) || [];
+
+  const classNameMap = useMemo(() => {
+    const map = new Map<number, string>();
+    allClasses.forEach((c) => {
+      if (c.id !== undefined) map.set(c.id, c.name);
+    });
+    return map;
+  }, [allClasses]);
+
+  const localDirectoryParents = useLiveQuery(async () => {
+    if (!canViewDirectory) return [];
+    const [users, allStudents, classes, allFees] = await Promise.all([
+      db.users.toArray(),
+      db.students.toArray(),
+      db.classes.toArray(),
+      db.fees.toArray(),
+    ]);
+    const scopedStudents = allStudents.filter((s) => !s.schoolId || s.schoolId === activeSchoolId);
+    const scopedFees = allFees.filter((f) => (!f.schoolId || f.schoolId === activeSchoolId) && f.reversalStatus !== 'Reversed');
+    const cMap = new Map<number, string>();
+    classes
+      .filter((c) => !c.schoolId || c.schoolId === activeSchoolId)
+      .forEach((c) => {
+        if (c.id !== undefined) cMap.set(c.id, c.name);
+      });
+
+    return users
+      .filter((u) => u.role === 'Parent' && (!u.schoolId || u.schoolId === activeSchoolId))
+      .sort((a, b) => a.fullName.localeCompare(b.fullName))
+      .map((p) => {
+        const explicitIds = new Set<number>((p.linkedStudentIds || []).map(Number).filter(Number.isFinite));
+        const linkedChildren: ParentDirectoryChild[] = scopedStudents
+          .filter(
+            (s) =>
+              (s.id !== undefined && explicitIds.has(Number(s.id))) ||
+              studentMatchesGuardian(s, {
+                id: p.id,
+                fullName: p.fullName,
+                email: p.email,
+                phone: p.phone,
+              })
+          )
+          .map((s) => {
+            const cFees = getStudentLedgerFees(s, scopedFees);
+            const clsId = s.schoolData?.classId;
+            const clsExpected =
+              (clsId !== undefined ? classes.find((c) => c.id === clsId)?.feeAmount : undefined) ?? standardFee;
+            const totalPaid = cFees
+              .filter((f) => f.status === 'Paid' || f.status === 'Partial')
+              .reduce((sum, f) => sum + Number(f.amount || 0), 0);
+            return {
+              id: s.id ?? s.nationalId,
+              fullName: s.fullName,
+              nationalId: s.nationalId,
+              className: clsId !== undefined ? cMap.get(clsId) || `Class #${clsId}` : 'Unassigned',
+              feeStatus: computeStudentFeeStatus(cFees, clsExpected),
+              totalPaid,
+            };
+          });
+        return {
+          id: p.id,
+          username: p.username,
+          fullName: p.fullName,
+          email: p.email || '',
+          phone: p.phone || '',
+          linkedChildren,
+        };
+      });
+  }, [canViewDirectory, activeSchoolId, standardFee]) || [];
+
+  const loadDirectoryFromCloud = async () => {
+    if (!canViewDirectory) return;
+    setDirectoryLoading(true);
+    try {
+      if (canCallCloudApi()) {
+        const res = await apiFetch<{ parents: ParentDirectoryEntry[] }>(
+          `/api/parents/directory?schoolId=${encodeURIComponent(activeSchoolId)}`,
+          { timeoutMs: 8000 }
+        );
+        if (res.ok && Array.isArray(res.data?.parents)) {
+          setDirectoryParents(res.data.parents);
+          setDirectorySource('cloud');
+          return;
+        }
+      }
+      setDirectorySource('local');
+    } finally {
+      setDirectoryLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (canViewDirectory) {
+      void loadDirectoryFromCloud();
+    }
+  }, [canViewDirectory, activeSchoolId, syncStatus.lastSyncedAt]);
+
+  const effectiveDirectoryParents =
+    directorySource === 'cloud' && directoryParents.length > 0
+      ? directoryParents
+      : directorySource === 'cloud' && canCallCloudApi() && localDirectoryParents.length === 0
+        ? directoryParents
+        : localDirectoryParents;
+
+  const filteredDirectoryParents = useMemo(() => {
+    const q = directorySearch.trim().toLowerCase();
+    if (!q) return effectiveDirectoryParents;
+    return effectiveDirectoryParents.filter(
+      (p) =>
+        p.fullName.toLowerCase().includes(q) ||
+        p.username.toLowerCase().includes(q) ||
+        p.phone.toLowerCase().includes(q) ||
+        p.email.toLowerCase().includes(q) ||
+        p.linkedChildren.some(
+          (c) =>
+            c.fullName.toLowerCase().includes(q) ||
+            c.className.toLowerCase().includes(q) ||
+            c.nationalId.toLowerCase().includes(q)
+        )
+    );
+  }, [effectiveDirectoryParents, directorySearch]);
 
   const currentChild = students.find((s) => s.id === selectedChildId) || students[0];
 
@@ -257,6 +471,8 @@ export default function ParentPortal() {
   };
 
   // Payment proof form state
+  const [paymentChildId, setPaymentChildId] = useState<string>('');
+  const [termOrMonth, setTermOrMonth] = useState('Term Current');
   const [amount, setAmount] = useState('');
   const [method, setMethod] = useState<'EcoCash' | 'BankTransfer' | 'Cash'>('EcoCash');
   const [reference, setReference] = useState('');
@@ -267,6 +483,17 @@ export default function ParentPortal() {
   const [uploadError, setUploadError] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [successMsg, setSuccessMsg] = useState('');
+
+  useEffect(() => {
+    if (students.length === 1 && students[0].id !== undefined) {
+      setPaymentChildId(String(students[0].id));
+    } else if (
+      paymentChildId &&
+      !students.some((s) => s.id !== undefined && String(s.id) === paymentChildId)
+    ) {
+      setPaymentChildId('');
+    }
+  }, [students]);
 
   const handleSlipUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     setUploadError('');
@@ -302,20 +529,37 @@ export default function ParentPortal() {
 
   const handlePaymentSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!currentChild?.id) return;
+    if (!isParent) {
+      setUploadError('Only linked parents can submit proof of payment.');
+      return;
+    }
+    const targetChild = students.find(
+      (s) => s.id !== undefined && String(s.id) === paymentChildId
+    );
+    if (!targetChild?.id) {
+      setUploadError('Please explicitly select which linked child you are paying school fees for.');
+      return;
+    }
     setUploadError('');
     setSubmitting(true);
     try {
-      const targetSchoolId = currentChild.schoolId || activeSchoolId;
+      const targetSchoolId = targetChild.schoolId || activeSchoolId;
+      const targetClassName =
+        targetChild.schoolData?.classId !== undefined
+          ? classNameMap.get(targetChild.schoolData.classId) || ''
+          : '';
+      const parentUserRow = session?.userId ? await db.users.get(session.userId) : undefined;
       const now = new Date().toISOString();
       const today = now.split('T')[0];
       const numericAmount = Number(amount);
       const trimmedRef = reference.trim();
+      const trimmedTerm = termOrMonth.trim() || 'Term Current';
 
-      const localDup = proofs.find(
+      const allChildProofs = await db.paymentProofs.where('studentId').equals(targetChild.id).toArray();
+      const localDup = allChildProofs.find(
         (p) =>
           (trimmedRef && p.reference.trim().toLowerCase() === trimmedRef.toLowerCase()) ||
-          (p.studentId === currentChild.id && Math.abs(p.amount - numericAmount) < 0.01 && p.date === today)
+          (p.studentId === targetChild.id && Math.abs(p.amount - numericAmount) < 0.01 && p.date === today)
       );
       const duplicateWarning = localDup
         ? `Possible duplicate of ${localDup.reference || 'earlier payment'} (${currency} ${localDup.amount.toFixed(2)} on ${localDup.date})`
@@ -330,7 +574,7 @@ export default function ParentPortal() {
         const uploaded = await queueOrUploadFile({
           file: slipFile,
           entityType: 'paymentProof',
-          entityId: `proof-${currentChild.id}-${Date.now()}`,
+          entityId: `proof-${targetChild.id}-${Date.now()}`,
           schoolId: targetSchoolId,
         });
         slipR2Key = uploaded.r2Key;
@@ -344,8 +588,10 @@ export default function ParentPortal() {
 
       const proofRecord = {
         schoolId: targetSchoolId,
-        studentId: currentChild.id,
-        studentName: currentChild.fullName,
+        studentId: targetChild.id,
+        studentName: targetChild.fullName,
+        studentClassName: targetClassName || undefined,
+        termOrMonth: trimmedTerm,
         amount: numericAmount,
         method,
         reference: trimmedRef,
@@ -358,14 +604,33 @@ export default function ParentPortal() {
         duplicateWarning,
         date: today,
         deviceTime: now,
-        submittedBy: session?.fullName || 'Parent',
+        submittedBy: session?.fullName || parentUserRow?.fullName || 'Parent',
         submittedById: session?.userId,
+        submittedByUsername: session?.username || parentUserRow?.username || undefined,
+        submittedByPhone: parentUserRow?.phone || undefined,
+        submittedByEmail: parentUserRow?.email || undefined,
         version: 1,
         syncStatus: 'Pending' as const,
         updatedAt: now,
       };
 
       const newProofId = await db.paymentProofs.add(proofRecord);
+
+      // Immediately raise a local Bursar alert notice so Bursar & Admins see it right away
+      await db.notices.add({
+        schoolId: targetSchoolId,
+        date: now,
+        author: proofRecord.submittedBy,
+        authorId: session?.userId,
+        title: `New Fee Payment Proof: ${targetChild.fullName} (${currency} ${numericAmount.toFixed(2)})`,
+        content: `Parent ${proofRecord.submittedBy}${proofRecord.submittedByUsername ? ` (@${proofRecord.submittedByUsername})` : ''}${proofRecord.submittedByPhone ? `, ${proofRecord.submittedByPhone}` : ''} submitted ${method} proof (${trimmedRef}) for ${targetChild.fullName}${targetClassName ? ` (${targetClassName})` : ''} — ${trimmedTerm}. Open Fee Verification to approve and issue an official receipt.`,
+        audience: 'Bursar',
+        category: 'payment_proof',
+        targetStudentIds: [targetChild.id],
+        version: 1,
+        syncStatus: 'Pending',
+        updatedAt: now,
+      });
 
       await enqueueSyncAction(
         'record_mutation',
@@ -385,16 +650,18 @@ export default function ParentPortal() {
       );
 
       void syncPendingQueue();
+      void flushPendingCloudMutations();
 
+      setSelectedChildId(targetChild.id);
       setSuccessMsg(
         duplicateWarning
-          ? `Payment proof saved (${duplicateWarning}). Submitted to the Bursar for manual review.`
-          : 'Payment proof and attachment queued & submitted to the Bursar for verification.'
+          ? `Payment proof for ${targetChild.fullName} saved (${duplicateWarning}). Alert sent to the Bursar for review.`
+          : `Payment proof for ${targetChild.fullName} (${currency} ${numericAmount.toFixed(2)}) submitted! An alert has been sent to the Bursar's verification queue.`
       );
       setAmount('');
       setReference('');
       clearSlip();
-      setTimeout(() => setSuccessMsg(''), 7000);
+      setTimeout(() => setSuccessMsg(''), 8000);
     } catch (err) {
       console.error(err);
       setUploadError('Failed to submit payment proof. Please try again.');
@@ -465,6 +732,192 @@ export default function ParentPortal() {
     ? `Hello ${statementBranding.name}, Fee Summary for ${currentChild.fullName} (${childClass?.name || 'Student'}): Paid ${currency} ${totalFeePaidAmount.toFixed(2)} of ${currency} ${expectedFee.toFixed(2)}. Balance: ${currency} ${feeBalanceAmount.toFixed(2)}. Latest Receipt: ${latestFeeWithReceipt?.officialReceiptNumber || latestFeeWithReceipt?.receiptNumber || 'Pending'}.`
     : '';
 
+  if (canViewDirectory && (isStaffReadOnly || viewMode === 'directory')) {
+    const totalLinkedChildren = effectiveDirectoryParents.reduce(
+      (sum, p) => sum + p.linkedChildren.length,
+      0
+    );
+    const totalLinkedPaid = effectiveDirectoryParents.reduce(
+      (sum, p) => sum + p.linkedChildren.filter((c) => c.feeStatus === 'Paid').length,
+      0
+    );
+    return (
+      <div className="space-y-6">
+        <div className="bg-gradient-to-r from-primary to-blue-700 text-white p-6 rounded-2xl shadow-lg flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4">
+          <div>
+            <span className="bg-white/20 text-xs px-2.5 py-1 rounded-full font-bold uppercase tracking-wider inline-flex items-center gap-1.5">
+              <ShieldCheck className="w-3.5 h-3.5" />
+              {isStaffReadOnly ? 'Read-Only Directory' : 'Admin Parents Overview'}
+            </span>
+            <h1 className="text-2xl font-black mt-2">Parents &amp; Linked Children Directory</h1>
+            <p className="text-sm text-blue-100 mt-1">
+              {isStaffReadOnly
+                ? 'View-only access for Teachers & Bursars. Only linked Parents can submit proof of fees payment.'
+                : 'Inspect every registered Parent account alongside their linked students and fee payment statuses.'}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {isAdmin && (
+              <div className="flex bg-black/20 p-1 rounded-xl">
+                <button
+                  type="button"
+                  onClick={() => setViewMode('directory')}
+                  className="px-3 py-1.5 rounded-lg text-xs font-bold bg-white text-primary shadow cursor-pointer"
+                >
+                  All Parents
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setViewMode('portal')}
+                  className="px-3 py-1.5 rounded-lg text-xs font-bold text-white hover:bg-white/10 cursor-pointer"
+                >
+                  Child Preview
+                </button>
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={() => void loadDirectoryFromCloud()}
+              disabled={directoryLoading}
+              className="inline-flex items-center gap-1.5 text-xs font-bold px-3 py-2 rounded-xl bg-white/15 hover:bg-white/25 text-white cursor-pointer disabled:opacity-60"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${directoryLoading ? 'animate-spin' : ''}`} />
+              Refresh
+            </button>
+          </div>
+        </div>
+
+        {/* Summary Stats */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4">
+            <div className="text-xs font-bold uppercase text-slate-500">Registered Parents</div>
+            <div className="text-3xl font-black text-primary mt-1">{effectiveDirectoryParents.length}</div>
+            <div className="text-[11px] text-slate-400 mt-0.5">
+              Source: {directorySource === 'cloud' ? 'Live Cloudflare D1' : 'Local Cache'}
+            </div>
+          </div>
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4">
+            <div className="text-xs font-bold uppercase text-slate-500">Linked Children</div>
+            <div className="text-3xl font-black text-indigo-600 mt-1">{totalLinkedChildren}</div>
+            <div className="text-[11px] text-slate-400 mt-0.5">Matched via ID &amp; guardian info</div>
+          </div>
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4">
+            <div className="text-xs font-bold uppercase text-slate-500">Linked Students Paid</div>
+            <div className="text-3xl font-black text-emerald-600 mt-1">{totalLinkedPaid}</div>
+            <div className="text-[11px] text-slate-400 mt-0.5">Cleared in fees ledger</div>
+          </div>
+        </div>
+
+        {isStaffReadOnly && (
+          <div className="px-4 py-3 rounded-xl bg-sky-50 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800 text-xs font-semibold text-sky-900 dark:text-sky-200 flex items-center gap-2">
+            <Eye className="w-4 h-4 shrink-0 text-sky-600" />
+            Read-Only View: Uploading proof of fees payment is strictly restricted to the linked Parent account.
+          </div>
+        )}
+
+        {/* Search */}
+        <div className="relative max-w-md">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            value={directorySearch}
+            onChange={(e) => setDirectorySearch(e.target.value)}
+            placeholder="Search parent name, @username, phone, or child..."
+            className="input-field pl-10 text-sm"
+          />
+        </div>
+
+        {/* Parents Cards */}
+        {filteredDirectoryParents.length === 0 ? (
+          <div className="p-10 text-center bg-white dark:bg-slate-900 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700">
+            <Users className="w-12 h-12 mx-auto text-slate-300 mb-2" />
+            <p className="text-sm font-bold text-slate-600 dark:text-slate-300">
+              {directoryLoading ? 'Loading parents directory...' : 'No parent accounts found.'}
+            </p>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {filteredDirectoryParents.map((parent) => (
+              <div
+                key={parent.id}
+                className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4 shadow-xs"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <h3 className="text-base font-black text-slate-900 dark:text-white truncate">
+                      {parent.fullName}
+                    </h3>
+                    <p className="text-xs font-mono text-primary">@{parent.username}</p>
+                    <div className="flex flex-wrap gap-3 mt-1.5 text-xs text-slate-500">
+                      {parent.phone && (
+                        <span className="inline-flex items-center gap-1">
+                          <Phone className="w-3 h-3" /> {parent.phone}
+                        </span>
+                      )}
+                      {parent.email && (
+                        <span className="inline-flex items-center gap-1 truncate">
+                          <Mail className="w-3 h-3" /> {parent.email}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <span className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs font-bold text-slate-700 dark:text-slate-300 shrink-0">
+                    {parent.linkedChildren.length} Child{parent.linkedChildren.length === 1 ? '' : 'ren'}
+                  </span>
+                </div>
+
+                {parent.linkedChildren.length === 0 ? (
+                  <p className="text-xs italic text-slate-400 bg-slate-50 dark:bg-slate-800/40 rounded-xl p-3">
+                    No students linked to this parent yet.
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {parent.linkedChildren.map((child) => (
+                      <div
+                        key={String(child.id)}
+                        className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700/70"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div className="w-8 h-8 rounded-lg bg-primary/10 text-primary flex items-center justify-center shrink-0">
+                            <GraduationCap className="w-4 h-4" />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                              {child.fullName}
+                            </div>
+                            <div className="text-[11px] text-slate-500">
+                              {child.className} &bull; <span className="font-mono">{child.nationalId}</span>
+                            </div>
+                          </div>
+                        </div>
+                        <div className="text-right shrink-0">
+                          <span
+                            className={`inline-block px-2 py-0.5 rounded-md text-[10px] font-extrabold uppercase ${
+                              child.feeStatus === 'Paid'
+                                ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300'
+                                : child.feeStatus === 'Part Paid'
+                                  ? 'bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300'
+                                  : 'bg-rose-100 text-rose-800 dark:bg-rose-500/20 dark:text-rose-300'
+                            }`}
+                          >
+                            {child.feeStatus}
+                          </span>
+                          <div className="text-[11px] font-bold text-slate-600 dark:text-slate-300 mt-0.5">
+                            {currency} {Number(child.totalPaid || 0).toFixed(2)} paid
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
+
   if (students.length === 0) {
     return (
       <div className="p-8 text-center bg-white dark:bg-slate-900 rounded-2xl border border-gray-200 dark:border-slate-800 max-w-xl mx-auto mt-8 space-y-4">
@@ -479,15 +932,26 @@ export default function ParentPortal() {
               ? 'Verify your cloud login once from the top header to load linked student records.'
               : 'Your parent account has no students linked yet. Please contact your school administrator to link your child’s record, or tap Sync Now.'}
         </p>
-        <button
-          type="button"
-          onClick={() => void handleManualRefresh()}
-          disabled={syncStatus.syncing}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-primary text-white text-xs font-extrabold cursor-pointer disabled:opacity-60"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${syncStatus.syncing ? 'animate-spin' : ''}`} />
-          {syncStatus.syncing ? 'Syncing...' : 'Sync Now'}
-        </button>
+        <div className="flex justify-center gap-2">
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => setViewMode('directory')}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-extrabold cursor-pointer"
+            >
+              Back to Parents Directory
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => void handleManualRefresh()}
+            disabled={syncStatus.syncing}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-primary text-white text-xs font-extrabold cursor-pointer disabled:opacity-60"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${syncStatus.syncing ? 'animate-spin' : ''}`} />
+            {syncStatus.syncing ? 'Syncing...' : 'Sync Now'}
+          </button>
+        </div>
       </div>
     );
   }
@@ -551,12 +1015,34 @@ export default function ParentPortal() {
             Refresh
           </button>
 
+          {isAdmin && (
+            <div className="flex bg-black/20 p-1 rounded-xl">
+              <button
+                type="button"
+                onClick={() => setViewMode('directory')}
+                className="px-3 py-1.5 rounded-lg text-xs font-bold text-white hover:bg-white/10 cursor-pointer"
+              >
+                All Parents
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('portal')}
+                className="px-3 py-1.5 rounded-lg text-xs font-bold bg-white text-primary shadow cursor-pointer"
+              >
+                Child Preview
+              </button>
+            </div>
+          )}
+
           {students.length > 1 && (
             <div className="flex flex-wrap gap-2 bg-black/20 p-1.5 rounded-xl">
               {students.map((child) => (
                 <button
                   key={child.id}
-                  onClick={() => setSelectedChildId(child.id!)}
+                  onClick={() => {
+                    setSelectedChildId(child.id!);
+                    if (child.id !== undefined) setPaymentChildId(String(child.id));
+                  }}
                   className={`px-4 py-2 rounded-lg text-sm font-bold transition-all cursor-pointer ${
                     currentChild?.id === child.id ? 'bg-white text-primary shadow' : 'text-white hover:bg-white/10'
                   }`}
@@ -689,12 +1175,13 @@ export default function ParentPortal() {
               )}
             </div>
 
+            {isParent ? (
             <div className="bg-white dark:bg-slate-900 border border-gray-200 dark:border-cyan-900/30 p-6 rounded-2xl shadow-sm">
               <h3 className="font-bold text-base text-gray-900 dark:text-white mb-2 flex items-center gap-2">
                 <Upload className="w-5 h-5 text-primary" /> Upload Fees Paid Proof
               </h3>
               <p className="text-xs text-gray-500 mb-4">
-                Enter your payment details and attach a photo, screenshot, or PDF of your bank slip or mobile money confirmation.
+                Choose your linked child below, enter your payment details, and attach a photo, screenshot, or PDF receipt. The Bursar will be alerted immediately.
               </p>
 
               {successMsg && (
@@ -710,6 +1197,45 @@ export default function ParentPortal() {
               )}
 
               <form onSubmit={handlePaymentSubmit} className="space-y-4">
+                <div>
+                  <label className="block text-xs font-bold text-gray-600 dark:text-gray-400 uppercase mb-1">
+                    Select Child to Pay Fees For *
+                  </label>
+                  <select
+                    required
+                    value={paymentChildId}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setPaymentChildId(val);
+                      if (val) setSelectedChildId(Number(val));
+                    }}
+                    className="input-field text-sm font-semibold"
+                  >
+                    <option value="">-- Choose your linked child --</option>
+                    {students.map((child) => {
+                      const cls =
+                        child.schoolData?.classId !== undefined
+                          ? classNameMap.get(child.schoolData.classId)
+                          : undefined;
+                      return (
+                        <option key={child.id} value={String(child.id)}>
+                          {child.fullName} ({cls || 'Unassigned'} &bull; {child.nationalId})
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-gray-600 dark:text-gray-400 uppercase mb-1">Term / Billing Period</label>
+                  <input
+                    required
+                    type="text"
+                    value={termOrMonth}
+                    onChange={(e) => setTermOrMonth(e.target.value)}
+                    placeholder="e.g. Term 1 2026"
+                    className="input-field text-sm"
+                  />
+                </div>
                 <div>
                   <label className="block text-xs font-bold text-gray-600 dark:text-gray-400 uppercase mb-1">Payment Method</label>
                   <select value={method} onChange={(e) => setMethod(e.target.value as any)} className="input-field text-sm">
@@ -776,13 +1302,23 @@ export default function ParentPortal() {
 
                 <button
                   type="submit"
-                  disabled={submitting}
+                  disabled={submitting || !paymentChildId}
                   className="w-full min-h-[48px] py-3 bg-primary text-white font-bold rounded-xl text-sm shadow hover:bg-primary/95 transition-colors cursor-pointer disabled:opacity-60"
                 >
                   {submitting ? 'Submitting...' : 'Submit Proof to Bursar'}
                 </button>
               </form>
             </div>
+            ) : (
+              <div className="bg-sky-50 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800 p-5 rounded-2xl text-xs text-sky-900 dark:text-sky-200 space-y-1.5">
+                <div className="font-black flex items-center gap-1.5">
+                  <Eye className="w-4 h-4 text-sky-600" /> Staff / Admin Preview Mode
+                </div>
+                <p>
+                  Only authenticated Parents linked to a student can submit proof of school fees payment here.
+                </p>
+              </div>
+            )}
           </div>
 
           {/* Right Column: Attendance, Academics, Assignments & Fees */}

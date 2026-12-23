@@ -1,4 +1,10 @@
 import Dexie, { type Table } from 'dexie';
+import {
+  isStaffRole,
+  mapUserRoleToStaffTitle,
+  normalizeStaffCompact,
+  normalizeStaffText,
+} from './utils/staffStats';
 import type {
   Student,
   Class,
@@ -674,6 +680,140 @@ export async function autoLinkStudentAccounts(schoolId?: string): Promise<number
     }
   } catch (err) {
     console.error('autoLinkStudentAccounts error:', err);
+  }
+  return linkedCount;
+}
+
+/**
+ * Automatically sync and deduplicate Staff-role accounts (Teacher, Bursar, HeadTeacher,
+ * TenantAdmin, Admissions, etc.) and teachers referenced in Classes into `db.staff`.
+ * Never creates duplicates when an admin created a staff record first and the staff
+ * member later logs in with the same username, email, or full name.
+ */
+export async function autoLinkStaffAccounts(schoolId?: string): Promise<number> {
+  let linkedCount = 0;
+  try {
+    const targetSchool = schoolId ? schoolId.toLowerCase() : '';
+    const [allUsers, allStaff, allClasses] = await Promise.all([
+      db.users.toArray(),
+      db.staff.toArray(),
+      db.classes.toArray(),
+    ]);
+
+    const scopedStaff = allStaff.filter(
+      (s) => !targetSchool || (s.schoolId || 'comfort-academy').toLowerCase() === targetSchool
+    );
+    const scopedUsers = allUsers.filter(
+      (u) =>
+        isStaffRole(u.role) &&
+        u.role !== 'PlatformOwner' &&
+        (!targetSchool || (u.schoolId || 'comfort-academy').toLowerCase() === targetSchool)
+    );
+    const scopedClasses = allClasses.filter(
+      (c) => !targetSchool || (c.schoolId || 'comfort-academy').toLowerCase() === targetSchool
+    );
+
+    const claimedStaffIds = new Set<number>();
+    const now = new Date().toISOString();
+
+    const findMatchingStaff = (params: {
+      userId?: string;
+      username?: string;
+      email?: string;
+      fullName?: string;
+    }): Staff | undefined => {
+      const uid = String(params.userId || '').trim();
+      const uname = normalizeStaffCompact(params.username);
+      const email = normalizeStaffText(params.email);
+      const name = normalizeStaffText(params.fullName);
+
+      return (
+        (uid ? scopedStaff.find((s) => s.userId === uid) : undefined) ||
+        (uname ? scopedStaff.find((s) => s.id !== undefined && !claimedStaffIds.has(s.id) && normalizeStaffCompact(s.username) === uname) : undefined) ||
+        (email ? scopedStaff.find((s) => s.id !== undefined && !claimedStaffIds.has(s.id) && normalizeStaffText(s.email) === email) : undefined) ||
+        (name ? scopedStaff.find((s) => s.id !== undefined && !claimedStaffIds.has(s.id) && normalizeStaffText(s.fullName) === name && (!s.userId || !uid || s.userId === uid)) : undefined)
+      );
+    };
+
+    // 1. Link or auto-create a staff record for every staff-role Auth account (e.g. cmuchineripi)
+    for (const user of scopedUsers) {
+      const userSchoolId = user.schoolId || schoolId || 'comfort-academy';
+      const existing = findMatchingStaff({
+        userId: user.id,
+        username: user.username,
+        email: user.email,
+        fullName: user.fullName,
+      });
+
+      if (existing && existing.id !== undefined) {
+        claimedStaffIds.add(existing.id);
+        const patch: Partial<Staff> = {};
+        if (!existing.userId) patch.userId = user.id;
+        if (!existing.username && user.username) patch.username = user.username;
+        if (!existing.email && user.email) patch.email = user.email;
+        if (!existing.contact && user.phone) patch.contact = user.phone;
+        if (Object.keys(patch).length > 0) {
+          patch.updatedAt = now;
+          await db.staff.update(existing.id, patch);
+          Object.assign(existing, patch);
+          linkedCount += 1;
+        }
+      } else {
+        const newStaff: Staff = {
+          schoolId: userSchoolId,
+          userId: user.id,
+          username: user.username,
+          fullName: user.fullName || user.username,
+          title: mapUserRoleToStaffTitle(user.role),
+          email: user.email || undefined,
+          contact: user.phone || undefined,
+          status: 'Active',
+          updatedAt: now,
+        };
+        const createdId = await db.staff.add(newStaff);
+        const stored: Staff = { ...newStaff, id: Number(createdId) };
+        scopedStaff.push(stored);
+        claimedStaffIds.add(Number(createdId));
+        await db.auditLogs.add({
+          timestamp: now,
+          actorId: 'system',
+          actorName: 'System Auto-Sync',
+          schoolId: userSchoolId,
+          action: 'STAFF_AUTO_SYNCED',
+          details: `Synced staff account "${newStaff.fullName}" (@${user.username}, ${newStaff.title}) into Staff section.`,
+        });
+        linkedCount += 1;
+      }
+    }
+
+    // 2. Also detect any teacher referenced by Classes (assignedTeacherName / subjectTeachers) missing from db.staff
+    const teacherNames = new Set<string>();
+    for (const cls of scopedClasses) {
+      if (cls.assignedTeacherName?.trim()) teacherNames.add(cls.assignedTeacherName.trim());
+      if (Array.isArray(cls.subjectTeachers)) {
+        for (const st of cls.subjectTeachers) {
+          if (st.teacherName?.trim()) teacherNames.add(st.teacherName.trim());
+        }
+      }
+    }
+
+    for (const tName of teacherNames) {
+      const existing = findMatchingStaff({ username: tName, fullName: tName });
+      if (existing) continue;
+      const newStaff: Staff = {
+        schoolId: schoolId || 'comfort-academy',
+        fullName: tName,
+        username: /^[a-z0-9._-]+$/i.test(tName) ? tName.toLowerCase() : undefined,
+        title: 'Teacher',
+        status: 'Active',
+        updatedAt: now,
+      };
+      const createdId = await db.staff.add(newStaff);
+      scopedStaff.push({ ...newStaff, id: Number(createdId) });
+      linkedCount += 1;
+    }
+  } catch (err) {
+    console.error('autoLinkStaffAccounts error:', err);
   }
   return linkedCount;
 }

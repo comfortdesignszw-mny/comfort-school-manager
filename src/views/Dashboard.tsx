@@ -1,24 +1,31 @@
+import { useEffect } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { db, getCurrentSession } from '../db';
+import { db, autoLinkStaffAccounts, getCurrentSession } from '../db';
 import { Users, GraduationCap, BookOpen, Banknote, CheckCircle2, AlertCircle, Percent, Contact } from 'lucide-react';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import DashboardCalendar from '../components/DashboardCalendar';
 import SystemHealth from '../components/SystemHealth';
 import { countUnifiedStudents, dedupeStudents } from '../utils/studentStats';
+import { countUnifiedStaff } from '../utils/staffStats';
 import { computeStudentFeeStatus, getStudentLedgerFees } from '../utils/grading';
 
 export default function Dashboard() {
   const session = getCurrentSession();
   const activeSchoolId = session?.schoolId || 'comfort-academy';
 
+  useEffect(() => {
+    void autoLinkStaffAccounts(activeSchoolId);
+  }, [activeSchoolId]);
+
   const rawStudentsList = useLiveQuery(async () => {
     const all = await db.students.toArray();
     return all.filter((s) => (s.schoolId || 'comfort-academy') === activeSchoolId);
   }, [activeSchoolId]) || [];
-  const studentUsers = useLiveQuery(async () => {
+  const allSchoolUsers = useLiveQuery(async () => {
     const all = await db.users.toArray();
-    return all.filter((u) => (u.schoolId || 'comfort-academy') === activeSchoolId && u.role === 'Student');
+    return all.filter((u) => (u.schoolId || 'comfort-academy') === activeSchoolId);
   }, [activeSchoolId]) || [];
+  const studentUsers = allSchoolUsers.filter((u) => u.role === 'Student');
   const schoolRecord = useLiveQuery(async () => {
     return db.schools.get(activeSchoolId);
   }, [activeSchoolId]);
@@ -42,7 +49,7 @@ export default function Dashboard() {
   const studentsList = dedupeStudents(rawStudentsList);
   const studentsCount = countUnifiedStudents(rawStudentsList, studentUsers);
   const classesCount = classesList.length;
-  const staffCount = staffList.length;
+  const staffCount = countUnifiedStaff(staffList, allSchoolUsers);
 
   const activeFees = fees.filter((f) => f.reversalStatus !== 'Reversed');
   const paidTransactions = activeFees.filter((f) => f.status === 'Paid' || f.status === 'Partial');

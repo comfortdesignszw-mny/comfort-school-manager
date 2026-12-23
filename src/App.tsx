@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
-import { Menu, ArrowLeft, Cloud, CloudOff, RefreshCw, Settings as SettingsIcon, X, AlertCircle, Link2, ShieldCheck, WifiOff, Download } from 'lucide-react';
+import { useLiveQuery } from 'dexie-react-hooks';
+import { Menu, ArrowLeft, Cloud, CloudOff, RefreshCw, Settings as SettingsIcon, X, AlertCircle, Link2, ShieldCheck, WifiOff, Download, Banknote } from 'lucide-react';
 import Sidebar, { type ViewType } from './components/Sidebar';
 import Dashboard from './views/Dashboard';
 import Students from './views/Students';
@@ -20,8 +21,10 @@ import AuthPage from './views/AuthPage';
 import LockScreen from './components/LockScreen';
 import GlobalSearch from './components/GlobalSearch';
 import {
+  db,
   seedInitialData,
   autoLinkStudentAccounts,
+  autoLinkStaffAccounts,
   getCurrentSession,
   setCurrentSession,
   wipeOtherSchoolsLocalData,
@@ -78,6 +81,7 @@ const TEACHER_ALLOWED_VIEWS = new Set<ViewType>([
   'classes',
   'assignments',
   'students',
+  'parent-portal',
   'fees',
   'notices',
   'school-website',
@@ -90,6 +94,7 @@ const BURSAR_ALLOWED_VIEWS = new Set<ViewType>([
   'fees',
   'fee-verification',
   'students',
+  'parent-portal',
   'notices',
   'school-website',
   'school-ai',
@@ -546,6 +551,30 @@ export default function App() {
       applyPullResultToStatus(res);
     });
   }, [session?.schoolId, session?.userId, session?.authMode, cloudSessionReady]);
+
+  // Keep student & staff directory records auto-linked for the active school
+  useEffect(() => {
+    if (!session?.schoolId) return;
+    void autoLinkStudentAccounts(session.schoolId).catch(() => {});
+    void autoLinkStaffAccounts(session.schoolId).catch(() => {});
+  }, [session?.schoolId, session?.userId, setupDoneVersion]);
+
+  const canVerifyPaymentProofs =
+    session?.role === 'PlatformOwner' ||
+    session?.role === 'TenantAdmin' ||
+    session?.role === 'HeadTeacher' ||
+    session?.role === 'Bursar';
+
+  const pendingProofCount =
+    useLiveQuery(async () => {
+      if (!session || !canVerifyPaymentProofs) return 0;
+      const all = await db.paymentProofs.toArray();
+      return all.filter(
+        (p) =>
+          p.status === 'Pending' &&
+          (p.schoolId || 'comfort-academy') === (session.schoolId || 'comfort-academy')
+      ).length;
+    }, [session?.schoolId, session?.role, canVerifyPaymentProofs]) || 0;
 
   const [isAppLocked, setIsAppLocked] = useState(() => {
     return localStorage.getItem('app_lock_enabled') === 'true';
@@ -1015,6 +1044,31 @@ export default function App() {
                       <X className="w-3.5 h-3.5" />
                     </button>
                   </div>
+                </div>
+              )}
+
+              {canVerifyPaymentProofs && pendingProofCount > 0 && effectiveView !== 'fee-verification' && (
+                <div className="mb-4 px-4 py-3 rounded-2xl border border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-950/35 flex flex-wrap items-center justify-between gap-3 text-xs shadow-xs print:hidden">
+                  <div className="flex items-center gap-2.5 text-amber-950 dark:text-amber-100">
+                    <div className="w-8 h-8 rounded-xl bg-amber-500/20 text-amber-700 dark:text-amber-300 flex items-center justify-center shrink-0">
+                      <Banknote className="w-4 h-4" />
+                    </div>
+                    <div>
+                      <p className="font-black text-sm">
+                        {pendingProofCount} Parent Payment Proof{pendingProofCount === 1 ? '' : 's'} Awaiting Verification
+                      </p>
+                      <p className="text-[11px] text-amber-800 dark:text-amber-200/90">
+                        Review submitted parent proof slips, confirm payment details, and issue official branded receipts.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => navigateView('fee-verification')}
+                    className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-extrabold cursor-pointer shrink-0 transition-colors"
+                  >
+                    Review Payment Queue ({pendingProofCount})
+                  </button>
                 </div>
               )}
 

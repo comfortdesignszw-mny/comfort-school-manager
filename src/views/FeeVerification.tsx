@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db, getCurrentSession, getSettings } from '../db';
 import {
@@ -11,12 +11,19 @@ import {
   WifiOff,
   FileImage,
   RotateCcw,
+  Printer,
+  Download,
+  X,
+  Phone,
+  Mail,
+  Bell,
 } from 'lucide-react';
 import type { FeeTransaction, PaymentProof, UserRole } from '../types';
 import { apiFetch, canCallCloudApi } from '../services/apiClient';
 import { getR2FileUrl } from '../services/r2FileService';
-import { pullCloudTruth } from '../services/cloudSyncService';
+import { flushPendingCloudMutations, pullCloudTruth } from '../services/cloudSyncService';
 import { getSyncStatus, subscribeSyncStatus, syncPendingQueue, type SyncStatusState } from '../services/syncService';
+import { buildFeeReceiptHtml, saveHtmlAsPdfFile } from '../utils/pdf';
 
 const ALLOWED_FEE_VERIFIER_ROLES = new Set<UserRole>(['PlatformOwner', 'TenantAdmin', 'HeadTeacher', 'Bursar']);
 
@@ -33,6 +40,13 @@ export default function FeeVerification() {
   const [actionReason, setActionReason] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [receiptModal, setReceiptModal] = useState<{
+    html: string;
+    filename: string;
+    receiptNo: string;
+    studentName: string;
+  } | null>(null);
+  const receiptIframeRef = useRef<HTMLIFrameElement | null>(null);
 
   useEffect(() => {
     return subscribeSyncStatus(setSyncStatus);
@@ -40,6 +54,22 @@ export default function FeeVerification() {
 
   const isOfflineBlocked =
     syncStatus.state === 'offline' || !!syncStatus.noBackend || !canCallCloudApi();
+
+  const schoolRecord = useLiveQuery(() => db.schools.get(activeSchoolId), [activeSchoolId]);
+
+  const allStudents =
+    useLiveQuery(async () => {
+      if (!canVerifyFees) return [];
+      const rows = await db.students.toArray();
+      return rows.filter((s) => (s.schoolId || 'comfort-academy') === activeSchoolId);
+    }, [activeSchoolId, canVerifyFees]) || [];
+
+  const allClasses =
+    useLiveQuery(async () => {
+      if (!canVerifyFees) return [];
+      const rows = await db.classes.toArray();
+      return rows.filter((c) => (c.schoolId || 'comfort-academy') === activeSchoolId);
+    }, [activeSchoolId, canVerifyFees]) || [];
 
   const proofs =
     useLiveQuery(async () => {
@@ -54,6 +84,94 @@ export default function FeeVerification() {
       const all = await db.fees.reverse().toArray();
       return all.filter((f) => (f.schoolId || 'comfort-academy') === activeSchoolId);
     }, [activeSchoolId, canVerifyFees]) || [];
+
+  const currency = schoolRecord?.currency || settings.currency || 'USD';
+  const standardFee = schoolRecord?.standardFeeAmount ?? settings.standardFeeAmount ?? 450;
+
+  const receiptBranding = useMemo(
+    () => ({
+      name: schoolRecord?.name || settings.schoolName || 'Comfort School Manager',
+      motto: schoolRecord?.motto || settings.schoolMotto || '',
+      logo: schoolRecord?.logo || settings.schoolLogo || '',
+      phone: schoolRecord?.phone || settings.schoolPhone || '',
+      email: schoolRecord?.email || settings.schoolContact || '',
+      address: schoolRecord?.address || settings.schoolAddress || '',
+      themeColor: settings.themeColor || '#0056b3',
+      currency,
+      standardFeeAmount: standardFee,
+    }),
+    [schoolRecord, settings, currency, standardFee]
+  );
+
+  const studentMap = useMemo(() => {
+    const m = new Map<number, (typeof allStudents)[number]>();
+    allStudents.forEach((s) => {
+      if (s.id !== undefined) m.set(s.id, s);
+    });
+    return m;
+  }, [allStudents]);
+
+  const classMap = useMemo(() => {
+    const m = new Map<number, (typeof allClasses)[number]>();
+    allClasses.forEach((c) => {
+      if (c.id !== undefined) m.set(c.id, c);
+    });
+    return m;
+  }, [allClasses]);
+
+  const pendingProofCount = useMemo(
+    () => proofs.filter((p) => p.status === 'Pending').length,
+    [proofs]
+  );
+
+  const openReceiptForProof = (proof: PaymentProof, officialReceiptOverride?: string) => {
+    const student = studentMap.get(proof.studentId);
+    const cls = student?.schoolData?.classId !== undefined ? classMap.get(student.schoolData.classId) : undefined;
+    const expectedAmount = cls?.feeAmount ?? standardFee;
+    const matchingFee = allFees.find(
+      (f) =>
+        f.reversalStatus !== 'Reversed' &&
+        ((officialReceiptOverride && f.receiptNumber === officialReceiptOverride) ||
+          (proof.officialReceiptNumber &&
+            (f.officialReceiptNumber === proof.officialReceiptNumber || f.receiptNumber === proof.officialReceiptNumber)) ||
+          (proof.reference && f.referenceCode === proof.reference && f.studentId === proof.studentId))
+    );
+    const receiptNo =
+      officialReceiptOverride ||
+      proof.officialReceiptNumber ||
+      matchingFee?.officialReceiptNumber ||
+      matchingFee?.receiptNumber ||
+      `REC-${new Date().getFullYear()}-${String(proof.id || '0').padStart(4, '0')}`;
+
+    const html = buildFeeReceiptHtml({
+      studentName: proof.studentName,
+      studentCode: student?.nationalId,
+      className: proof.studentClassName || cls?.name,
+      branding: receiptBranding,
+      transaction: {
+        date: matchingFee?.date || proof.date || new Date().toISOString(),
+        termOrMonth: proof.termOrMonth || matchingFee?.termOrMonth || 'Term Current',
+        amount: Number(proof.amount || 0),
+        expectedAmount,
+        status: matchingFee?.status || (Number(proof.amount || 0) >= expectedAmount ? 'Paid' : 'Partial'),
+        paymentMethod: proof.method,
+        receiptNumber: receiptNo,
+        officialReceiptNumber: receiptNo,
+        paymentReference: proof.reference,
+        verificationStatus: 'Verified',
+        verifiedBy: matchingFee?.verifiedBy || proof.reviewedBy || session?.fullName || 'Bursar',
+        recordedBy: proof.submittedBy,
+        approvalReason: proof.approvalReason || (proof.submittedBy ? `Paid via parent: ${proof.submittedBy}` : undefined),
+      },
+    });
+    const safeName = proof.studentName.replace(/[^a-zA-Z0-9_-]+/g, '_');
+    setReceiptModal({
+      html,
+      filename: `${safeName}_${receiptNo}.pdf`,
+      receiptNo,
+      studentName: proof.studentName,
+    });
+  };
 
   const unverifiedEcoBankFees = useMemo(
     () =>
@@ -149,20 +267,61 @@ export default function FeeVerification() {
         return;
       }
 
+      let issuedReceiptNo = res.data?.officialReceiptNumber || '';
       if (alsoCreateFeeFromProof && (action === 'approve' || action === 'verify')) {
-        const officialReceipt = res.data?.officialReceiptNumber || `REC-${new Date().getFullYear()}-${recordId.slice(-4)}`;
-        const alreadyHasFee = allFees.some(
+        const officialReceipt =
+          issuedReceiptNo || `REC-${new Date().getFullYear()}-${recordId.slice(-4).toUpperCase()}`;
+        issuedReceiptNo = officialReceipt;
+        const targetStudent = studentMap.get(alsoCreateFeeFromProof.studentId);
+        const targetClass =
+          targetStudent?.schoolData?.classId !== undefined
+            ? classMap.get(targetStudent.schoolData.classId)
+            : undefined;
+        const expectedAmount = targetClass?.feeAmount ?? standardFee;
+        const existingPaidForStudent = allFees
+          .filter(
+            (f) =>
+              f.studentId === alsoCreateFeeFromProof.studentId &&
+              f.reversalStatus !== 'Reversed' &&
+              (f.status === 'Paid' || f.status === 'Partial')
+          )
+          .reduce((sum, f) => sum + Number(f.amount || 0), 0);
+        const feeStatus: FeeTransaction['status'] =
+          expectedAmount <= 0 || existingPaidForStudent + Number(alsoCreateFeeFromProof.amount || 0) >= expectedAmount
+            ? 'Paid'
+            : 'Partial';
+        const nowIso = new Date().toISOString();
+
+        const existingFee = allFees.find(
           (f) =>
-            (f.referenceCode && alsoCreateFeeFromProof.reference && f.referenceCode === alsoCreateFeeFromProof.reference) ||
+            (f.referenceCode &&
+              alsoCreateFeeFromProof.reference &&
+              f.referenceCode === alsoCreateFeeFromProof.reference &&
+              f.studentId === alsoCreateFeeFromProof.studentId) ||
             f.receiptNumber === officialReceipt
         );
-        if (!alreadyHasFee) {
+        if (existingFee?.id) {
+          await db.fees.update(existingFee.id, {
+            receiptNumber: officialReceipt,
+            officialReceiptNumber: officialReceipt,
+            approvalStatus: 'Approved',
+            verificationStatus: 'Verified',
+            approvedBy: session?.fullName,
+            approvedAt: nowIso,
+            verifiedBy: session?.fullName,
+            verifiedAt: nowIso,
+            status: feeStatus,
+            updatedAt: nowIso,
+            syncStatus: 'Pending',
+          });
+        } else {
           await db.fees.add({
             schoolId: alsoCreateFeeFromProof.schoolId || activeSchoolId,
             studentId: alsoCreateFeeFromProof.studentId,
             studentName: alsoCreateFeeFromProof.studentName,
-            termOrMonth: 'Term Current',
+            termOrMonth: alsoCreateFeeFromProof.termOrMonth || 'Term Current',
             amount: alsoCreateFeeFromProof.amount,
+            expectedAmount,
             receiptNumber: officialReceipt,
             officialReceiptNumber: officialReceipt,
             paymentMethod: alsoCreateFeeFromProof.method,
@@ -170,15 +329,27 @@ export default function FeeVerification() {
             approvalStatus: 'Approved',
             verificationStatus: 'Verified',
             approvedBy: session?.fullName,
-            approvedAt: new Date().toISOString(),
+            approvedAt: nowIso,
             verifiedBy: session?.fullName,
-            verifiedAt: new Date().toISOString(),
-            date: new Date().toISOString(),
-            status: 'Paid',
-            syncStatus: 'Synced',
+            verifiedAt: nowIso,
+            date: nowIso,
+            status: feeStatus,
+            syncStatus: 'Pending',
+            updatedAt: nowIso,
           });
-          await syncPendingQueue();
         }
+
+        if (alsoCreateFeeFromProof.id) {
+          await db.paymentProofs.update(alsoCreateFeeFromProof.id, {
+            status: 'Approved',
+            officialReceiptNumber: officialReceipt,
+            reviewedBy: session?.fullName,
+            reviewedAt: nowIso,
+            updatedAt: nowIso,
+          });
+        }
+        await syncPendingQueue();
+        await flushPendingCloudMutations();
       }
 
       await pullCloudTruth({ schoolId: activeSchoolId, forceFull: false });
@@ -186,11 +357,18 @@ export default function FeeVerification() {
         type: 'success',
         text:
           action === 'approve' || action === 'verify'
-            ? `Payment ${action === 'verify' ? 'verified' : 'approved'} on server! Official receipt: ${res.data?.officialReceiptNumber || 'Issued'}`
+            ? `Payment ${action === 'verify' ? 'verified' : 'approved'} on server! Official receipt: ${issuedReceiptNo || 'Issued'}. Ledger updated.`
             : action === 'reject'
               ? 'Payment rejected and recorded in server audit log.'
               : 'Payment reversed on server and audited.',
       });
+
+      if (alsoCreateFeeFromProof && (action === 'approve' || action === 'verify')) {
+        openReceiptForProof(
+          { ...alsoCreateFeeFromProof, officialReceiptNumber: issuedReceiptNo, status: 'Approved', reviewedBy: session?.fullName },
+          issuedReceiptNo
+        );
+      }
     } finally {
       setBusyId(null);
     }
@@ -203,15 +381,23 @@ export default function FeeVerification() {
           <span className="bg-primary/10 text-primary text-xs px-2.5 py-1 rounded-full font-bold uppercase tracking-wider">Bursar Workspace</span>
           <h1 className="text-2xl font-black text-gray-900 dark:text-white mt-2">Payment Verification &amp; Approval Queue</h1>
           <p className="text-sm text-gray-500 mt-1">
-            Online-only Bursar approval. EcoCash &amp; Bank Transfers remain Unverified until manually checked against statements.
+            Online-only Bursar approval. Approving parent proof slips updates the fees ledger immediately and issues a branded school receipt.
           </p>
         </div>
-        {isOfflineBlocked && (
-          <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-100 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-xs font-extrabold shrink-0">
-            <WifiOff className="w-3.5 h-3.5" />
-            Approvals Need internet
-          </span>
-        )}
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {pendingProofCount > 0 && (
+            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500 text-white text-xs font-black shadow-xs">
+              <Bell className="w-3.5 h-3.5" />
+              {pendingProofCount} New Proof{pendingProofCount === 1 ? '' : 's'} Pending
+            </span>
+          )}
+          {isOfflineBlocked && (
+            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-100 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-xs font-extrabold">
+              <WifiOff className="w-3.5 h-3.5" />
+              Approvals Need internet
+            </span>
+          )}
+        </div>
       </div>
 
       {feedback && (
@@ -234,38 +420,70 @@ export default function FeeVerification() {
           </h2>
         </div>
         <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse min-w-[780px]">
+          <table className="w-full text-left border-collapse min-w-[920px]">
             <thead>
               <tr className="bg-slate-50 dark:bg-slate-950 text-[11px] font-bold uppercase text-slate-500 border-b border-slate-200 dark:border-slate-800">
-                <th className="py-3 px-4">Student</th>
-                <th className="py-3 px-4">Method</th>
-                <th className="py-3 px-4">Amount ({settings.currency})</th>
+                <th className="py-3 px-4">Child / Student</th>
+                <th className="py-3 px-4">Parent / Guardian</th>
+                <th className="py-3 px-4">Method &amp; Amount</th>
                 <th className="py-3 px-4">Reference &amp; Warnings</th>
                 <th className="py-3 px-4">Slip</th>
                 <th className="py-3 px-4">Status</th>
-                <th className="py-3 px-4 text-right">Online Actions</th>
+                <th className="py-3 px-4 text-right">Actions &amp; Receipt</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100 dark:divide-slate-800 text-sm">
               {proofs.length > 0 ? (
                 proofs.map((p) => {
                   const dupMsg = p.id ? duplicateProofIds.get(p.id) : p.duplicateWarning;
-                  const slipUrl = p.slipR2Key ? getR2FileUrl(p.slipR2Key) : p.proofUrl || '';
-                  const isDone = p.status === 'Verified' || p.status === 'Approved' || p.status === 'Rejected';
+                  const slipUrl = p.slipR2Key
+                    ? getR2FileUrl(p.slipR2Key)
+                    : p.proofUrl || (p.slipImage?.startsWith('data:image/') ? p.slipImage : '');
+                  const isApproved = p.status === 'Verified' || p.status === 'Approved';
+                  const isDone = isApproved || p.status === 'Rejected';
+                  const student = studentMap.get(p.studentId);
+                  const clsName =
+                    p.studentClassName ||
+                    (student?.schoolData?.classId !== undefined
+                      ? classMap.get(student.schoolData.classId)?.name
+                      : undefined) ||
+                    'Unassigned';
                   return (
                     <tr key={p.id}>
                       <td className="py-3 px-4">
                         <div className="font-bold text-gray-900 dark:text-white">{p.studentName}</div>
-                        <div className="text-xs text-gray-500">By: {p.submittedBy}</div>
+                        <div className="text-xs text-primary font-semibold">{clsName}</div>
+                        <div className="text-[11px] text-gray-500">{p.termOrMonth || 'Term Current'} &bull; {p.date}</div>
+                      </td>
+                      <td className="py-3 px-4 space-y-0.5">
+                        <div className="font-bold text-gray-800 dark:text-slate-100 text-xs">{p.submittedBy}</div>
+                        {p.submittedByUsername && (
+                          <div className="text-[11px] font-mono text-primary">@{p.submittedByUsername}</div>
+                        )}
+                        {p.submittedByPhone && (
+                          <div className="text-[11px] text-gray-500 inline-flex items-center gap-1 mr-2">
+                            <Phone className="w-3 h-3" /> {p.submittedByPhone}
+                          </div>
+                        )}
+                        {p.submittedByEmail && (
+                          <div className="text-[11px] text-gray-500 flex items-center gap-1 truncate max-w-[180px]">
+                            <Mail className="w-3 h-3 shrink-0" /> {p.submittedByEmail}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-4">
-                        <span className="font-semibold text-primary">{p.method}</span>
-                      </td>
-                      <td className="py-3 px-4 font-black">
-                        {settings.currency} {p.amount.toFixed(2)}
+                        <div className="font-black text-gray-900 dark:text-white">
+                          {currency} {p.amount.toFixed(2)}
+                        </div>
+                        <div className="text-xs font-semibold text-primary">{p.method}</div>
                       </td>
                       <td className="py-3 px-4 space-y-1">
                         <code className="bg-gray-100 dark:bg-slate-800 px-2 py-1 rounded font-mono text-xs">{p.reference}</code>
+                        {p.officialReceiptNumber && (
+                          <div className="text-[11px] font-mono font-bold text-emerald-700 dark:text-emerald-400">
+                            Receipt: {p.officialReceiptNumber}
+                          </div>
+                        )}
                         {dupMsg && (
                           <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 text-[11px] font-bold">
                             <AlertTriangle className="w-3 h-3 shrink-0" />
@@ -292,21 +510,30 @@ export default function FeeVerification() {
                       <td className="py-3 px-4">
                         <span
                           className={`px-2.5 py-1 rounded-full text-xs font-bold inline-flex items-center gap-1 ${
-                            p.status === 'Verified' || p.status === 'Approved'
+                            isApproved
                               ? 'bg-emerald-100 text-emerald-800'
                               : p.status === 'Rejected'
                                 ? 'bg-rose-100 text-rose-800'
                                 : 'bg-amber-100 text-amber-800'
                           }`}
                         >
-                          {(p.status === 'Verified' || p.status === 'Approved') && <CheckCircle className="w-3.5 h-3.5" />}
+                          {isApproved && <CheckCircle className="w-3.5 h-3.5" />}
                           {p.status === 'Pending' && <Clock className="w-3.5 h-3.5" />}
                           {p.status === 'Rejected' && <XCircle className="w-3.5 h-3.5" />}
                           {p.status}
                         </span>
                       </td>
                       <td className="py-3 px-4 text-right">
-                        {!isDone && p.id && (
+                        {isApproved ? (
+                          <button
+                            type="button"
+                            onClick={() => openReceiptForProof(p)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-primary hover:bg-primary/90 text-white rounded-lg text-xs font-bold transition-colors cursor-pointer"
+                          >
+                            <Printer className="w-3.5 h-3.5" />
+                            Print Receipt
+                          </button>
+                        ) : !isDone && p.id ? (
                           <div className="flex justify-end gap-2">
                             <button
                               type="button"
@@ -328,7 +555,7 @@ export default function FeeVerification() {
                               {isOfflineBlocked ? 'Needs internet' : 'Reject'}
                             </button>
                           </div>
-                        )}
+                        ) : null}
                       </td>
                     </tr>
                   );
@@ -539,6 +766,64 @@ export default function FeeVerification() {
               </button>
             </div>
             <img src={previewUrl} alt="Payment proof" className="max-h-[70vh] mx-auto rounded-xl object-contain" />
+          </div>
+        </div>
+      )}
+
+      {/* Branded Official Fee Receipt Preview & Print/PDF Modal */}
+      {receiptModal && (
+        <div
+          className="fixed inset-0 bg-black/70 z-[95] flex items-center justify-center p-4 backdrop-blur-xs"
+          onClick={() => setReceiptModal(null)}
+        >
+          <div
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl max-w-3xl w-full overflow-hidden shadow-2xl flex flex-col max-h-[90vh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="font-black text-base text-slate-900 dark:text-white">
+                  Official Branded Receipt &mdash; {receiptModal.receiptNo}
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Student: <strong>{receiptModal.studentName}</strong> &bull; School: {receiptBranding.name}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => receiptIframeRef.current?.contentWindow?.print()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-bold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5 text-primary" />
+                  Print
+                </button>
+                <button
+                  type="button"
+                  onClick={() => saveHtmlAsPdfFile(receiptModal.html, receiptModal.filename)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-primary text-white text-xs font-bold hover:bg-primary/90 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Download PDF
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setReceiptModal(null)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  aria-label="Close receipt preview"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 bg-slate-100 dark:bg-slate-950 p-3 overflow-auto">
+              <iframe
+                ref={receiptIframeRef}
+                title={`Receipt ${receiptModal.receiptNo}`}
+                srcDoc={receiptModal.html}
+                className="w-full h-[520px] bg-white rounded-xl border border-slate-200 dark:border-slate-800"
+              />
+            </div>
           </div>
         </div>
       )}

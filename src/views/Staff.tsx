@@ -1,6 +1,8 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { db, getCurrentSession } from '../db';
+import { db, autoLinkStaffAccounts, getCurrentSession } from '../db';
+import { dedupeStaff, countUnifiedStaff, normalizeStaffCompact, normalizeStaffText } from '../utils/staffStats';
+import { flushPendingCloudMutations, pullCloudTruth } from '../services/cloudSyncService';
 import {
   Plus,
   X,
@@ -220,10 +222,23 @@ export default function StaffView() {
   const [copiedCreds, setCopiedCreds] = useState(false);
   const [notice, setNotice] = useState<{ type: 'info' | 'error'; text: string } | null>(null);
 
-  const staffList = useLiveQuery(async () => {
+  useEffect(() => {
+    let cancelled = false;
+    void autoLinkStaffAccounts(activeSchoolId);
+    void pullCloudTruth({ schoolId: activeSchoolId, forceFull: false }).then(() => {
+      if (!cancelled) void autoLinkStaffAccounts(activeSchoolId);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSchoolId]);
+
+  const rawStaffList = useLiveQuery(async () => {
     const all = await db.staff.toArray();
     return all.filter((s) => !s.schoolId || s.schoolId === activeSchoolId);
   }, [activeSchoolId]) || [];
+
+  const staffList = useMemo(() => dedupeStaff(rawStaffList), [rawStaffList]);
 
   const schoolUsers = useLiveQuery(async () => {
     const all = await db.users.toArray();
@@ -264,17 +279,53 @@ export default function StaffView() {
     };
   }, [schoolUsers]);
 
+  const getTeacherAssignments = useMemo(() => {
+    return (member: StaffType, linkedUser?: UserAccount) => {
+      const memberName = normalizeStaffText(member.fullName);
+      const memberUser = normalizeStaffCompact(member.username || linkedUser?.username);
+      const userAssignedClassIds = new Set<number>(linkedUser?.assignedClassIds || []);
+      const homeroomClasses: string[] = [];
+      const subjectsList: string[] = [];
+
+      for (const cls of schoolClasses) {
+        const clsTeacherName = normalizeStaffText(cls.assignedTeacherName);
+        const clsTeacherUser = normalizeStaffCompact(cls.assignedTeacherName);
+        const isHomeroom =
+          (cls.id !== undefined && userAssignedClassIds.has(cls.id)) ||
+          (memberName && clsTeacherName === memberName) ||
+          (memberUser && clsTeacherUser === memberUser);
+        if (isHomeroom) homeroomClasses.push(cls.name);
+
+        if (Array.isArray(cls.subjectTeachers)) {
+          for (const st of cls.subjectTeachers) {
+            const stName = normalizeStaffText(st.teacherName);
+            const stUser = normalizeStaffCompact(st.teacherUsername || st.teacherName);
+            if (
+              (linkedUser?.id && st.teacherId === linkedUser.id) ||
+              (memberName && stName === memberName) ||
+              (memberUser && stUser === memberUser)
+            ) {
+              subjectsList.push(`${cls.name}: ${st.subject}`);
+            }
+          }
+        }
+      }
+      return { homeroomClasses, subjectsList, hasAny: homeroomClasses.length > 0 || subjectsList.length > 0 };
+    };
+  }, [schoolClasses]);
+
   const stats = useMemo(() => {
     let withLogin = 0;
     staffList.forEach((m) => {
       if (findLinkedUser(m)) withLogin += 1;
     });
+    const unifiedTotal = countUnifiedStaff(rawStaffList, schoolUsers);
     return {
-      total: staffList.length,
+      total: Math.max(staffList.length, unifiedTotal),
       withLogin,
-      withoutLogin: staffList.length - withLogin,
+      withoutLogin: Math.max(0, staffList.length - withLogin),
     };
-  }, [staffList, findLinkedUser]);
+  }, [staffList, rawStaffList, schoolUsers, findLinkedUser]);
 
   const handleResetPin = async (member: StaffType, user: UserAccount) => {
     if (!canManageLogins || !session) return;
@@ -370,6 +421,7 @@ export default function StaffView() {
     } else {
       await db.staff.delete(member.id!);
     }
+    void flushPendingCloudMutations();
 
     setStaffToDelete(null);
   };
@@ -502,6 +554,38 @@ export default function StaffView() {
                   </div>
 
                   <div className="space-y-1.5 text-sm text-gray-600 dark:text-slate-300">
+                    {(() => {
+                      const roleLower = (member.title || '').toLowerCase();
+                      const isTeaching =
+                        roleLower.includes('teacher') ||
+                        roleLower.includes('lecturer') ||
+                        linkedUser?.role === 'Teacher';
+                      if (!isTeaching) return null;
+                      const assigned = getTeacherAssignments(member, linkedUser);
+                      if (!assigned.hasAny) {
+                        return (
+                          <div className="p-2 rounded-xl bg-sky-50 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800/40 text-xs font-semibold text-sky-800 dark:text-sky-300 flex items-center gap-1.5">
+                            <BookOpen className="w-3.5 h-3.5 shrink-0" />
+                            <span>Waiting to be assigned Class(es) or Subject(s)</span>
+                          </div>
+                        );
+                      }
+                      return (
+                        <div className="p-2 rounded-xl bg-indigo-50/80 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800/40 text-xs text-indigo-800 dark:text-indigo-200 space-y-1">
+                          {assigned.homeroomClasses.length > 0 && (
+                            <div className="font-semibold">
+                              Class Teacher: {assigned.homeroomClasses.join(', ')}
+                            </div>
+                          )}
+                          {assigned.subjectsList.length > 0 && (
+                            <div className="text-[11px] opacity-90">
+                              Subjects: {assigned.subjectsList.slice(0, 4).join(' • ')}
+                              {assigned.subjectsList.length > 4 ? ` +${assigned.subjectsList.length - 4} more` : ''}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                     {member.contact && (
                       <div className="flex justify-between gap-2">
                         <span className="text-gray-400">Phone:</span>
@@ -968,8 +1052,11 @@ function StaffFormModal({
   onCredentialsIssued,
 }: StaffFormModalProps) {
   const session = getCurrentSession();
+  const STANDARD_TITLES = ['Teacher', 'Lecturer', 'Bursar', 'Principal', 'Dean', 'Administrator', 'Librarian', 'Support Staff'];
+  const isInitialCustom = !!staff?.title && !STANDARD_TITLES.includes(staff.title) && staff.title !== 'Other';
   const [fullName, setFullName] = useState(staff?.fullName || '');
-  const [title, setTitle] = useState(staff?.title || 'Teacher');
+  const [title, setTitle] = useState(isInitialCustom ? 'Other' : staff?.title || 'Teacher');
+  const [customTitle, setCustomTitle] = useState(isInitialCustom ? staff?.title || '' : '');
   const [contact, setContact] = useState(staff?.contact || '');
   const [email, setEmail] = useState(staff?.email || '');
   const [status, setStatus] = useState<'Active' | 'Inactive'>(staff?.status || 'Active');
@@ -998,7 +1085,7 @@ function StaffFormModal({
   const handleTitleChange = (val: string) => {
     setTitle(val);
     if (!roleTouched) {
-      setLoginRole(mapTitleToRole(val));
+      setLoginRole(mapTitleToRole(val === 'Other' ? customTitle || 'Other' : val));
     }
   };
 
@@ -1011,6 +1098,11 @@ function StaffFormModal({
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    const resolvedTitle = title === 'Other' ? customTitle.trim() : title;
+    if (!resolvedTitle) {
+      setError('Please specify the staff role / designation for "Other".');
+      return;
+    }
     setSaving(true);
     try {
       const data: StaffType = {
@@ -1018,7 +1110,7 @@ function StaffFormModal({
         userId: staff?.userId || existingLinkedUser?.id,
         username: staff?.username || existingLinkedUser?.username,
         fullName: fullName.trim(),
-        title,
+        title: resolvedTitle,
         contact: contact.trim(),
         email: email.trim(),
         status,
@@ -1064,6 +1156,7 @@ function StaffFormModal({
       } else {
         savedStaffId = (await db.staff.add(data)) as number;
       }
+      void flushPendingCloudMutations();
 
       if (canCreateInline && createLogin && session) {
         const result = await createLoginForStaff({
@@ -1141,8 +1234,21 @@ function StaffFormModal({
                 <option value="Administrator">Administrator</option>
                 <option value="Librarian">Librarian</option>
                 <option value="Support Staff">Support Staff</option>
-                <option value="Other">Other</option>
+                <option value="Other">Other (Specify below)</option>
               </select>
+              {title === 'Other' && (
+                <input
+                  required
+                  type="text"
+                  value={customTitle}
+                  onChange={(e) => {
+                    setCustomTitle(e.target.value);
+                    if (!roleTouched) setLoginRole(mapTitleToRole(e.target.value));
+                  }}
+                  className="input-field mt-2"
+                  placeholder="Specify staff role (e.g. Lab Technician, Driver, Matron)"
+                />
+              )}
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">

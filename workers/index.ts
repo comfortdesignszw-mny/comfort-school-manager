@@ -1626,6 +1626,172 @@ async function ensureStudentRecordAndLinkInCloud(
 }
 
 /**
+ * Ensure a Staff-role Auth user (Teacher, Bursar, HeadTeacher, TenantAdmin, Admissions)
+ * is linked to exactly ONE staff record in D1 (cloud_sync_records table_name='staff').
+ * Never creates duplicates when an admin created a staff record first and the user
+ * logs in with the same username, email, or full name.
+ */
+async function ensureStaffRecordAndLinkInCloud(
+  db: D1Database,
+  schoolId: string,
+  params: {
+    userId: string;
+    username: string;
+    fullName: string;
+    role: string;
+    email?: string | null;
+    phone?: string | null;
+  }
+): Promise<void> {
+  const role = String(params.role || "").trim();
+  if (!role || role === "Student" || role === "Parent" || role === "PlatformOwner") return;
+
+  const myUserId = String(params.userId || "").trim();
+  const myUsername = normalizeCompactId(params.username);
+  const myEmail = normalizeNameForMatch(params.email);
+  const myFullName = normalizeNameForMatch(params.fullName);
+
+  const staffRows = await db
+    .prepare(
+      `SELECT record_id, payload, version FROM cloud_sync_records
+       WHERE LOWER(school_id) = LOWER(?) AND table_name = 'staff' AND deleted_at IS NULL`
+    )
+    .bind(schoolId)
+    .all<{ record_id: string; payload: string; version: number | null }>();
+
+  const parsed: Array<{
+    recordId: string;
+    data: Record<string, unknown>;
+    numId: number;
+  }> = [];
+  let maxNumId = 0;
+
+  for (const row of staffRows.results || []) {
+    try {
+      const data = JSON.parse(row.payload) as Record<string, unknown>;
+      if (!data || typeof data !== "object") continue;
+      const numId = Number(data.id ?? row.record_id);
+      if (Number.isFinite(numId) && numId > maxNumId) maxNumId = numId;
+      parsed.push({
+        recordId: String(row.record_id),
+        data,
+        numId: Number.isFinite(numId) && numId > 0 ? numId : 0,
+      });
+    } catch {
+      // ignore malformed payload
+    }
+  }
+
+  const matched =
+    parsed.find((s) => myUserId && String(s.data.userId || "").trim() === myUserId) ||
+    parsed.find((s) => {
+      const uid = String(s.data.userId || "").trim();
+      if (uid && uid !== myUserId) return false;
+      const uname = normalizeCompactId(s.data.username);
+      const email = normalizeNameForMatch(s.data.email);
+      const fname = normalizeNameForMatch(s.data.fullName);
+      return (
+        (!!myUsername && uname === myUsername) ||
+        (!!myEmail && email === myEmail) ||
+        (!!myFullName && fname === myFullName)
+      );
+    });
+
+  const ts = nowIso();
+  const mapRoleTitle = (r: string): string => {
+    if (r === "Teacher") return "Teacher";
+    if (r === "Bursar") return "Bursar";
+    if (r === "HeadTeacher") return "Principal";
+    if (r === "TenantAdmin") return "Administrator";
+    if (r === "Admissions") return "Support Staff";
+    return "Other";
+  };
+
+  if (matched) {
+    const needsBackfill =
+      String(matched.data.userId || "").trim() !== myUserId ||
+      (!String(matched.data.username || "").trim() && !!params.username) ||
+      (!String(matched.data.email || "").trim() && !!params.email) ||
+      (!String(matched.data.contact || "").trim() && !!params.phone);
+    if (!needsBackfill) return;
+    const updatedPayload = {
+      ...matched.data,
+      userId: myUserId,
+      username: String(matched.data.username || params.username || "").trim(),
+      email: String(matched.data.email || params.email || "").trim() || undefined,
+      contact: String(matched.data.contact || params.phone || "").trim() || undefined,
+      updatedAt: ts,
+    };
+    try {
+      await db.batch([
+        db
+          .prepare(
+            `UPDATE cloud_sync_records
+             SET payload = ?, updated_at = ?, updated_by = ?, server_time = ?, version = COALESCE(version, 1) + 1
+             WHERE LOWER(school_id) = LOWER(?) AND table_name = 'staff' AND record_id = ? AND deleted_at IS NULL`
+          )
+          .bind(JSON.stringify(updatedPayload), ts, myUserId, ts, schoolId, matched.recordId),
+        appendChangeLogStmt(db, {
+          schoolId,
+          entity: "staff",
+          recordId: matched.recordId,
+          operation: "upsert",
+          time: ts,
+          updatedBy: myUserId,
+        }),
+      ]);
+    } catch {
+      // non-fatal best-effort link backfill
+    }
+    return;
+  }
+
+  const nextId = maxNumId > 0 ? maxNumId + 1 : 1001;
+  const recordId = String(nextId);
+  const newStaffPayload = {
+    id: nextId,
+    schoolId,
+    userId: myUserId,
+    username: String(params.username || "").trim(),
+    fullName: String(params.fullName || params.username || `Staff ${nextId}`).trim(),
+    title: mapRoleTitle(role),
+    email: params.email?.trim() || undefined,
+    contact: params.phone?.trim() || undefined,
+    status: "Active",
+    autoSyncedFromAuth: true,
+    updatedAt: ts,
+  };
+
+  try {
+    await db.batch([
+      db
+        .prepare(
+          `INSERT INTO cloud_sync_records (school_id, table_name, record_id, payload, updated_at, deleted_at, updated_by, version, device_time, server_time)
+           VALUES (?, 'staff', ?, ?, ?, NULL, ?, 1, ?, ?)
+           ON CONFLICT(school_id, table_name, record_id) DO UPDATE SET
+             payload = excluded.payload,
+             updated_at = excluded.updated_at,
+             deleted_at = NULL,
+             updated_by = excluded.updated_by,
+             server_time = excluded.server_time,
+             version = COALESCE(cloud_sync_records.version, 1) + 1`
+        )
+        .bind(schoolId, recordId, JSON.stringify(newStaffPayload), ts, myUserId, ts, ts),
+      appendChangeLogStmt(db, {
+        schoolId,
+        entity: "staff",
+        recordId,
+        operation: "upsert",
+        time: ts,
+        updatedBy: myUserId,
+      }),
+    ]);
+  } catch {
+    // non-fatal
+  }
+}
+
+/**
  * Resolve all Student IDs and record IDs linked strictly to an authenticated Parent user.
  */
 async function resolveParentStudentIdsFromCloud(
@@ -1640,6 +1806,19 @@ async function resolveParentStudentIdsFromCloud(
   const recordIds = new Set<string>();
   const myUserId = session.user_id;
   const myFullName = normalizeNameForMatch(session.full_name);
+
+  let myEmail = "";
+  let myPhoneDigits = "";
+  try {
+    const uRow = await db
+      .prepare(`SELECT email, phone FROM users WHERE id = ? AND deleted_at IS NULL LIMIT 1`)
+      .bind(myUserId)
+      .first<{ email: string | null; phone: string | null }>();
+    myEmail = normalizeNameForMatch(uRow?.email);
+    myPhoneDigits = String(uRow?.phone || "").replace(/\D/g, "");
+  } catch {
+    // ignore
+  }
 
   const studentRows = await db
     .prepare(
@@ -1657,11 +1836,18 @@ async function resolveParentStudentIdsFromCloud(
       const guardians = Array.isArray(data.guardianData)
         ? (data.guardianData as Array<Record<string, unknown>>)
         : [];
-      const guardianMatched = guardians.some(
-        (g) =>
-          g.userId === myUserId ||
-          (!!myFullName && normalizeNameForMatch(g.name) === myFullName)
-      );
+      const guardianMatched = guardians.some((g) => {
+        if (g.userId && g.userId === myUserId) return true;
+        if (myFullName && normalizeNameForMatch(g.name) === myFullName) return true;
+        if (myEmail && normalizeNameForMatch(g.email) === myEmail) return true;
+        if (myPhoneDigits && myPhoneDigits.length >= 7) {
+          const gPhone = String(g.phone || "").replace(/\D/g, "");
+          if (gPhone && gPhone.length >= 7 && (gPhone.endsWith(myPhoneDigits.slice(-7)) || myPhoneDigits.endsWith(gPhone.slice(-7)))) {
+            return true;
+          }
+        }
+        return false;
+      });
       if (guardianMatched || (Number.isFinite(numId) && studentIds.has(numId))) {
         if (Number.isFinite(numId) && numId > 0) studentIds.add(numId);
         recordIds.add(row.record_id);
@@ -1845,7 +2031,7 @@ function noticeVisibleToUser(
   const isStaffAdmin = role === "PlatformOwner" || role === "TenantAdmin" || role === "HeadTeacher";
   if (!isStaffAdmin) {
     if (role === "Teacher" && audience !== "All" && audience !== "Teachers") return false;
-    if (role === "Bursar" && audience !== "All" && audience !== "Teachers") return false;
+    if (role === "Bursar" && audience !== "All" && audience !== "Teachers" && audience !== "Bursar") return false;
     if (role === "Admissions" && audience !== "All" && audience !== "Teachers") return false;
     if (role === "Student" && audience !== "All" && audience !== "Students") return false;
     if (role === "Parent" && audience !== "All" && audience !== "Parents") return false;
@@ -2373,6 +2559,15 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
             fullName: userRow.full_name,
             linkedStudentIds,
           });
+        } else if (role !== "Parent" && role !== "PlatformOwner" && resolvedSchoolId) {
+          await ensureStaffRecordAndLinkInCloud(env.DB, resolvedSchoolId, {
+            userId: userRow.id,
+            username: userRow.username,
+            fullName: userRow.full_name,
+            role,
+            email: userRow.email,
+            phone: userRow.phone,
+          });
         }
 
         return noStoreJson(
@@ -2431,6 +2626,17 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
             username: session.username,
             fullName: session.full_name,
             linkedStudentIds,
+          });
+        } else if (
+          session.role !== "Parent" &&
+          session.role !== "PlatformOwner" &&
+          session.active_school_id
+        ) {
+          await ensureStaffRecordAndLinkInCloud(env.DB, session.active_school_id, {
+            userId: session.user_id,
+            username: session.username,
+            fullName: session.full_name,
+            role: session.role,
           });
         }
         return noStoreJson({
@@ -2675,7 +2881,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         const [schoolsRes, usersRes, syncRowsRes] = await Promise.all([
           env.DB.prepare(`SELECT id, status FROM schools WHERE deleted_at IS NULL`).all<{ id: string; status: string }>(),
           env.DB.prepare(
-            `SELECT u.id, u.username, u.full_name, u.linked_student_ids_json, m.school_id, m.role
+            `SELECT u.id, u.username, u.full_name, u.email, u.linked_student_ids_json, m.school_id, m.role
              FROM users u
              LEFT JOIN user_school_memberships m ON m.user_id = u.id AND m.is_active = 1 AND m.deleted_at IS NULL
              WHERE u.deleted_at IS NULL`
@@ -2683,6 +2889,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
             id: string;
             username: string;
             full_name: string;
+            email: string | null;
             linked_student_ids_json: string | null;
             school_id: string | null;
             role: string | null;
@@ -2690,18 +2897,18 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           env.DB.prepare(
             `SELECT school_id, table_name, record_id, payload
              FROM cloud_sync_records
-             WHERE deleted_at IS NULL AND table_name IN ('students', 'classes', 'staff', 'fees')`
+             WHERE deleted_at IS NULL AND table_name IN ('students', 'classes', 'staff', 'fees', 'paymentProofs')`
           ).all<{ school_id: string; table_name: string; record_id: string; payload: string }>(),
         ]);
 
         const bySchool: Record<
           string,
-          { students: number; classes: number; staff: number; users: number; feesCollected: number }
+          { students: number; classes: number; staff: number; users: number; feesCollected: number; pendingProofs: number }
         > = {};
         const ensureSchoolBucket = (sid: string) => {
           const key = sid.toLowerCase();
           if (!bySchool[key]) {
-            bySchool[key] = { students: 0, classes: 0, staff: 0, users: 0, feesCollected: 0 };
+            bySchool[key] = { students: 0, classes: 0, staff: 0, users: 0, feesCollected: 0, pendingProofs: 0 };
           }
           return bySchool[key];
         };
@@ -2716,6 +2923,11 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           string,
           Array<{ id: string; username: string; fullName: string; linkedStudentIds: number[] }>
         >();
+        const staffUsersBySchool = new Map<
+          string,
+          Array<{ id: string; username: string; fullName: string; role: string; email: string }>
+        >();
+
         for (const u of usersRes.results || []) {
           if (!seenUserIds.has(u.id)) {
             seenUserIds.add(u.id);
@@ -2723,8 +2935,8 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           }
           if (u.school_id) {
             ensureSchoolBucket(u.school_id).users += 1;
+            const skey = u.school_id.toLowerCase();
             if (u.role === "Student") {
-              const skey = u.school_id.toLowerCase();
               const arr = studentUsersBySchool.get(skey) || [];
               arr.push({
                 id: u.id,
@@ -2733,14 +2945,25 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
                 linkedStudentIds: parseLinkedStudentIds(u.linked_student_ids_json) || [],
               });
               studentUsersBySchool.set(skey, arr);
+            } else if (u.role && u.role !== "Parent" && u.role !== "PlatformOwner") {
+              const arr = staffUsersBySchool.get(skey) || [];
+              arr.push({
+                id: u.id,
+                username: u.username,
+                fullName: u.full_name,
+                role: u.role,
+                email: u.email || "",
+              });
+              staffUsersBySchool.set(skey, arr);
             }
           }
         }
 
         let totalClasses = 0;
-        let totalStaff = 0;
         let totalFeesCollected = 0;
+        let totalPendingProofs = 0;
         const seenStudentKeysBySchool = new Map<string, Array<{ id: string; userId: string; username: string; nationalId: string; fullName: string }>>();
+        const seenStaffKeysBySchool = new Map<string, Array<{ id: string; userId: string; username: string; email: string; fullName: string }>>();
 
         for (const r of syncRowsRes.results || []) {
           const skey = r.school_id.toLowerCase();
@@ -2770,7 +2993,6 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
                 list.push(entry);
                 seenStudentKeysBySchool.set(skey, list);
               } else {
-                // Backfill missing fields onto existing entry so subsequent checks match cleanly
                 const existing = list.find(
                   (ex) =>
                     (entry.id && ex.id === entry.id) ||
@@ -2790,8 +3012,31 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
             bucket.classes += 1;
             totalClasses += 1;
           } else if (r.table_name === "staff") {
-            bucket.staff += 1;
-            totalStaff += 1;
+            try {
+              const st = JSON.parse(r.payload) as Record<string, unknown>;
+              const list = seenStaffKeysBySchool.get(skey) || [];
+              const entry = {
+                id: String(st.id ?? r.record_id),
+                userId: typeof st.userId === "string" ? st.userId : "",
+                username: normalizeCompactId(st.username),
+                email: normalizeNameForMatch(st.email),
+                fullName: normalizeNameForMatch(st.fullName),
+              };
+              const isDup = list.some(
+                (ex) =>
+                  (entry.id && ex.id === entry.id) ||
+                  (entry.userId && ex.userId && ex.userId === entry.userId) ||
+                  (entry.username && ex.username && ex.username === entry.username) ||
+                  (entry.email && ex.email && ex.email === entry.email) ||
+                  (entry.fullName && ex.fullName && ex.fullName === entry.fullName)
+              );
+              if (!isDup) {
+                list.push(entry);
+                seenStaffKeysBySchool.set(skey, list);
+              }
+            } catch {
+              // ignore
+            }
           } else if (r.table_name === "fees") {
             try {
               const fee = JSON.parse(r.payload) as { amount?: number; status?: string; reversalStatus?: string };
@@ -2806,6 +3051,16 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
               }
             } catch {
               // ignore invalid fee JSON
+            }
+          } else if (r.table_name === "paymentProofs") {
+            try {
+              const proof = JSON.parse(r.payload) as { status?: string };
+              if (proof && proof.status === "Pending") {
+                bucket.pendingProofs += 1;
+                totalPendingProofs += 1;
+              }
+            } catch {
+              // ignore
             }
           }
         }
@@ -2838,16 +3093,43 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           totalStudents += count;
         }
 
+        // Compute deduplicated totalStaff per school including any unlinked Staff Auth accounts
+        let totalStaff = 0;
+        for (const skey of allSchoolKeys) {
+          const list = seenStaffKeysBySchool.get(skey) || [];
+          const staffUsers = staffUsersBySchool.get(skey) || [];
+          let extra = 0;
+          for (const su of staffUsers) {
+            const uComp = normalizeCompactId(su.username);
+            const uName = normalizeNameForMatch(su.fullName);
+            const uEmail = normalizeNameForMatch(su.email);
+            const matched = list.some(
+              (ex) =>
+                (ex.userId && ex.userId === su.id) ||
+                (uComp && ex.username === uComp) ||
+                (uEmail && ex.email === uEmail) ||
+                (uName && ex.fullName === uName)
+            );
+            if (!matched) extra += 1;
+          }
+          const count = list.length + extra;
+          ensureSchoolBucket(skey).staff = count;
+          totalStaff += count;
+        }
+
         return noStoreJson({
+          verifiedSource: "cloudflare-d1",
           serverTime: nowIso(),
           totals: {
             schools: (schoolsRes.results || []).length,
             pendingSchools: (schoolsRes.results || []).filter((s) => s.status === "Pending").length,
+            approvedSchools: (schoolsRes.results || []).filter((s) => s.status === "Approved").length,
             students: totalStudents,
             classes: totalClasses,
             staff: totalStaff,
             users: totalUsers,
             feesCollected: totalFeesCollected,
+            pendingProofs: totalPendingProofs,
           },
           bySchool,
         });
@@ -3044,6 +3326,15 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
             username,
             fullName,
             linkedStudentIds,
+          });
+        } else if (role !== "Parent" && role !== "PlatformOwner") {
+          await ensureStaffRecordAndLinkInCloud(env.DB, targetSchoolId, {
+            userId,
+            username,
+            fullName,
+            role,
+            email: body?.email || null,
+            phone: body?.phone || null,
           });
         }
 
@@ -3520,6 +3811,155 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         }
 
         return noStoreJson({ students: parsed });
+      }
+
+      // -------------------------------------------------------------
+      // READ-ONLY PARENTS DIRECTORY (Admin, HeadTeacher, Teacher, Bursar)
+      // -------------------------------------------------------------
+      if (url.pathname === "/api/parents/directory" && request.method === "GET") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session) return noStoreJson({ error: "Unauthorized" }, 401);
+        const allowed = new Set(["PlatformOwner", "TenantAdmin", "HeadTeacher", "Teacher", "Bursar"]);
+        if (!allowed.has(session.role)) {
+          return noStoreJson({ error: "Forbidden" }, 403);
+        }
+        const schoolId = resolveSchoolIdForSession(session, url.searchParams.get("schoolId"));
+        if (!schoolId) {
+          return noStoreJson({ error: "No active school bound to this session." }, 400);
+        }
+
+        const [parentUsersRes, studentsRes, classesRes, feesRes] = await Promise.all([
+          env.DB.prepare(
+            `SELECT u.id, u.username, u.full_name, u.email, u.phone, u.linked_student_ids_json
+             FROM users u
+             INNER JOIN user_school_memberships m ON m.user_id = u.id AND m.is_active = 1 AND m.deleted_at IS NULL
+             WHERE u.deleted_at IS NULL AND LOWER(m.school_id) = LOWER(?) AND m.role = 'Parent'
+             ORDER BY u.full_name ASC`
+          )
+            .bind(schoolId)
+            .all<{
+              id: string;
+              username: string;
+              full_name: string;
+              email: string | null;
+              phone: string | null;
+              linked_student_ids_json: string | null;
+            }>(),
+          env.DB.prepare(
+            `SELECT record_id, payload FROM cloud_sync_records
+             WHERE LOWER(school_id) = LOWER(?) AND table_name = 'students' AND deleted_at IS NULL`
+          )
+            .bind(schoolId)
+            .all<{ record_id: string; payload: string }>(),
+          env.DB.prepare(
+            `SELECT record_id, payload FROM cloud_sync_records
+             WHERE LOWER(school_id) = LOWER(?) AND table_name = 'classes' AND deleted_at IS NULL`
+          )
+            .bind(schoolId)
+            .all<{ record_id: string; payload: string }>(),
+          env.DB.prepare(
+            `SELECT record_id, payload FROM cloud_sync_records
+             WHERE LOWER(school_id) = LOWER(?) AND table_name = 'fees' AND deleted_at IS NULL`
+          )
+            .bind(schoolId)
+            .all<{ record_id: string; payload: string }>(),
+        ]);
+
+        const classNameMap = new Map<number, string>();
+        for (const r of classesRes.results || []) {
+          try {
+            const c = JSON.parse(r.payload) as Record<string, unknown>;
+            const cid = Number(c.id ?? r.record_id);
+            if (Number.isFinite(cid) && c.name) classNameMap.set(cid, String(c.name));
+          } catch {
+            // ignore
+          }
+        }
+
+        const studentsParsed: Array<Record<string, unknown>> = [];
+        for (const r of studentsRes.results || []) {
+          try {
+            const s = JSON.parse(r.payload) as Record<string, unknown>;
+            if (!s || typeof s !== "object") continue;
+            const sid = Number(s.id ?? r.record_id);
+            studentsParsed.push({ ...s, id: Number.isFinite(sid) ? sid : r.record_id });
+          } catch {
+            // ignore
+          }
+        }
+
+        const activeFees: Array<Record<string, unknown>> = [];
+        for (const r of feesRes.results || []) {
+          try {
+            const f = JSON.parse(r.payload) as Record<string, unknown>;
+            if (f && f.reversalStatus !== "Reversed") activeFees.push(f);
+          } catch {
+            // ignore
+          }
+        }
+
+        const parents = (parentUsersRes.results || []).map((p) => {
+          const explicitIds = new Set<number>(parseLinkedStudentIds(p.linked_student_ids_json) || []);
+          const pName = normalizeNameForMatch(p.full_name);
+          const pEmail = normalizeNameForMatch(p.email);
+          const pPhoneDigits = String(p.phone || "").replace(/\D/g, "");
+
+          const linkedChildren = studentsParsed
+            .filter((s) => {
+              const sid = Number(s.id);
+              if (Number.isFinite(sid) && explicitIds.has(sid)) return true;
+              const guardians = Array.isArray(s.guardianData)
+                ? (s.guardianData as Array<Record<string, unknown>>)
+                : [];
+              return guardians.some((g) => {
+                if (g.userId && g.userId === p.id) return true;
+                if (pName && normalizeNameForMatch(g.name) === pName) return true;
+                if (pEmail && normalizeNameForMatch(g.email) === pEmail) return true;
+                if (pPhoneDigits.length >= 7) {
+                  const gp = String(g.phone || "").replace(/\D/g, "");
+                  if (gp.length >= 7 && (gp.endsWith(pPhoneDigits.slice(-7)) || pPhoneDigits.endsWith(gp.slice(-7)))) {
+                    return true;
+                  }
+                }
+                return false;
+              });
+            })
+            .map((s) => {
+              const sid = Number(s.id);
+              const sd = s.schoolData as Record<string, unknown> | undefined;
+              const cid = Number(sd?.classId);
+              const sName = normalizeNameForMatch(s.fullName);
+              const childFees = activeFees.filter((f) => {
+                const fSid = Number(f.studentId);
+                if (Number.isFinite(sid) && Number.isFinite(fSid) && fSid === sid) return true;
+                return !!sName && normalizeNameForMatch(f.studentName) === sName;
+              });
+              const totalPaid = childFees
+                .filter((f) => f.status === "Paid" || f.status === "Partial")
+                .reduce((sum, f) => sum + (Number(f.amount) || 0), 0);
+              const hasPaid = childFees.some((f) => f.status === "Paid");
+              const hasPartial = childFees.some((f) => f.status === "Partial");
+              return {
+                id: sid,
+                fullName: String(s.fullName || ""),
+                nationalId: String(s.nationalId || ""),
+                className: Number.isFinite(cid) ? classNameMap.get(cid) || `Class #${cid}` : "Unassigned",
+                feeStatus: hasPaid ? "Paid" : hasPartial ? "Part Paid" : "Not Paid",
+                totalPaid,
+              };
+            });
+
+          return {
+            id: p.id,
+            username: p.username,
+            fullName: p.full_name,
+            email: p.email || "",
+            phone: p.phone || "",
+            linkedChildren,
+          };
+        });
+
+        return noStoreJson({ parents });
       }
 
       // -------------------------------------------------------------
@@ -4697,9 +5137,12 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           if (session.role === "Parent" && parentIdentity && table === "paymentProofs") {
             const sid = Number(dataObj.studentId);
             if (!Number.isFinite(sid) || !parentIdentity.studentIds.has(sid)) continue;
-            // Parents cannot self-approve payment proofs
+            // Parents cannot self-approve payment proofs; stamp verified parent identity from session
             dataObj.status = "Pending";
             dataObj.verificationStatus = "Unverified";
+            dataObj.submittedBy = session.full_name || String(dataObj.submittedBy || "Parent");
+            dataObj.submittedById = session.user_id;
+            dataObj.submittedByUsername = session.username;
           }
 
           if (table === "fees" && !m.deleted) {
@@ -4757,6 +5200,49 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
                 details: `${m.deleted ? "Deleted" : "Updated"} ${table} #${recordId} via cloud sync.`,
                 request,
                 time: serverTime,
+              })
+            );
+          }
+          if (table === "paymentProofs" && !m.deleted && dataObj.status === "Pending") {
+            const alertId = `proof-alert-${recordId}`;
+            const parentName = String(dataObj.submittedBy || session.full_name || "Parent");
+            const studentLabel = String(dataObj.studentName || `Student #${dataObj.studentId || ""}`).trim();
+            const methodLabel = String(dataObj.method || "Fee Payment");
+            const amtLabel = Number(dataObj.amount || 0).toFixed(2);
+            const refLabel = String(dataObj.reference || "N/A");
+            const alertPayload = {
+              id: alertId,
+              schoolId,
+              date: serverTime,
+              author: parentName,
+              authorId: session.user_id,
+              title: `Payment Proof Submitted — ${studentLabel}`,
+              content: `${parentName} submitted ${methodLabel} proof of payment (${amtLabel}) for ${studentLabel}. Ref: ${refLabel}. Open Payment Verification & Approval Queue to review and issue a branded receipt.`,
+              audience: "Bursar",
+              category: "payment_proof",
+              updatedAt: serverTime,
+            };
+            stmts.push(
+              env.DB.prepare(
+                `INSERT INTO cloud_sync_records (school_id, table_name, record_id, payload, updated_at, deleted_at, updated_by, version, device_time, server_time)
+                 VALUES (?, 'notices', ?, ?, ?, NULL, ?, 1, ?, ?)
+                 ON CONFLICT(school_id, table_name, record_id) DO UPDATE SET
+                   payload = excluded.payload,
+                   updated_at = excluded.updated_at,
+                   deleted_at = NULL,
+                   updated_by = excluded.updated_by,
+                   server_time = excluded.server_time,
+                   version = COALESCE(cloud_sync_records.version, 1) + 1`
+              ).bind(schoolId, alertId, JSON.stringify(alertPayload), serverTime, session.user_id, serverTime, serverTime)
+            );
+            stmts.push(
+              appendChangeLogStmt(env.DB, {
+                schoolId,
+                entity: "notices",
+                recordId: alertId,
+                operation: "upsert",
+                time: serverTime,
+                updatedBy: session.user_id,
               })
             );
           }
