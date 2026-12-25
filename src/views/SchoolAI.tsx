@@ -24,7 +24,10 @@ export default function SchoolAI() {
   }, []);
 
   const isOfflineBlocked =
-    syncStatus.state === 'offline' || !!syncStatus.noBackend || !canCallCloudApi();
+    syncStatus.state === 'offline' ||
+    syncStatus.state === 'no-server' ||
+    !!syncStatus.noBackend ||
+    !canCallCloudApi();
 
   const handleAsk = async (e: React.FormEvent) => {
     e.preventDefault();

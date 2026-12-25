@@ -117,7 +117,11 @@ export default function UserManagement() {
 
   useEffect(() => subscribeSyncStatus(setSyncStatus), []);
 
-  const isOfflineBlocked = syncStatus.state === 'offline' || !!syncStatus.noBackend || !canCallCloudApi();
+  const isOfflineBlocked =
+    syncStatus.state === 'offline' ||
+    syncStatus.state === 'no-server' ||
+    !!syncStatus.noBackend ||
+    !canCallCloudApi();
 
   useEffect(() => {
     if (!canManageUsers) return;
@@ -151,15 +155,9 @@ export default function UserManagement() {
     const unsub = subscribeCloudDataUpdated(() => {
       void loadCloudUsers();
     });
-    const timer = window.setInterval(() => {
-      if (!document.hidden && navigator.onLine) {
-        void loadCloudUsers();
-      }
-    }, 20000);
     return () => {
       cancelled = true;
       unsub();
-      window.clearInterval(timer);
     };
   }, [canManageUsers, activeSchoolId]);
 

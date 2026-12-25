@@ -568,7 +568,7 @@ export async function pullCloudTruth(options?: {
           hasMore: boolean;
           fullSnapshot?: boolean;
           changes: ChangeFeedEntry[];
-        }>(`/api/changes?${params.toString()}`, { timeoutMs: isFullSnapshot ? 15000 : 8000 });
+        }>(`/api/changes?${params.toString()}`, { timeoutMs: isFullSnapshot ? 15000 : 10000 });
 
         if (changesRes.authFailure) {
           return {

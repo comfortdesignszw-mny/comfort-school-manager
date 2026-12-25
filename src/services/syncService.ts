@@ -3,17 +3,16 @@ import type { ConflictRecord, School, SyncActionType, SyncQueueItem, UserAccount
 import { hashSecret } from '../utils/authCrypto';
 import {
   apiFetch,
+  canCallCloudApi,
   ensureCloudSession,
   getApiHealthStatus,
-  getLastServerContactAt,
-  onApiNetworkFailure,
-  onApiServerContact,
   restoreOnlineSession,
 } from './apiClient';
+import { connectionManager, PING_TIMEOUT_MS } from './connectionManager';
 import { flushFileOutboxForUser } from './r2FileService';
 
 export interface SyncStatusState {
-  state: 'online' | 'offline' | 'syncing';
+  state: 'online' | 'offline' | 'no-server' | 'syncing';
   pendingCount: number;
   failedCount?: number;
   conflictCount?: number;
@@ -66,89 +65,31 @@ let currentState: SyncStatusState = {
   accessRevokedWarning: null,
 };
 let isSyncRunning = false;
-let syncTimer: ReturnType<typeof setInterval> | null = null;
 let started = false;
-let onOnlineSyncTick: ((forceFull: boolean) => Promise<void>) | null = null;
+let onOnlineSyncTick: ((forceFull: boolean) => Promise<'ok' | 'network-error' | 'skip' | void>) | null = null;
 
-// Consecutive failure hysteresis so active Wi-Fi/mobile connections NEVER blink offline on a blip
-let consecutiveOfflineConfirmations = 0;
-let lastConfirmedOnlineAt = Date.now();
-const OFFLINE_CONFIRM_THRESHOLD_ONLINE = 3; // 3 consecutive failed health checks when browser reports connected
-const OFFLINE_CONFIRM_THRESHOLD_RADIO_OFF = 2; // 2 fast failed checks when browser reports radio off / Airplane mode
-const RECENT_CONTACT_GRACE_MS = 8000;
-
-export function registerOnlineSyncHandler(handler: ((forceFull: boolean) => Promise<void>) | null): void {
+export function registerOnlineSyncHandler(
+  handler: ((forceFull: boolean) => Promise<'ok' | 'network-error' | 'skip' | void>) | null
+): void {
   onOnlineSyncTick = handler;
 }
 
-export function reportOnlineConfirmed(patch?: Partial<SyncStatusState>): void {
-  consecutiveOfflineConfirmations = 0;
-  lastConfirmedOnlineAt = Date.now();
-  emit({
-    state: 'online',
-    source: 'cloud',
-    noBackend: false,
-    ...(patch || {}),
-  });
-}
-
-/**
- * Gate any offline transition behind consecutive failed health checks + recent server contact grace.
- * Returns true only when the app has genuinely confirmed it cannot reach the server.
- */
-export function confirmOfflineTransition(noBackend = false): boolean {
-  if (noBackend) {
-    consecutiveOfflineConfirmations = 0;
-    emit({
-      state: 'online',
-      source: 'local',
-      noBackend: true,
-      lastError: null,
-    });
-    return true;
-  }
-
-  // Already confirmed offline — stay offline quietly until recovery succeeds
-  if (currentState.state === 'offline') {
-    return true;
-  }
-
-  const lastContact = Math.max(lastConfirmedOnlineAt, getLastServerContactAt());
-  const radioReportsOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
-  const threshold = radioReportsOffline
-    ? OFFLINE_CONFIRM_THRESHOLD_RADIO_OFF
-    : OFFLINE_CONFIRM_THRESHOLD_ONLINE;
-
-  consecutiveOfflineConfirmations += 1;
-
-  // Stay visibly online during transient blips or right after receiving a real server response
-  if (
-    consecutiveOfflineConfirmations < threshold ||
-    (!radioReportsOffline && Date.now() - lastContact < RECENT_CONTACT_GRACE_MS)
-  ) {
-    return false;
-  }
-
-  emit({
-    state: 'offline',
-    source: 'local',
-    noBackend: false,
-    lastError: null,
-  });
-  return true;
+function getEffectiveConnectionState(): 'online' | 'offline' | 'no-server' {
+  return connectionManager.getState();
 }
 
 export function setSyncStatusPatch(patch: Partial<SyncStatusState>): void {
-  // Never allow any caller to blink straight to 'offline' without passing hysteresis
-  if (patch.state === 'offline') {
-    confirmOfflineTransition(false);
-    return;
+  // Never allow callers to directly override connectivity state to offline or no-server.
+  // Only connectionManager owns offline / no-server transitions.
+  const conn = connectionManager.getSnapshot();
+  const safePatch: Partial<SyncStatusState> = { ...patch };
+  if (safePatch.state === 'offline' || safePatch.state === 'no-server') {
+    safePatch.state = conn.state;
+  } else if (safePatch.state === 'online' && !safePatch.noBackend && conn.state !== 'online') {
+    // Do not mask an active confirmed offline / no-server state unless connectionManager confirms online
+    safePatch.state = conn.state;
   }
-  if (patch.state === 'online' && !patch.noBackend) {
-    consecutiveOfflineConfirmations = 0;
-    lastConfirmedOnlineAt = Date.now();
-  }
-  emit(patch);
+  emit(safePatch);
 }
 
 function emit(patch: Partial<SyncStatusState>) {
@@ -372,7 +313,7 @@ export async function refreshConflictsFromServer(schoolId: string): Promise<void
   if (!session || ['Student', 'Parent'].includes(session.role)) return;
   const res = await apiFetch<{ conflicts?: ConflictRecord[] }>(
     `/api/conflicts?schoolId=${encodeURIComponent(schoolId)}`,
-    { timeoutMs: 8000 }
+    { timeoutMs: PING_TIMEOUT_MS }
   );
   if (res.ok && Array.isArray(res.data?.conflicts)) {
     await db.conflicts.clear();
@@ -382,19 +323,22 @@ export async function refreshConflictsFromServer(schoolId: string): Promise<void
   }
 }
 
-export async function syncPendingQueue(): Promise<{
+export async function syncPendingQueue(options?: { skipHealthCheck?: boolean }): Promise<{
   synced: number;
   failed: number;
   offline: boolean;
+  noServer?: boolean;
   noBackend?: boolean;
   authRequired?: boolean;
   lastError: string | null;
 }> {
   if (isSyncRunning) {
+    const conn = getEffectiveConnectionState();
     return {
       synced: 0,
       failed: 0,
-      offline: currentState.state === 'offline',
+      offline: conn === 'offline',
+      noServer: conn === 'no-server',
       noBackend: currentState.noBackend,
       authRequired: currentState.authRequired,
       lastError: currentState.lastError,
@@ -407,23 +351,30 @@ export async function syncPendingQueue(): Promise<{
   let firstError: string | null = null;
 
   try {
-    const health = await getApiHealthStatus();
-    if (health.offline) {
-      await refreshPendingCount();
-      if (health.noBackend) {
-        confirmOfflineTransition(true);
-        return { synced: 0, failed: 0, offline: true, noBackend: true, lastError: null };
+    if (!options?.skipHealthCheck) {
+      const health = await getApiHealthStatus();
+      if (health.offline) {
+        await refreshPendingCount();
+        const conn = getEffectiveConnectionState();
+        if (health.noBackend) {
+          emit({ state: 'online', source: 'local', noBackend: true, lastError: null });
+          return { synced: 0, failed: 0, offline: true, noBackend: true, lastError: null };
+        }
+        return {
+          synced: 0,
+          failed: 0,
+          offline: conn === 'offline',
+          noServer: conn === 'no-server',
+          noBackend: false,
+          lastError: null,
+        };
       }
-      const becameOffline = confirmOfflineTransition(false);
-      return { synced: 0, failed: 0, offline: becameOffline, noBackend: false, lastError: null };
-    }
-    consecutiveOfflineConfirmations = 0;
-    lastConfirmedOnlineAt = Date.now();
-    if (!health.ok) {
-      await refreshPendingCount();
-      const errMsg = health.detail || 'Cloud database error.';
-      emit({ state: 'online', source: 'cloud', noBackend: false, lastError: errMsg });
-      return { synced: 0, failed: 0, offline: false, noBackend: false, lastError: errMsg };
+      if (!health.ok) {
+        await refreshPendingCount();
+        const errMsg = health.detail || 'Cloud database error.';
+        emit({ state: 'online', source: 'cloud', noBackend: false, lastError: errMsg });
+        return { synced: 0, failed: 0, offline: false, noBackend: false, lastError: errMsg };
+      }
     }
 
     // Revalidate active server session on startup/reconnect
@@ -632,8 +583,15 @@ export async function syncPendingQueue(): Promise<{
         });
 
         if (res.offline) {
-          const becameOffline = confirmOfflineTransition(!!res.noBackend);
-          return { synced, failed, offline: becameOffline, noBackend: !!res.noBackend, lastError: null };
+          const conn = getEffectiveConnectionState();
+          return {
+            synced,
+            failed,
+            offline: conn === 'offline' || !!res.noBackend,
+            noServer: conn === 'no-server',
+            noBackend: !!res.noBackend,
+            lastError: null,
+          };
         }
         if (res.authFailure) {
           emit({
@@ -765,131 +723,84 @@ export function startAutoSync(): () => void {
 
   let tickRunning = false;
 
-  const runSyncCycle = async (forceFull = false) => {
-    if (tickRunning) return;
+  const runSyncCycle = async (forceFull = false, skipHealthCheck = false): Promise<'ok' | 'network-error' | 'skip'> => {
+    if (tickRunning) return 'skip';
     tickRunning = true;
     try {
-      const wasOffline = currentState.state === 'offline';
-      const result = await syncPendingQueue();
-      if (!result.offline) {
-        if (onOnlineSyncTick) {
-          await onOnlineSyncTick(forceFull || wasOffline);
-        } else if (!currentState.authRequired) {
-          emit({ state: 'online', source: 'cloud', noBackend: false, lastError: null });
-        }
+      // Combine the 20s visible ping with the change feed when online & authenticated
+      if (skipHealthCheck && !canCallCloudApi() && !getCurrentSession()) {
+        return 'skip';
       }
+
+      const result = await syncPendingQueue({ skipHealthCheck });
+      if (result.noBackend) {
+        return 'ok';
+      }
+      if (result.offline || result.noServer) {
+        return 'network-error';
+      }
+
+      if (onOnlineSyncTick) {
+        const tickRes = await onOnlineSyncTick(forceFull);
+        if (tickRes === 'network-error') {
+          return 'network-error';
+        }
+      } else if (!currentState.authRequired) {
+        emit({ state: 'online', source: 'cloud', noBackend: false, lastError: null });
+      }
+      return 'ok';
     } finally {
       tickRunning = false;
     }
   };
 
-  let recoveryTimer: ReturnType<typeof setInterval> | null = null;
-  let confirmingInFlight = false;
-
-  const confirmAndHandleConnectivity = async (forceFull = false) => {
-    if (confirmingInFlight) return;
-    confirmingInFlight = true;
-    try {
-      const health = await getApiHealthStatus();
-      if (health.offline) {
-        confirmOfflineTransition(!!health.noBackend);
-        return;
-      }
-      // Server IS reachable — reset failure counter immediately and stay rock-solid online
-      const wasOffline = currentState.state === 'offline';
-      consecutiveOfflineConfirmations = 0;
-      lastConfirmedOnlineAt = Date.now();
-      if (wasOffline || forceFull) {
-        await runSyncCycle(true);
-      } else if (!currentState.authRequired) {
-        emit({
-          state: 'online',
-          source: 'cloud',
-          noBackend: false,
-          lastError: health.ok ? currentState.accessRevokedWarning || null : health.detail || null,
-        });
-      }
-    } finally {
-      confirmingInFlight = false;
-    }
-  };
-
-  // Any real HTTP response from ANY endpoint instantly cancels pending offline counts & restores online
-  const unsubServerContact = onApiServerContact(() => {
-    const wasOffline = currentState.state === 'offline';
-    consecutiveOfflineConfirmations = 0;
-    lastConfirmedOnlineAt = Date.now();
-    if (wasOffline) {
-      emit({ state: 'online', source: 'cloud', noBackend: false, lastError: null });
-      void runSyncCycle(true);
+  // Single source of truth: subscribe to connectionManager state snapshots
+  const unsubConnection = connectionManager.subscribe((snap) => {
+    if (snap.state === 'offline') {
+      emit({ state: 'offline', source: 'local', noBackend: false, lastError: null });
+    } else if (snap.state === 'no-server') {
+      emit({ state: 'no-server', source: 'local', noBackend: false, lastError: null });
+    } else if (snap.noBackend) {
+      emit({ state: 'online', source: 'local', noBackend: true, lastError: null });
+    } else {
+      // Recovered online — update banner state without forcing screen remounts
+      emit({
+        state: 'online',
+        source: 'cloud',
+        noBackend: false,
+      });
     }
   });
 
-  const handleOnline = () => {
-    consecutiveOfflineConfirmations = 0;
-    void runSyncCycle(true);
-  };
-  const handleOffline = () => {
-    // Do NOT trust navigator.onLine / browser 'offline' events alone (frequent false positives
-    // during Wi-Fi <-> mobile data handoffs). Confirm against GET /api/health with hysteresis.
-    void confirmAndHandleConnectivity(false);
-  };
-  const handleVisibility = () => {
-    // Stop polling when hidden; sync at once on return
-    if (document.visibilityState === 'visible') {
-      void runSyncCycle(currentState.state === 'offline');
-    }
-  };
-  const handleFocus = () => {
-    void runSyncCycle(currentState.state === 'offline');
-  };
-  const handlePageShow = () => {
-    void runSyncCycle(true);
-  };
-
-  // Recheck health/connectivity on any failed network request (never flip offline from one error)
-  const unsubNetFail = onApiNetworkFailure(() => {
-    void confirmAndHandleConnectivity(false);
+  // When transitioning back to 'online' from 'offline' or 'no-server', flush outbox immediately
+  const unsubRecovery = connectionManager.onRecoverOnline(() => {
+    void refreshPendingCount().then(() => {
+      void runSyncCycle(true, true);
+    });
   });
 
-  window.addEventListener('online', handleOnline);
-  window.addEventListener('offline', handleOffline);
-  window.addEventListener('focus', handleFocus);
-  window.addEventListener('pageshow', handlePageShow);
-  document.addEventListener('visibilitychange', handleVisibility);
-
-  // Startup health + outbox + pull immediately
-  void refreshPendingCount().then(() => {
-    void runSyncCycle(true);
+  // Register the single combined 20s visible tick with connectionManager
+  connectionManager.registerTickHandler(async (trigger) => {
+    const forceFull = trigger.includes('post-probe') || trigger.includes('flush');
+    // On regular 20s visible interval while authenticated, let change-feed serve as the ping
+    const combineWithChangeFeed =
+      trigger === 'interval:20s' && connectionManager.isOnline() && canCallCloudApi();
+    if (trigger === 'interval:20s' && !canCallCloudApi() && !getCurrentSession()) {
+      return 'skip';
+    }
+    return runSyncCycle(forceFull, combineWithChangeFeed || trigger.includes('post-probe'));
   });
 
-  // Poll every 20s strictly while tab/app is visible (never while hidden)
-  syncTimer = setInterval(() => {
-    if (typeof document === 'undefined' || document.visibilityState === 'visible') {
-      void runSyncCycle(false);
-    }
-  }, 20000);
+  const stopManager = connectionManager.start();
 
-  // Fast confirmation/recovery watchdog: active only when offline OR verifying a blip
-  // so false blips resolve quietly and genuine reconnects snap back to D1 Live right away.
-  recoveryTimer = setInterval(() => {
-    if (currentState.state !== 'offline' && consecutiveOfflineConfirmations === 0) return;
-    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
-    void confirmAndHandleConnectivity(currentState.state === 'offline');
-  }, 3000);
+  // Populate pending badge counts immediately from local outbox without triggering extra network probes
+  void refreshPendingCount();
 
   return () => {
-    window.removeEventListener('online', handleOnline);
-    window.removeEventListener('offline', handleOffline);
-    window.removeEventListener('focus', handleFocus);
-    window.removeEventListener('pageshow', handlePageShow);
-    document.removeEventListener('visibilitychange', handleVisibility);
-    unsubNetFail();
-    unsubServerContact();
-    if (syncTimer) clearInterval(syncTimer);
-    if (recoveryTimer) clearInterval(recoveryTimer);
-    syncTimer = null;
-    recoveryTimer = null;
+    unsubConnection();
+    unsubRecovery();
+    connectionManager.registerTickHandler(null);
+    stopManager();
     started = false;
   };
 }

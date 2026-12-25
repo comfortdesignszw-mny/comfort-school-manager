@@ -45,7 +45,8 @@ export default function SyncCentre() {
   const [resolutionNotes, setResolutionNotes] = useState<Record<string, string>>({});
   const [bannerMessage, setBannerMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  const isOffline = syncStatus.state === 'offline';
+  const isOffline = syncStatus.state === 'offline' || syncStatus.state === 'no-server';
+  const isNoServer = syncStatus.state === 'no-server';
 
   const loadLocalOutbox = async () => {
     const [allQueue, allFiles, allConflicts] = await Promise.all([
@@ -296,11 +297,13 @@ export default function SyncCentre() {
           </div>
           <div>
             <p className="text-sm font-extrabold text-[#111111] dark:text-white">
-              {isOffline
-                ? 'Offline Mode (Local Device Outbox Active)'
-                : syncStatus.state === 'syncing'
-                  ? 'Syncing with Cloudflare D1...'
-                  : 'Connected to Cloud D1'}
+              {isNoServer
+                ? 'No server connection (Local Device Outbox Active)'
+                : isOffline
+                  ? 'Offline Mode (Local Device Outbox Active)'
+                  : syncStatus.state === 'syncing'
+                    ? 'Syncing with Cloudflare D1...'
+                    : 'Connected to Cloud D1'}
             </p>
             <p className="text-xs text-slate-600 dark:text-slate-400">
               Last synced:{' '}

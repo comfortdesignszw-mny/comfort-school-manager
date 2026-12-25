@@ -1,3 +1,9 @@
+import {
+  connectionManager,
+  PING_TIMEOUT_MS,
+  registerConnectionPingRunner,
+} from './connectionManager';
+
 // In-memory Bearer token + HttpOnly cookie session indicator for Cloudflare D1 Worker sessions
 let inMemoryBearerToken: string | null = null;
 let cookieSessionActive = false;
@@ -6,45 +12,8 @@ const CLOUD_API_URL_STORAGE_KEY = 'comfort_cloud_api_url';
 const ENV_CLOUD_API_URL =
   ((import.meta as { env?: Record<string, string | undefined> }).env?.VITE_CLOUD_API_URL || '').trim();
 
-type NetworkFailureListener = (status: number) => void;
-const networkFailureListeners = new Set<NetworkFailureListener>();
-type ServerContactListener = () => void;
-const serverContactListeners = new Set<ServerContactListener>();
-let lastServerContactAt = 0;
-
 export function getLastServerContactAt(): number {
-  return lastServerContactAt;
-}
-
-export function onApiServerContact(cb: ServerContactListener): () => void {
-  serverContactListeners.add(cb);
-  return () => serverContactListeners.delete(cb);
-}
-
-function recordServerContact(): void {
-  lastServerContactAt = Date.now();
-  serverContactListeners.forEach((cb) => {
-    try {
-      cb();
-    } catch {
-      // ignore listener errors
-    }
-  });
-}
-
-export function onApiNetworkFailure(cb: NetworkFailureListener): () => void {
-  networkFailureListeners.add(cb);
-  return () => networkFailureListeners.delete(cb);
-}
-
-function notifyNetworkFailure(status: number): void {
-  networkFailureListeners.forEach((cb) => {
-    try {
-      cb(status);
-    } catch {
-      // ignore listener errors
-    }
-  });
+  return connectionManager.getSnapshot().lastContactAt;
 }
 
 export function normalizeCloudApiUrl(raw?: string | null): string {
@@ -153,7 +122,7 @@ export function restoreOnlineSession(): Promise<RestoreSessionResult> {
     try {
       const res = await apiFetch<{ user: RestoredCloudUser }>(
         `/api/auth/me?_t=${Date.now()}`,
-        { timeoutMs: 8000 }
+        { timeoutMs: PING_TIMEOUT_MS }
       );
 
       if (res.ok && res.data?.user) {
@@ -213,7 +182,13 @@ export async function apiFetch<T = Record<string, unknown>>(
   } = {}
 ): Promise<ApiResult<T>> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? REQUEST_TIMEOUT_MS);
+  const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
+  let timedOut = false;
+  const startedAt = Date.now();
+  const timeout = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
 
   try {
     const headers: Record<string, string> = {
@@ -238,29 +213,24 @@ export async function apiFetch<T = Record<string, unknown>>(
       cache: 'no-store',
     });
 
-    // Any real HTTP response proves the network path to the server is alive.
-    if (response.status > 0) {
-      recordServerContact();
+    const durationMs = Math.max(0, Date.now() - startedAt);
+    const isHealthPath = path.startsWith('/api/health');
+
+    // Any real HTTP response (including 401, 403, 429, 500, 502, 503, 504) proves
+    // the server was reached. Handle HTTP errors separately — NEVER treat as offline.
+    if (response.status > 0 && !isHealthPath) {
+      connectionManager.recordServerContact({
+        url: path,
+        status: response.status,
+        durationMs,
+        trigger: 'api-response',
+      });
     }
 
     const contentType = (response.headers.get('content-type') || '').toLowerCase();
 
-    // Non-JSON responses: any real HTTP response proves the network is connected.
-    // A 500 must NEVER be treated as offline.
     if (!contentType.includes('application/json')) {
-      if (response.status >= 500 && response.status !== 502 && response.status !== 503 && response.status !== 504) {
-        return {
-          ok: false,
-          offline: false,
-          serverError: true,
-          status: response.status,
-          error: `Server returned error (${response.status}).`,
-        };
-      }
       const isStaticHostFallback = response.status > 0 && response.status < 500;
-      if (!isStaticHostFallback && !path.startsWith('/api/health')) {
-        notifyNetworkFailure(response.status);
-      }
       return {
         ok: false,
         offline: !isStaticHostFallback && response.status === 0,
@@ -269,14 +239,14 @@ export async function apiFetch<T = Record<string, unknown>>(
         status: response.status,
         error: isStaticHostFallback
           ? 'This URL is serving only the web interface without the Cloudflare Worker API.'
-          : 'Cloud API temporarily returned an invalid response.',
+          : `Server returned error (${response.status}).`,
       };
     }
 
     const payload = (await response.json()) as T & { error?: string; code?: string };
 
     if (!response.ok) {
-      // A 401/403 is an auth failure — NEVER treated as offline
+      // 401/403 is an auth failure — NEVER treated as offline
       if (response.status === 401 || response.status === 403) {
         if (response.status === 401 && !options.skipAuth) {
           inMemoryBearerToken = null;
@@ -291,35 +261,19 @@ export async function apiFetch<T = Record<string, unknown>>(
         };
       }
 
-      const configErrorCodes = new Set([
-        'DB_BINDING_MISSING',
-        'DB_TABLE_MISSING',
-        'DB_COLUMN_MISSING',
-      ]);
-      const isConfigError = !!payload.code && configErrorCodes.has(payload.code);
-
-      // Gateway 502/503/504 (non-config): the server edge IS reachable, so treat as a
-      // transient server error and trigger a re-probe rather than trapping the app offline.
-      if (!isConfigError && (response.status === 502 || response.status === 503 || response.status === 504)) {
-        if (!path.startsWith('/api/health')) {
-          notifyNetworkFailure(response.status);
-        }
-        return {
-          ok: false,
-          offline: false,
-          serverError: true,
-          status: response.status,
-          error: payload.error || 'Cloud service temporarily busy. Retrying...',
-        };
-      }
-
-      // A 500 (or 4xx validation error) is a server/application error — NEVER treated as offline
+      // 429, 500, 502, 503, 504, and 4xx validation errors are server/app responses — NEVER offline
       return {
         ok: false,
         offline: false,
         serverError: response.status >= 500,
         status: response.status,
-        error: payload.error || 'Request failed.',
+        error:
+          payload.error ||
+          (response.status === 429
+            ? 'Too many requests — please wait a moment.'
+            : response.status >= 500
+              ? 'Cloud service reported a temporary server error.'
+              : 'Request failed.'),
       };
     }
 
@@ -330,17 +284,27 @@ export async function apiFetch<T = Record<string, unknown>>(
       data: payload,
     };
   } catch (err) {
-    // Only notify network failure for actual fetch/timeout errors (not intentional aborts during unmount)
+    const durationMs = Math.max(0, Date.now() - startedAt);
     const isAbort = err instanceof DOMException && err.name === 'AbortError';
-    if (!path.startsWith('/api/health')) {
-      notifyNetworkFailure(isAbort ? -1 : 0);
+    const isHealthPath = path.startsWith('/api/health');
+    // Only notify connection manager on genuine unreachable network errors or timeouts
+    // (never for non-timeout caller aborts). Health path failures are managed by probeNow().
+    if (!isHealthPath && (!isAbort || timedOut)) {
+      connectionManager.recordNetworkError({
+        url: path,
+        status: 0,
+        durationMs,
+        trigger: timedOut ? 'api-timeout' : 'api-network-error',
+      });
     }
     return {
       ok: false,
       offline: true,
       noBackend: false,
       status: 0,
-      error: 'Unable to reach Cloudflare D1 API.',
+      error: timedOut
+        ? `Request timed out after ${Math.round(timeoutMs / 1000)}s.`
+        : 'Unable to reach Cloudflare D1 API.',
     };
   } finally {
     clearTimeout(timeout);
@@ -358,13 +322,16 @@ export interface ApiHealthStatus {
 
 let inFlightHealthPromise: Promise<ApiHealthStatus> | null = null;
 
-async function runSingleHealthProbe(timeoutMs: number): Promise<ApiHealthStatus> {
+async function runSingleHealthProbe(timeoutMs: number): Promise<ApiHealthStatus & { httpStatus: number; durationMs: number; url: string }> {
+  const url = `/api/health?_t=${Date.now()}`;
+  const startedAt = Date.now();
   const res = await apiFetch<{
     status?: string;
     error?: string;
     missingTables?: string[];
     missingColumns?: string[];
-  }>(`/api/health?_t=${Date.now()}`, { skipAuth: true, timeoutMs });
+  }>(url, { skipAuth: true, timeoutMs });
+  const durationMs = Math.max(0, Date.now() - startedAt);
 
   if (res.noBackend) {
     return {
@@ -374,10 +341,22 @@ async function runSingleHealthProbe(timeoutMs: number): Promise<ApiHealthStatus>
       noBackend: true,
       status: 'no-backend',
       detail: 'Internet is connected, but no Cloudflare Worker D1 backend is mounted at this URL.',
+      httpStatus: res.status,
+      durationMs,
+      url: '/api/health',
     };
   }
   if (res.offline) {
-    return { reachable: false, ok: false, offline: true, noBackend: false, status: 'offline' };
+    return {
+      reachable: false,
+      ok: false,
+      offline: true,
+      noBackend: false,
+      status: 'offline',
+      httpStatus: res.status,
+      durationMs,
+      url: '/api/health',
+    };
   }
   if (!res.ok) {
     return {
@@ -386,6 +365,9 @@ async function runSingleHealthProbe(timeoutMs: number): Promise<ApiHealthStatus>
       offline: false,
       status: 'degraded',
       detail: res.error || 'Cloud database reported server error.',
+      httpStatus: res.status,
+      durationMs,
+      url: '/api/health',
     };
   }
   if (res.data?.status !== 'ok') {
@@ -402,30 +384,78 @@ async function runSingleHealthProbe(timeoutMs: number): Promise<ApiHealthStatus>
         missing.length > 0
           ? `Cloud database schema needs update (${missing.slice(0, 3).join(', ')}).`
           : 'Cloud database reported degraded status.',
+      httpStatus: res.status,
+      durationMs,
+      url: '/api/health',
     };
   }
-  return { reachable: true, ok: true, offline: false, status: 'ok' };
+  return {
+    reachable: true,
+    ok: true,
+    offline: false,
+    status: 'ok',
+    httpStatus: res.status,
+    durationMs,
+    url: '/api/health',
+  };
 }
 
+let lastHealthResult: ApiHealthStatus | null = null;
+
+// Register single-flight health probe runner with the authoritative connectionManager
+registerConnectionPingRunner(async (timeoutMs) => {
+  const res = await runSingleHealthProbe(timeoutMs);
+  lastHealthResult = {
+    reachable: res.reachable,
+    ok: res.ok,
+    offline: res.offline,
+    noBackend: res.noBackend,
+    status: res.status,
+    detail: res.detail,
+  };
+  return {
+    reachable: res.reachable,
+    noBackend: res.noBackend,
+    status: res.httpStatus,
+    url: res.url,
+    durationMs: res.durationMs,
+    error: res.detail,
+  };
+});
+
 /**
- * Startup & connectivity probe: GET /api/health with cache: 'no-store'.
- * Deduplicates concurrent probes and retries once with backoff before declaring offline,
- * preventing false offline flashes on active Wi-Fi or mobile data.
+ * Single-flight connectivity probe routed through connectionManager (10s timeout, no internal retry loop).
  */
-export function getApiHealthStatus(): Promise<ApiHealthStatus> {
+export async function getApiHealthStatus(): Promise<ApiHealthStatus> {
   if (inFlightHealthPromise) {
     return inFlightHealthPromise;
   }
 
   inFlightHealthPromise = (async (): Promise<ApiHealthStatus> => {
     try {
-      const first = await runSingleHealthProbe(6000);
-      if (!first.offline || first.noBackend) {
-        return first;
+      const pingRes = await connectionManager.probeNow('health-check');
+      if (lastHealthResult) {
+        return lastHealthResult;
       }
-      // Transient timeout / Wi-Fi-to-mobile handoff check: retry once with backoff before reporting offline
-      await new Promise((resolve) => setTimeout(resolve, 800));
-      return await runSingleHealthProbe(8000);
+      if (pingRes.noBackend) {
+        return {
+          reachable: false,
+          ok: false,
+          offline: true,
+          noBackend: true,
+          status: 'no-backend',
+        };
+      }
+      if (pingRes.reachable || pingRes.status > 0) {
+        return {
+          reachable: true,
+          ok: pingRes.status >= 200 && pingRes.status < 300,
+          offline: false,
+          status: pingRes.status >= 200 && pingRes.status < 300 ? 'ok' : 'degraded',
+          detail: pingRes.error,
+        };
+      }
+      return { reachable: false, ok: false, offline: true, status: 'offline' };
     } finally {
       inFlightHealthPromise = null;
     }

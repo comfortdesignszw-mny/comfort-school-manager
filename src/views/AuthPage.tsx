@@ -34,6 +34,7 @@ import {
   cacheUserFromServer,
   syncPendingQueue,
 } from '../services/syncService';
+import { connectionManager } from '../services/connectionManager';
 import { hashSecret, isHashedSecret, verifySecret } from '../utils/authCrypto';
 
 interface AuthPageProps {
@@ -96,7 +97,7 @@ export default function AuthPage({
 }: AuthPageProps) {
   const [mode, setMode] = useState<'signin' | 'register'>(initialMode);
   const schools = useLiveQuery(() => db.schools.toArray()) || [];
-  const [connectionState, setConnectionState] = useState<'checking' | 'online' | 'no-backend' | 'offline'>('checking');
+  const [connectionState, setConnectionState] = useState<'checking' | 'online' | 'no-backend' | 'no-server' | 'offline'>('checking');
   const [showWorkerLinkInput, setShowWorkerLinkInput] = useState(false);
   const [workerUrlInput, setWorkerUrlInput] = useState(() => getCloudApiBaseUrl());
 
@@ -116,70 +117,22 @@ export default function AuthPage({
   };
 
   useEffect(() => {
-    let active = true;
-    let consecutiveOffline = 0;
-    let currentState: 'checking' | 'online' | 'no-backend' | 'offline' = 'checking';
-    let timer: ReturnType<typeof setTimeout> | null = null;
-
-    const scheduleNext = () => {
-      if (!active) return;
-      if (timer) clearTimeout(timer);
-      const delay = currentState === 'offline' || consecutiveOffline > 0 ? 4000 : 20000;
-      timer = setTimeout(() => {
-        if (typeof document === 'undefined' || document.visibilityState === 'visible') {
-          probe();
-        } else {
-          scheduleNext();
-        }
-      }, delay);
+    const applySnapshot = (snap: ReturnType<typeof connectionManager.getSnapshot>) => {
+      if (snap.noBackend) {
+        setConnectionState('no-backend');
+      } else if (snap.state === 'offline') {
+        setConnectionState('offline');
+      } else if (snap.state === 'no-server') {
+        setConnectionState('no-server');
+      } else {
+        setConnectionState('online');
+      }
     };
 
-    const probe = () => {
-      void getApiHealthStatus().then((health) => {
-        if (!active) return;
-        if (health.noBackend) {
-          consecutiveOffline = 0;
-          currentState = 'no-backend';
-          setConnectionState('no-backend');
-        } else if (health.offline) {
-          const radioOff = typeof navigator !== 'undefined' && navigator.onLine === false;
-          const threshold = radioOff ? 2 : 3;
-          consecutiveOffline += 1;
-          if (currentState === 'offline' || consecutiveOffline >= threshold) {
-            currentState = 'offline';
-            setConnectionState('offline');
-          }
-        } else {
-          consecutiveOffline = 0;
-          currentState = 'online';
-          setConnectionState('online');
-          if (health.ok) void syncPendingQueue();
-        }
-        scheduleNext();
-      });
-    };
-
-    probe();
-    const onFocus = () => probe();
-    const onOnline = () => {
-      consecutiveOffline = 0;
-      probe();
-    };
-    const onOffline = () => probe();
-    const onVis = () => {
-      if (document.visibilityState === 'visible') probe();
-    };
-    window.addEventListener('online', onOnline);
-    window.addEventListener('offline', onOffline);
-    window.addEventListener('focus', onFocus);
-    document.addEventListener('visibilitychange', onVis);
+    applySnapshot(connectionManager.getSnapshot());
+    const unsub = connectionManager.subscribe(applySnapshot);
     return () => {
-      active = false;
-      if (timer) clearTimeout(timer);
-      window.removeEventListener('online', onOnline);
-      window.removeEventListener('offline', onOffline);
-      window.removeEventListener('focus', onFocus);
-      document.removeEventListener('visibilitychange', onVis);
+      unsub();
     };
   }, []);
 
@@ -562,10 +515,15 @@ export default function AuthPage({
                   {showWorkerLinkInput ? 'Hide' : 'Link Worker URL'}
                 </button>
               </div>
+            ) : connectionState === 'no-server' ? (
+              <span className="inline-flex items-center gap-1.5 text-xs font-bold text-orange-700 dark:text-orange-300">
+                <CloudOff className="w-3.5 h-3.5" />
+                No server connection — using saved local cache until the server responds
+              </span>
             ) : (
               <span className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-700 dark:text-amber-300">
                 <CloudOff className="w-3.5 h-3.5" />
-                Offline — will try live connection first, then use saved local cache
+                Offline — showing saved local cache
               </span>
             )}
             {showWorkerLinkInput && (

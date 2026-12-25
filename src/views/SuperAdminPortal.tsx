@@ -70,7 +70,11 @@ export default function SuperAdminPortal() {
   const [syncStatus, setSyncStatus] = useState<SyncStatusState>(() => getSyncStatus());
 
   useEffect(() => subscribeSyncStatus(setSyncStatus), []);
-  const isOfflineBlocked = syncStatus.state === 'offline' || !!syncStatus.noBackend || !canCallCloudApi();
+  const isOfflineBlocked =
+    syncStatus.state === 'offline' ||
+    syncStatus.state === 'no-server' ||
+    !!syncStatus.noBackend ||
+    !canCallCloudApi();
 
   const refreshPlatformFromD1 = useCallback(async () => {
     if (!isPlatformOwner) return;
@@ -132,17 +136,11 @@ export default function SuperAdminPortal() {
   useEffect(() => {
     if (!isPlatformOwner) return;
     void refreshPlatformFromD1();
-    const timer = setInterval(() => {
-      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
-        void refreshPlatformFromD1();
-      }
-    }, 20000);
     const unsubCloud = subscribeCloudDataUpdated(() => {
       void refreshPlatformFromD1();
     });
 
     return () => {
-      clearInterval(timer);
       unsubCloud();
     };
   }, [isPlatformOwner, refreshPlatformFromD1]);

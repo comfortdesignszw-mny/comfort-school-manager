@@ -2,6 +2,7 @@ import { db, getCurrentSession } from '../db';
 import type { Assignment, AssignmentSubmission } from '../types';
 import { apiFetch, canCallCloudApi, ensureCloudSession, getApiHealthStatus } from './apiClient';
 import { enqueueSyncAction } from './syncService';
+import { connectionManager } from './connectionManager';
 
 const BROADCAST_CHANNEL_NAME = 'comfort_assignments_live';
 const STORAGE_PING_KEY = 'comfort_assignments_ping';
@@ -822,37 +823,19 @@ export function startLiveAssignmentSync(options: {
 
   void runPull(true);
 
-  const timer = setInterval(() => {
-    if (typeof document === 'undefined' || document.visibilityState === 'visible') {
-      void runPull(false);
-    }
-  }, options.intervalMs ?? 20000);
-
-  const handleFocus = () => void runPull(false);
-  const handleOnline = () => void runPull(true);
-  const handlePageShow = () => void runPull(true);
-  const handleVisibility = () => {
-    if (document.visibilityState === 'visible') void runPull(false);
-  };
-
-  window.addEventListener('focus', handleFocus);
-  window.addEventListener('online', handleOnline);
-  window.addEventListener('pageshow', handlePageShow);
-  document.addEventListener('visibilitychange', handleVisibility);
-
   const unsubEvents = subscribeAssignmentEvents((evt) => {
     if (evt.type !== 'delta_pulled') {
       options.onSync?.({ online: canCallCloudApi(), updatedCount: 1, syncedAt: evt.at });
     }
   });
 
+  const unsubRecovery = connectionManager.onRecoverOnline(() => {
+    void runPull(true);
+  });
+
   return () => {
     stopped = true;
-    clearInterval(timer);
-    window.removeEventListener('focus', handleFocus);
-    window.removeEventListener('online', handleOnline);
-    window.removeEventListener('pageshow', handlePageShow);
-    document.removeEventListener('visibilitychange', handleVisibility);
+    unsubRecovery();
     unsubEvents();
   };
 }

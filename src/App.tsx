@@ -223,26 +223,8 @@ export default function App() {
         lastSyncedAt: result.syncedAt,
       });
     } else if (result.offline) {
-      // Never flip to Offline Cache from a single failed pull request — confirm via /api/health first
-      void getApiHealthStatus().then((health) => {
-        if (health.offline) {
-          setSyncStatusPatch({
-            state: health.noBackend ? 'online' : 'offline',
-            source: 'local',
-            noBackend: !!health.noBackend,
-            authRequired: false,
-            lastError: null,
-          });
-        } else {
-          setSyncStatusPatch({
-            state: 'online',
-            source: 'cloud',
-            noBackend: false,
-            authRequired: false,
-            lastError: health.ok ? null : health.detail || 'Cloud database needs attention.',
-          });
-        }
-      });
+      // One failed pull changes nothing visible — connectionManager owns retries & backoff.
+      return;
     } else {
       if (result.error) setSyncErrorDismissed(false);
       setSyncStatusPatch({
@@ -371,20 +353,12 @@ export default function App() {
     registerOnlineSyncHandler(async (forceFull) => {
       let current = getCurrentSession();
       if (!current) {
-        const health = await getApiHealthStatus();
-        if (cancelled) return;
-        setSyncStatusPatch({
-          state: health.offline && !health.noBackend ? 'offline' : 'online',
-          source: health.offline ? 'local' : 'cloud',
-          noBackend: !!health.noBackend,
-          lastError: health.offline || health.ok ? null : health.detail || 'Cloud database needs attention.',
-        });
-        return;
+        return 'skip';
       }
 
       if (!canCallCloudApi()) {
         const restored = await restoreOnlineSession();
-        if (cancelled) return;
+        if (cancelled) return 'skip';
         if (restored.status === 'authenticated') {
           localStorage.setItem('skip_demo_seed', 'true');
           if (restored.user) {
@@ -405,6 +379,7 @@ export default function App() {
             forceFull: true,
           });
           if (!cancelled) applyPullResultToStatus(pulled);
+          return pulled.offline && !pulled.noBackend ? 'network-error' : 'ok';
         } else if (restored.status === 'unauthenticated') {
           setCloudSessionReady(false);
           setSyncStatusPatch({
@@ -414,6 +389,7 @@ export default function App() {
             authRequired: true,
             lastError: 'Cloud session needed — verify login once to sync live D1 data.',
           });
+          return 'ok';
         } else if (restored.status === 'server-error') {
           setSyncStatusPatch({
             state: 'online',
@@ -421,22 +397,27 @@ export default function App() {
             noBackend: false,
             lastError: restored.error || 'Cloud database reported server error.',
           });
+          return 'ok';
         } else {
-          setSyncStatusPatch({
-            state: restored.status === 'no-backend' ? 'online' : 'offline',
-            source: 'local',
-            noBackend: restored.status === 'no-backend',
-            lastError: null,
-          });
+          if (restored.status === 'no-backend') {
+            setSyncStatusPatch({
+              state: 'online',
+              source: 'local',
+              noBackend: true,
+              lastError: null,
+            });
+            return 'ok';
+          }
+          return 'network-error';
         }
-        return;
       }
 
       const result = forceFull
         ? await pullCloudTruth({ schoolId: current.schoolId, forceFull: true })
         : await checkCloudVersionAndPull(current.schoolId);
-      if (cancelled || !result) return;
+      if (cancelled || !result) return 'skip';
       applyPullResultToStatus(result);
+      return result.offline && !result.noBackend ? 'network-error' : 'ok';
     });
 
     const existingSession = getCurrentSession();
@@ -770,7 +751,7 @@ export default function App() {
   const isOfflineSessionExpired =
     !!session.expiresAt &&
     Date.now() > session.expiresAt &&
-    (syncStatus.state === 'offline' || syncStatus.authRequired);
+    (syncStatus.state === 'offline' || syncStatus.state === 'no-server' || syncStatus.authRequired);
 
   return (
     <div className="flex h-screen overflow-hidden font-sans bg-white text-[#111111] dark:bg-slate-950 dark:text-slate-100 transition-colors duration-200">
@@ -798,11 +779,13 @@ export default function App() {
               </button>
               <button
                 type="button"
-                disabled={syncStatus.state === 'offline'}
+                disabled={syncStatus.state === 'offline' || syncStatus.state === 'no-server'}
                 onClick={() => void completeSignOutAndPurge(true)}
                 className="btn-secondary text-xs disabled:opacity-50"
               >
-                {syncStatus.state === 'offline' ? 'Needs internet to sign out' : 'Sign Out to Login'}
+                {syncStatus.state === 'offline' || syncStatus.state === 'no-server'
+                  ? 'Needs internet to sign out'
+                  : 'Sign Out to Login'}
               </button>
             </div>
           </div>
@@ -870,20 +853,24 @@ export default function App() {
                           ? 'Internet active, but this preview URL has no Cloudflare Worker API attached — tap to configure Worker URL'
                           : syncStatus.pendingCount > 0
                             ? `${syncStatus.pendingCount} pending change(s) queued — tap to sync now`
-                            : syncStatus.state === 'offline'
-                              ? 'Offline mode detected (showing cached data) — rechecking on focus & every 20s'
-                              : `Cloud D1 database live (20s + SSE real-time sync active)${syncStatus.lastSyncedAt ? ` — last synced ${new Date(syncStatus.lastSyncedAt).toLocaleTimeString()}` : ''} — tap to refresh now`
+                            : syncStatus.state === 'no-server'
+                              ? 'Device reports a network, but 3 server pings failed — using cached data & queuing writes'
+                              : syncStatus.state === 'offline'
+                                ? 'Offline mode detected (showing cached data) — rechecking when network returns'
+                                : `Cloud D1 database live (20s + SSE real-time sync active)${syncStatus.lastSyncedAt ? ` — last synced ${new Date(syncStatus.lastSyncedAt).toLocaleTimeString()}` : ''} — tap to refresh now`
                 }
                 className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs font-bold border transition-colors cursor-pointer shrink-0 ${
                   syncStatus.authRequired || !!syncStatus.lastError
                     ? 'bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-500/30 hover:bg-rose-100'
                     : syncStatus.noBackend
                       ? 'bg-sky-50 dark:bg-sky-500/15 text-sky-800 dark:text-sky-300 border-sky-200 dark:border-sky-500/30 hover:bg-sky-100'
-                      : syncStatus.state === 'offline'
-                        ? 'bg-amber-50 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-500/30 hover:bg-amber-100'
-                        : syncStatus.pendingCount > 0
-                          ? 'bg-blue-50 dark:bg-cyan-500/15 text-blue-800 dark:text-cyan-300 border-blue-200 dark:border-cyan-500/30 hover:bg-blue-100'
-                          : 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-500/25 hover:bg-emerald-100'
+                      : syncStatus.state === 'no-server'
+                        ? 'bg-orange-50 dark:bg-orange-500/15 text-orange-800 dark:text-orange-300 border-orange-200 dark:border-orange-500/30 hover:bg-orange-100'
+                        : syncStatus.state === 'offline'
+                          ? 'bg-amber-50 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-500/30 hover:bg-amber-100'
+                          : syncStatus.pendingCount > 0
+                            ? 'bg-blue-50 dark:bg-cyan-500/15 text-blue-800 dark:text-cyan-300 border-blue-200 dark:border-cyan-500/30 hover:bg-blue-100'
+                            : 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-500/25 hover:bg-emerald-100'
                 }`}
               >
                 {syncStatus.state === 'syncing' ? (
@@ -905,6 +892,11 @@ export default function App() {
                   <>
                     <Link2 className="w-3.5 h-3.5" />
                     <span>Local Preview</span>
+                  </>
+                ) : syncStatus.state === 'no-server' ? (
+                  <>
+                    <CloudOff className="w-3.5 h-3.5" />
+                    <span>{syncStatus.pendingCount > 0 ? `No Server (${syncStatus.pendingCount})` : 'No Server'}</span>
                   </>
                 ) : syncStatus.state === 'offline' ? (
                   <>
@@ -964,6 +956,35 @@ export default function App() {
                     >
                       <X className="w-3.5 h-3.5" />
                     </button>
+                  </div>
+                </div>
+              )}
+
+              {syncStatus.state === 'no-server' && (
+                <div className="mb-4 px-3.5 py-2.5 rounded-xl border border-orange-300 dark:border-orange-500/40 bg-orange-50 dark:bg-orange-950/30 flex flex-wrap items-center justify-between gap-3 text-xs print:hidden">
+                  <div className="flex items-center gap-2 text-orange-900 dark:text-orange-200">
+                    <CloudOff className="w-4 h-4 shrink-0 text-orange-700 dark:text-orange-400" />
+                    <span className="font-bold">
+                      No server connection — your device reports a network, but the server could not be reached. Showing cached data; changes are queued safely.
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleManualSyncRefresh}
+                      className="px-2.5 py-1 rounded-lg bg-orange-600 text-white font-bold hover:bg-orange-700 cursor-pointer"
+                    >
+                      Retry Now
+                    </button>
+                    {canUseSyncCentre && (
+                      <button
+                        type="button"
+                        onClick={() => navigateView('sync-centre')}
+                        className="px-2.5 py-1 rounded-lg border border-orange-300 dark:border-orange-500/40 text-orange-900 dark:text-orange-200 font-bold hover:bg-orange-100 cursor-pointer"
+                      >
+                        Sync Centre ({syncStatus.pendingCount})
+                      </button>
+                    )}
                   </div>
                 </div>
               )}

@@ -53,7 +53,10 @@ export default function FeeVerification() {
   }, []);
 
   const isOfflineBlocked =
-    syncStatus.state === 'offline' || !!syncStatus.noBackend || !canCallCloudApi();
+    syncStatus.state === 'offline' ||
+    syncStatus.state === 'no-server' ||
+    !!syncStatus.noBackend ||
+    !canCallCloudApi();
 
   const schoolRecord = useLiveQuery(() => db.schools.get(activeSchoolId), [activeSchoolId]);
 
