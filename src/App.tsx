@@ -17,6 +17,8 @@ import SuperAdminPortal from './views/SuperAdminPortal';
 import SchoolAI from './views/SchoolAI';
 import SchoolWebsite from './views/SchoolWebsite';
 import SyncCentre from './views/SyncCentre';
+import Governance from './views/Governance';
+import UnderDevelopment from './views/UnderDevelopment';
 import AuthPage from './views/AuthPage';
 import LockScreen from './components/LockScreen';
 import GlobalSearch from './components/GlobalSearch';
@@ -76,6 +78,17 @@ const PARENT_ALLOWED_VIEWS = new Set<ViewType>([
   'settings',
 ]);
 
+const CAMPUS_AND_FUTURE_VIEWS = new Set<ViewType>([
+  'library',
+  'transport',
+  'hostel',
+  'cafeteria',
+  'co-curricular',
+  'e-signatures',
+  'payment-gateway',
+  'web-push',
+]);
+
 const TEACHER_ALLOWED_VIEWS = new Set<ViewType>([
   'dashboard',
   'classes',
@@ -88,6 +101,13 @@ const TEACHER_ALLOWED_VIEWS = new Set<ViewType>([
   'school-ai',
   'sync-centre',
   'settings',
+  'library',
+  'transport',
+  'hostel',
+  'cafeteria',
+  'co-curricular',
+  'e-signatures',
+  'web-push',
 ]);
 
 const BURSAR_ALLOWED_VIEWS = new Set<ViewType>([
@@ -100,6 +120,14 @@ const BURSAR_ALLOWED_VIEWS = new Set<ViewType>([
   'school-ai',
   'sync-centre',
   'settings',
+  'library',
+  'transport',
+  'hostel',
+  'cafeteria',
+  'co-curricular',
+  'e-signatures',
+  'payment-gateway',
+  'web-push',
 ]);
 
 function getDefaultViewForRole(role?: UserSession['role']): ViewType {
@@ -119,6 +147,14 @@ function getDefaultViewForRole(role?: UserSession['role']): ViewType {
 
 function isViewAllowedForRole(view: ViewType, role?: UserSession['role']): boolean {
   if (view === 'super-admin' && role !== 'PlatformOwner') return false;
+  if (
+    view === 'governance' &&
+    role !== 'PlatformOwner' &&
+    role !== 'TenantAdmin' &&
+    role !== 'HeadTeacher'
+  ) {
+    return false;
+  }
   if (role === 'Student' && !STUDENT_ALLOWED_VIEWS.has(view)) return false;
   if (role === 'Parent' && !PARENT_ALLOWED_VIEWS.has(view)) return false;
   if (role === 'Teacher' && !TEACHER_ALLOWED_VIEWS.has(view)) return false;
@@ -730,6 +766,7 @@ export default function App() {
       case 'parent-portal': return <ParentPortal />;
       case 'student-portal': return <StudentPortal />;
       case 'super-admin': return session.role === 'PlatformOwner' ? <SuperAdminPortal /> : <Dashboard />;
+      case 'governance': return <Governance onNavigate={navigateView} />;
       case 'school-ai': return <SchoolAI />;
       case 'school-website':
         return (
@@ -744,7 +781,11 @@ export default function App() {
       case 'notices': return <Noticeboard />;
       case 'sync-centre': return <SyncCentre />;
       case 'settings': return <Settings onSignOut={handleSignOut} />;
-      default: return isStudent ? <StudentPortal /> : isParent ? <ParentPortal /> : <Dashboard />;
+      default:
+        if (CAMPUS_AND_FUTURE_VIEWS.has(effectiveView)) {
+          return <UnderDevelopment moduleId={effectiveView} onBack={() => navigateView(defaultView)} />;
+        }
+        return isStudent ? <StudentPortal /> : isParent ? <ParentPortal /> : <Dashboard />;
     }
   };
 

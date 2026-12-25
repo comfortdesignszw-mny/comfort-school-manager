@@ -1,26 +1,36 @@
 import React, { useState, useEffect } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db, getCurrentSession } from '../db';
-import type { CalendarEvent, Notice, FeeTransaction } from '../types';
-import { 
-  ChevronLeft, 
-  ChevronRight, 
-  Plus, 
-  Calendar as CalendarIcon, 
-  Trash2, 
-  AlertCircle, 
-  BookOpen, 
-  CalendarPlus, 
+import type { AcademicTermConfig, CalendarEvent } from '../types';
+import {
+  ChevronLeft,
+  ChevronRight,
+  Plus,
+  Calendar as CalendarIcon,
+  Trash2,
+  AlertCircle,
+  CalendarPlus,
   X,
-  CreditCard,
-  Volume2,
-  Megaphone
+  Flag,
+  Edit3,
+  CheckCircle2,
 } from 'lucide-react';
 import Tooltip from './Tooltip';
+import {
+  getAcademicTerms,
+  getZimPublicHolidays,
+  saveAcademicTerms,
+  seedZimHolidaysToSchool,
+  syncTermMarkersToCalendar,
+} from '../utils/zimCalendar';
 
 export default function DashboardCalendar() {
   const session = getCurrentSession();
   const activeSchoolId = session?.schoolId || 'comfort-academy';
+  const canEditAcademicCalendar =
+    session?.role === 'PlatformOwner' ||
+    session?.role === 'TenantAdmin' ||
+    session?.role === 'HeadTeacher';
 
   const [currentYear, setCurrentYear] = useState(2026);
   const [currentMonth, setCurrentMonth] = useState(5); // June (0-indexed 5)
@@ -32,7 +42,19 @@ export default function DashboardCalendar() {
 
   // New event modal fields
   const [newTitle, setNewTitle] = useState('');
-  const [newType, setNewType] = useState<'exam' | 'event' | 'deadline'>('exam');
+  const [newType, setNewType] = useState<'exam' | 'event' | 'deadline' | 'holiday'>('exam');
+
+  // Zimbabwe academic terms (custom editable by Admins/Head Teachers)
+  const [terms, setTerms] = useState<AcademicTermConfig[]>(() => getAcademicTerms(activeSchoolId, 2026));
+  const [editingTerms, setEditingTerms] = useState(false);
+  const [termsDraft, setTermsDraft] = useState<AcademicTermConfig[]>(terms);
+  const [syncingHolidays, setSyncingHolidays] = useState(false);
+
+  useEffect(() => {
+    const loaded = getAcademicTerms(activeSchoolId, currentYear);
+    setTerms(loaded);
+    setTermsDraft(loaded);
+  }, [activeSchoolId, currentYear]);
 
   // Query database stores scoped by active school
   const notices = useLiveQuery(async () => {
@@ -129,22 +151,71 @@ export default function DashboardCalendar() {
       }
     });
 
-    // 3. Persistent custom calendar events & exams
+    // 3. Persistent custom calendar events, exams & holidays
     customEvents.forEach(e => {
       if (e.date === formattedDate) {
+        const isHoliday = e.type === 'holiday';
         dayEvents.push({
           id: e.id,
-          type: e.type,
+          type: e.type === 'holiday' ? 'event' : e.type,
           source: 'custom',
-          title: e.type === 'exam' ? `📝 Exam: ${e.title}` : `🌟 ${e.title}`,
-          colorClass: e.type === 'exam' 
-            ? 'bg-amber-500 border-amber-450 text-amber-700 dark:text-amber-400' 
-            : 'bg-indigo-500 border-indigo-400 text-indigo-700 dark:text-indigo-400'
+          title: isHoliday
+            ? `🇿🇼 ${e.title}`
+            : e.type === 'exam'
+              ? `📝 Exam: ${e.title}`
+              : `🌟 ${e.title}`,
+          colorClass: isHoliday
+            ? 'bg-rose-50 border-rose-300 text-rose-800 dark:bg-rose-950/40 dark:border-rose-700/50 dark:text-rose-300'
+            : e.type === 'exam'
+              ? 'bg-amber-500 border-amber-450 text-amber-700 dark:text-amber-400'
+              : 'bg-indigo-500 border-indigo-400 text-indigo-700 dark:text-indigo-400'
+        });
+      }
+    });
+
+    // 4. Pre-seeded Zimbabwe public holidays (shown even before syncing to DB)
+    const zimHolidays = getZimPublicHolidays(currentYear);
+    zimHolidays.forEach((h) => {
+      if (
+        h.date === formattedDate &&
+        !customEvents.some((e) => e.date === h.date && e.type === 'holiday')
+      ) {
+        dayEvents.push({
+          type: 'event',
+          source: 'custom',
+          title: `🇿🇼 ${h.title}`,
+          colorClass: 'bg-rose-50 border-rose-300 text-rose-800 dark:bg-rose-950/40 dark:border-rose-700/50 dark:text-rose-300',
         });
       }
     });
 
     return dayEvents;
+  };
+
+  const handleSyncZimHolidays = async () => {
+    setSyncingHolidays(true);
+    setCalendarNotice('');
+    try {
+      const added = await seedZimHolidaysToSchool(activeSchoolId, currentYear);
+      setCalendarNotice(
+        added > 0
+          ? `Added ${added} Zimbabwe public holiday(s) for ${currentYear} to the school calendar.`
+          : `All Zimbabwe public holidays for ${currentYear} are already on the calendar.`
+      );
+    } catch (err) {
+      setCalendarNotice(err instanceof Error ? err.message : 'Could not sync public holidays.');
+    } finally {
+      setSyncingHolidays(false);
+    }
+  };
+
+  const handleSaveTerms = async (e: React.FormEvent) => {
+    e.preventDefault();
+    saveAcademicTerms(activeSchoolId, currentYear, termsDraft);
+    setTerms(termsDraft);
+    setEditingTerms(false);
+    await syncTermMarkersToCalendar(activeSchoolId, termsDraft);
+    setCalendarNotice(`Saved ${currentYear} Term 1–3 opening & closing dates.`);
   };
 
   // Quick Seed scheduler data defaults
@@ -272,6 +343,31 @@ export default function DashboardCalendar() {
               </button>
             </div>
 
+            <button
+              type="button"
+              disabled={syncingHolidays}
+              onClick={() => void handleSyncZimHolidays()}
+              className="glow-interactive px-3 py-1.5 bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300 text-xs font-bold rounded-lg border border-rose-200 dark:border-rose-700/40 cursor-pointer flex items-center gap-1.5"
+              title="Seed official Zimbabwe public holidays into the school calendar"
+            >
+              <Flag className="w-3.5 h-3.5" />
+              {syncingHolidays ? 'Syncing...' : 'Sync Zim Holidays'}
+            </button>
+
+            {canEditAcademicCalendar && (
+              <button
+                type="button"
+                onClick={() => {
+                  setTermsDraft(terms);
+                  setEditingTerms(true);
+                }}
+                className="glow-interactive px-3 py-1.5 bg-blue-50 hover:bg-blue-100 dark:bg-blue-950/30 text-primary dark:text-blue-300 text-xs font-bold rounded-lg border border-blue-200 dark:border-blue-700/40 cursor-pointer flex items-center gap-1.5"
+              >
+                <Edit3 className="w-3.5 h-3.5" />
+                Edit Term Dates
+              </button>
+            )}
+
             {monthlyAgenda.length === 0 && (
               <button
                 disabled={isSeeding}
@@ -284,6 +380,23 @@ export default function DashboardCalendar() {
               </button>
             )}
           </div>
+        </div>
+
+        {/* ZIMBABWE ACADEMIC YEAR TERMS BAR */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 mb-4">
+          {terms.map((t) => (
+            <div
+              key={t.id}
+              className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 flex flex-col gap-0.5"
+            >
+              <span className="text-xs font-extrabold uppercase tracking-wider text-primary dark:text-blue-300">
+                {t.name} ({t.academicYear})
+              </span>
+              <span className="text-sm font-bold text-[#111111] dark:text-white">
+                {t.openingDate} → {t.closingDate}
+              </span>
+            </div>
+          ))}
         </div>
 
         {/* CALENDAR WEEK COLS HEADERS */}
@@ -305,7 +418,11 @@ export default function DashboardCalendar() {
             }
 
             const dayEventsStr = getEventsForDay(day);
-            const isToday = day === 11 && currentMonth === 5 && currentYear === 2026;
+            const todayDate = new Date();
+            const isToday =
+              day === todayDate.getDate() &&
+              currentMonth === todayDate.getMonth() &&
+              currentYear === todayDate.getFullYear();
 
             return (
               <div
@@ -339,7 +456,7 @@ export default function DashboardCalendar() {
                   {dayEventsStr.slice(0, 2).map((item, idX) => (
                     <div 
                       key={idX} 
-                      className="text-[8px] font-bold truncate leading-tight border border-b rounded px-1 max-w-full block bg-slate-50/50 dark:bg-slate-950/40" 
+                      className={`text-[9px] font-bold truncate leading-tight border rounded px-1 max-w-full block ${item.colorClass || 'bg-slate-50/50 dark:bg-slate-950/40'}`}
                       title={item.title}
                     >
                       {item.title}
@@ -483,6 +600,7 @@ export default function DashboardCalendar() {
                   <option value="exam">📖 Exam / Academic Test</option>
                   <option value="event">🌟 Special Event / Assembly</option>
                   <option value="deadline">📅 General School Deadline</option>
+                  <option value="holiday">🇿🇼 Public / School Holiday</option>
                 </select>
               </div>
 
@@ -502,6 +620,80 @@ export default function DashboardCalendar() {
                   className="px-3.5 py-1.5 bg-primary text-white font-semibold rounded-lg text-xs hover:bg-primary/95 transition-colors cursor-pointer"
                 >
                   Confirm Event
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ADMIN MODAL: EDIT ZIMBABWE TERM OPENING & CLOSING DATES */}
+      {editingTerms && (
+        <div className="fixed inset-0 bg-black/55 z-[115] flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden">
+            <div className="flex items-center justify-between p-4 border-b border-slate-200 dark:border-slate-800">
+              <h4 className="text-lg font-black text-[#111111] dark:text-white">
+                Edit {currentYear} Zimbabwe Term Dates
+              </h4>
+              <button
+                type="button"
+                onClick={() => setEditingTerms(false)}
+                className="p-1 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                aria-label="Close"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={(e) => void handleSaveTerms(e)} className="p-5 space-y-4">
+              {termsDraft.map((t, idx) => (
+                <div key={t.id} className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2.5">
+                  <p className="text-base font-extrabold text-primary dark:text-blue-300">{t.name}</p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <label className="text-xs font-bold text-slate-600 dark:text-slate-400 space-y-1">
+                      <span>Opening Date</span>
+                      <input
+                        type="date"
+                        required
+                        value={t.openingDate}
+                        onChange={(e) =>
+                          setTermsDraft((prev) =>
+                            prev.map((item, i) => (i === idx ? { ...item, openingDate: e.target.value } : item))
+                          )
+                        }
+                        className="input-field py-2 text-sm"
+                      />
+                    </label>
+                    <label className="text-xs font-bold text-slate-600 dark:text-slate-400 space-y-1">
+                      <span>Closing Date</span>
+                      <input
+                        type="date"
+                        required
+                        value={t.closingDate}
+                        onChange={(e) =>
+                          setTermsDraft((prev) =>
+                            prev.map((item, i) => (i === idx ? { ...item, closingDate: e.target.value } : item))
+                          )
+                        }
+                        className="input-field py-2 text-sm"
+                      />
+                    </label>
+                  </div>
+                </div>
+              ))}
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingTerms(false)}
+                  className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-sm font-bold cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="glow-interactive inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-primary text-white text-sm font-bold cursor-pointer"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  Save Term Dates
                 </button>
               </div>
             </form>

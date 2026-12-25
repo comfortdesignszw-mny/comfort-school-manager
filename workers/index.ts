@@ -3236,6 +3236,70 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         });
       }
 
+      // -------------------------------------------------------------
+      // GOVERNANCE AUDIT LOGS (RBAC: TenantAdmin, HeadTeacher, PlatformOwner)
+      // -------------------------------------------------------------
+      if (url.pathname === "/api/audit-logs" && request.method === "GET") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session) return Response.json({ error: "Unauthorized" }, { status: 401 });
+        if (!USER_MANAGER_ROLES.has(session.role)) {
+          return Response.json({ error: "Forbidden" }, { status: 403 });
+        }
+
+        const rawLimit = Number(url.searchParams.get("limit") || "100");
+        const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 100;
+        const actionFilter = (url.searchParams.get("action") || "").trim();
+
+        let query;
+        if (session.role === "PlatformOwner") {
+          query = actionFilter
+            ? env.DB.prepare(
+                `SELECT id, school_id, actor_id, actor_name, action, entity_type, entity_id, details, created_at
+                 FROM audit_logs
+                 WHERE LOWER(action) = LOWER(?)
+                 ORDER BY created_at DESC
+                 LIMIT ?`
+              ).bind(actionFilter, limit)
+            : env.DB.prepare(
+                `SELECT id, school_id, actor_id, actor_name, action, entity_type, entity_id, details, created_at
+                 FROM audit_logs
+                 ORDER BY created_at DESC
+                 LIMIT ?`
+              ).bind(limit);
+        } else {
+          query = actionFilter
+            ? env.DB.prepare(
+                `SELECT id, school_id, actor_id, actor_name, action, entity_type, entity_id, details, created_at
+                 FROM audit_logs
+                 WHERE LOWER(school_id) = LOWER(?) AND LOWER(action) = LOWER(?)
+                 ORDER BY created_at DESC
+                 LIMIT ?`
+              ).bind(session.active_school_id, actionFilter, limit)
+            : env.DB.prepare(
+                `SELECT id, school_id, actor_id, actor_name, action, entity_type, entity_id, details, created_at
+                 FROM audit_logs
+                 WHERE LOWER(school_id) = LOWER(?)
+                 ORDER BY created_at DESC
+                 LIMIT ?`
+              ).bind(session.active_school_id, limit);
+        }
+
+        const { results } = await query.all<Record<string, unknown>>();
+        return noStoreJson({
+          logs: results.map((r) => ({
+            id: String(r.id),
+            schoolId: r.school_id ? String(r.school_id) : undefined,
+            actorId: r.actor_id ? String(r.actor_id) : undefined,
+            actorName: r.actor_name ? String(r.actor_name) : undefined,
+            action: String(r.action || ""),
+            entityType: r.entity_type ? String(r.entity_type) : undefined,
+            entityId: r.entity_id ? String(r.entity_id) : undefined,
+            details: r.details ? String(r.details) : undefined,
+            createdAt: String(r.created_at || new Date().toISOString()),
+          })),
+        });
+      }
+
       if (url.pathname === "/api/users" && request.method === "POST") {
         const session = await getAuthenticatedSession(request, env);
         if (!session) return Response.json({ error: "Unauthorized" }, { status: 401 });

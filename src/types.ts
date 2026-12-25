@@ -18,6 +18,7 @@ export interface School {
   schoolStartTime?: string;
   feePeriod?: 'Term' | 'Month';
   standardFeeAmount?: number;
+  campusId?: string;
   createdAt: string;
 }
 
@@ -164,6 +165,7 @@ export interface Guardian {
 export interface Student {
   id?: number;
   schoolId?: string;
+  campusId?: string;
   userId?: string;
   username?: string;
   profilePhoto?: string;
@@ -196,6 +198,7 @@ export interface TimetableSlot {
 export interface Class {
   id?: number;
   schoolId?: string;
+  campusId?: string;
   name: string;
   teacherId?: number;
   assignedTeacherName?: string;
@@ -276,6 +279,7 @@ export interface AssignmentSubmission {
 export interface FeeTransaction {
   id?: number;
   schoolId?: string;
+  campusId?: string;
   studentId: number;
   studentName: string;
   termOrMonth: string;
@@ -358,6 +362,7 @@ export interface PaymentProof {
 export interface Notice {
   id?: number;
   schoolId?: string;
+  campusId?: string;
   date: string;
   author: string;
   authorId?: string;
@@ -374,6 +379,7 @@ export interface Notice {
 export interface Staff {
   id?: number;
   schoolId?: string;
+  campusId?: string;
   userId?: string;
   username?: string;
   fullName: string;
@@ -390,6 +396,7 @@ export interface Staff {
 export interface Attendance {
   id?: number;
   schoolId?: string;
+  campusId?: string;
   date: string;
   studentId: number;
   status: 'Present' | 'Absent' | 'Late';
@@ -406,11 +413,54 @@ export interface Attendance {
 export interface CalendarEvent {
   id?: number;
   schoolId?: string;
+  campusId?: string;
   title: string;
   date: string;
-  type: 'exam' | 'event' | 'deadline';
+  type: 'exam' | 'event' | 'deadline' | 'holiday';
+  isPublicHoliday?: boolean;
   version?: number;
   updatedAt?: string;
+}
+
+export interface AcademicTermConfig {
+  id: 'term-1' | 'term-2' | 'term-3';
+  name: string;
+  academicYear: number;
+  openingDate: string; // YYYY-MM-DD
+  closingDate: string; // YYYY-MM-DD
+  notes?: string;
+}
+
+export interface CdpaChecklistItem {
+  id: string;
+  label: string;
+  category: 'DPO & Licensing' | 'Consent & Rights' | 'Security & Breach' | 'Retention & Transfers';
+  reference: string;
+  completed: boolean;
+  owner?: string;
+  notes?: string;
+  updatedAt?: string;
+}
+
+export interface ConsentRecord {
+  id: string;
+  schoolId: string;
+  campusId?: string;
+  studentId?: number;
+  learnerName: string;
+  guardianName: string;
+  purpose: 'Photos & Media' | 'Third-Party Sharing' | 'Digital Portal' | 'Excursions';
+  status: 'Granted' | 'Withdrawn' | 'Pending';
+  recordedAt: string;
+  notes?: string;
+}
+
+export interface RetentionRule {
+  id: string;
+  recordCategory: string;
+  retentionYears: number;
+  legalBasis: string;
+  disposalMethod: 'Archive then Purge' | 'Secure Delete' | 'Anonymise';
 }
 
 export interface AuditLog {
@@ -420,6 +470,8 @@ export interface AuditLog {
   actorName: string;
   schoolId?: string;
   action: string;
+  entityType?: string;
+  entityId?: string;
   details: string;
 }
 

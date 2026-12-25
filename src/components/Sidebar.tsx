@@ -17,6 +17,15 @@ import {
   LogOut,
   FileText,
   RefreshCw,
+  BookMarked,
+  Bus,
+  Building2,
+  Utensils,
+  Trophy,
+  PenTool,
+  CreditCard,
+  BellRing,
+  Scale,
 } from 'lucide-react';
 import { useEffect } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
@@ -38,9 +47,18 @@ export type ViewType =
   | 'student-portal'
   | 'fee-verification'
   | 'super-admin'
+  | 'governance'
   | 'school-ai'
   | 'school-website'
-  | 'sync-centre';
+  | 'sync-centre'
+  | 'library'
+  | 'transport'
+  | 'hostel'
+  | 'cafeteria'
+  | 'co-curricular'
+  | 'e-signatures'
+  | 'payment-gateway'
+  | 'web-push';
 
 interface SidebarProps {
   currentView: ViewType;
@@ -160,10 +178,27 @@ export default function Sidebar({
       { id: 'school-ai', label: 'Quick Answers', icon: MessageSquareText },
       { id: 'school-website', label: 'School Website', icon: Globe },
       { id: 'notices', label: 'Noticeboard', icon: ClipboardList },
+      { id: 'governance', label: 'Governance & CDPA', icon: Scale },
       { id: 'sync-centre', label: 'Sync Centre', icon: RefreshCw },
       { id: 'settings', label: 'Settings', icon: SettingsIcon },
     ];
   }
+
+  const campusItems: ReadonlyArray<{ id: ViewType; label: string; icon: typeof LayoutDashboard }> = [
+    { id: 'library', label: 'Library', icon: BookMarked },
+    { id: 'transport', label: 'Transport', icon: Bus },
+    { id: 'hostel', label: 'Hostel', icon: Building2 },
+    { id: 'cafeteria', label: 'Cafeteria', icon: Utensils },
+    { id: 'co-curricular', label: 'Co-curricular', icon: Trophy },
+    { id: 'e-signatures', label: 'E-signatures', icon: PenTool },
+  ];
+
+  const futureItems: ReadonlyArray<{ id: ViewType; label: string; icon: typeof LayoutDashboard }> = [
+    ...(isBursar || isPlatformOwner || role === 'TenantAdmin' || role === 'HeadTeacher'
+      ? [{ id: 'payment-gateway' as ViewType, label: 'Paynow Gateway', icon: CreditCard }]
+      : []),
+    { id: 'web-push', label: 'Web Push & Digest', icon: BellRing },
+  ];
 
   return (
     <>
@@ -261,6 +296,78 @@ export default function Sidebar({
               );
             })}
           </ul>
+
+          {!isStudent && !isParent && (
+            <div className="mt-5 pt-4 border-t border-slate-200 dark:border-slate-800 px-3 space-y-3">
+              <div>
+                <p className="px-3 mb-1.5 text-[11px] font-black uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  Campus (Under Dev)
+                </p>
+                <ul className="space-y-0.5">
+                  {campusItems.map((item) => {
+                    const Icon = item.icon;
+                    const isActive = currentView === item.id;
+                    return (
+                      <li key={item.id}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onChangeView(item.id);
+                            onClose();
+                          }}
+                          className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg text-sm font-medium transition-all cursor-pointer ${
+                            isActive
+                              ? 'bg-amber-50 text-amber-900 dark:bg-amber-500/20 dark:text-amber-200 font-bold'
+                              : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white'
+                          }`}
+                        >
+                          <Icon className="w-4 h-4 shrink-0" />
+                          <span className="truncate flex-1 text-left">{item.label}</span>
+                          <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-500/20 text-amber-900 dark:text-amber-300 text-[10px] font-extrabold">
+                            Soon
+                          </span>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+
+              <div>
+                <p className="px-3 mb-1.5 text-[11px] font-black uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  Future Modules
+                </p>
+                <ul className="space-y-0.5">
+                  {futureItems.map((item) => {
+                    const Icon = item.icon;
+                    const isActive = currentView === item.id;
+                    return (
+                      <li key={item.id}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onChangeView(item.id);
+                            onClose();
+                          }}
+                          className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg text-sm font-medium transition-all cursor-pointer ${
+                            isActive
+                              ? 'bg-amber-50 text-amber-900 dark:bg-amber-500/20 dark:text-amber-200 font-bold'
+                              : 'text-slate-600 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-white'
+                          }`}
+                        >
+                          <Icon className="w-4 h-4 shrink-0" />
+                          <span className="truncate flex-1 text-left">{item.label}</span>
+                          <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[10px] font-extrabold">
+                            Planned
+                          </span>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            </div>
+          )}
         </nav>
 
         <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-2.5 bg-white dark:bg-slate-900">
