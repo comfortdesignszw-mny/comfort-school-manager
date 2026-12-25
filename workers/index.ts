@@ -396,65 +396,112 @@ const REQUIRED_COLUMNS: Record<string, Array<{ name: string; ddl: string }>> = {
     { name: "device_time", ddl: "TEXT" },
     { name: "server_time", ddl: "TEXT" },
   ],
+  change_log: [
+    { name: "school_id", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "entity", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "record_id", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "operation", ddl: "TEXT NOT NULL DEFAULT 'upsert'" },
+    { name: "time", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "updated_by", ddl: "TEXT" },
+  ],
+  outbox_receipts: [
+    { name: "school_id", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "user_id", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "entity", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "record_id", ddl: "TEXT" },
+    { name: "status", ddl: "TEXT NOT NULL DEFAULT 'Synced'" },
+    { name: "official_receipt_number", ddl: "TEXT" },
+    { name: "duplicate_warning", ddl: "TEXT" },
+    { name: "conflict_id", ddl: "TEXT" },
+    { name: "processed_at", ddl: "TEXT NOT NULL DEFAULT ''" },
+  ],
+  conflicts: [
+    { name: "school_id", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "entity", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "record_id", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "client_uuid", ddl: "TEXT" },
+    { name: "base_version", ddl: "INTEGER" },
+    { name: "server_version", ddl: "INTEGER" },
+    { name: "incoming_payload", ddl: "TEXT NOT NULL DEFAULT '{}'" },
+    { name: "current_payload", ddl: "TEXT NOT NULL DEFAULT '{}'" },
+    { name: "submitted_by", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "submitted_by_name", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "status", ddl: "TEXT NOT NULL DEFAULT 'Open'" },
+    { name: "resolution_note", ddl: "TEXT" },
+    { name: "resolved_by", ddl: "TEXT" },
+    { name: "created_at", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "resolved_at", ddl: "TEXT" },
+  ],
   file_assets: [
+    { name: "school_id", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "r2_key", ddl: "TEXT" },
+    { name: "file_name", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "mime_type", ddl: "TEXT NOT NULL DEFAULT 'application/octet-stream'" },
+    { name: "size_bytes", ddl: "INTEGER NOT NULL DEFAULT 0" },
+    { name: "uploaded_by", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "entity_type", ddl: "TEXT" },
+    { name: "entity_id", ddl: "TEXT" },
     { name: "content_base64", ddl: "TEXT" },
+    { name: "created_at", ddl: "TEXT NOT NULL DEFAULT ''" },
+  ],
+  payment_approvals: [
+    { name: "school_id", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "payment_id", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "action", ddl: "TEXT NOT NULL DEFAULT 'Approve'" },
+    { name: "actor_id", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "actor_name", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "reason", ddl: "TEXT" },
+    { name: "created_at", ddl: "TEXT NOT NULL DEFAULT ''" },
   ],
 };
 
+function isDuplicateColumnError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || "");
+  return /duplicate column name/i.test(msg);
+}
+
+function isMissingTableError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || "");
+  return /no such table/i.test(msg);
+}
+
 async function getMissingColumns(db: D1Database): Promise<string[]> {
   const entries = Object.entries(REQUIRED_COLUMNS);
-  const infos = await Promise.all(
-    entries.map(([table]) => db.prepare(`PRAGMA table_info(${table})`).all<{ name: string }>())
-  );
   const missing: string[] = [];
-  for (let i = 0; i < entries.length; i++) {
-    const [table, cols] = entries[i];
-    const existing = new Set((infos[i]?.results || []).map((c) => c.name.toLowerCase()));
-    if (existing.size === 0) continue;
-    for (const col of cols) {
-      if (!existing.has(col.name.toLowerCase())) {
-        missing.push(`${table}.${col.name}`);
+  for (const [table, cols] of entries) {
+    try {
+      const info = await db.prepare(`PRAGMA table_info(${table})`).all<{ name: string }>();
+      const existing = new Set((info?.results || []).map((c) => c.name.toLowerCase()));
+      if (existing.size === 0) continue;
+      for (const col of cols) {
+        if (!existing.has(col.name.toLowerCase())) {
+          missing.push(`${table}.${col.name}`);
+        }
       }
+    } catch (err) {
+      console.error(`PRAGMA table_info(${table}) failed:`, err);
     }
   }
   return missing;
 }
 
 async function upgradeLegacyAssignmentsTablesIfNeeded(db: D1Database): Promise<void> {
-  const asgInfo = await db.prepare(`PRAGMA table_info(assignments)`).all<{ name: string; notnull: number }>();
-  const asgCols = new Set((asgInfo.results || []).map((c) => c.name.toLowerCase()));
-  const missingAsgReq = REQUIRED_COLUMNS.assignments.some((c) => !asgCols.has(c.name.toLowerCase()));
-  const needsAsgUpgrade =
-    asgCols.size > 0 &&
-    (missingAsgReq ||
-      asgCols.has("subject_id") ||
-      asgCols.has("created_by"));
+  // Only rebuild tables when genuinely incompatible legacy column layouts exist
+  // (e.g. 0001_initial_schema.sql / 0002_reset_schema.sql). Additive missing columns
+  // like `version`, `device_time`, `server_time`, `is_late_offline` are handled safely
+  // by non-destructive ALTER TABLE ADD COLUMN below.
+  try {
+    const asgInfo = await db.prepare(`PRAGMA table_info(assignments)`).all<{ name: string; notnull: number }>();
+    const asgCols = new Set((asgInfo.results || []).map((c) => c.name.toLowerCase()));
+    const isLegacyAsg =
+      asgCols.size > 0 &&
+      (asgCols.has("subject_id") ||
+        asgCols.has("created_by") ||
+        !asgCols.has("subject") ||
+        !asgCols.has("teacher_id") ||
+        !asgCols.has("teacher_name"));
 
-  if (needsAsgUpgrade) {
-    try {
-      await db.prepare(`PRAGMA foreign_keys = OFF`).run();
-      await db.prepare(`DROP TABLE IF EXISTS assignments_v2`).run();
-      await db
-        .prepare(
-          `CREATE TABLE assignments_v2 (
-            id TEXT PRIMARY KEY,
-            school_id TEXT NOT NULL,
-            class_id INTEGER NOT NULL,
-            subject TEXT NOT NULL,
-            title TEXT NOT NULL,
-            instructions TEXT NOT NULL DEFAULT '',
-            due_date TEXT NOT NULL,
-            max_score REAL NOT NULL DEFAULT 100,
-            teacher_id TEXT NOT NULL,
-            teacher_name TEXT NOT NULL,
-            attachments_json TEXT NOT NULL DEFAULT '[]',
-            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-            updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-            deleted_at TEXT
-          )`
-        )
-        .run();
-
+    if (isLegacyAsg) {
       const subjectExpr = asgCols.has("subject")
         ? `COALESCE(subject, 'General')`
         : asgCols.has("subject_id")
@@ -471,12 +518,34 @@ async function upgradeLegacyAssignmentsTablesIfNeeded(db: D1Database): Promise<v
           ? `COALESCE(created_by, 'Teacher')`
           : `'Teacher'`;
       const attExpr = asgCols.has("attachments_json") ? `COALESCE(attachments_json, '[]')` : `'[]'`;
+      const versionExpr = asgCols.has("version") ? `COALESCE(version, 1)` : `1`;
 
-      await db
-        .prepare(
+      await db.batch([
+        db.prepare(`PRAGMA defer_foreign_keys = ON`),
+        db.prepare(`DROP TABLE IF EXISTS assignments_v2`),
+        db.prepare(
+          `CREATE TABLE assignments_v2 (
+            id TEXT PRIMARY KEY,
+            school_id TEXT NOT NULL,
+            class_id INTEGER NOT NULL,
+            subject TEXT NOT NULL,
+            title TEXT NOT NULL,
+            instructions TEXT NOT NULL DEFAULT '',
+            due_date TEXT NOT NULL,
+            max_score REAL NOT NULL DEFAULT 100,
+            teacher_id TEXT NOT NULL,
+            teacher_name TEXT NOT NULL,
+            attachments_json TEXT NOT NULL DEFAULT '[]',
+            version INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+            updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+            deleted_at TEXT
+          )`
+        ),
+        db.prepare(
           `INSERT OR IGNORE INTO assignments_v2 (
              id, school_id, class_id, subject, title, instructions, due_date,
-             max_score, teacher_id, teacher_name, attachments_json, created_at, updated_at, deleted_at
+             max_score, teacher_id, teacher_name, attachments_json, version, created_at, updated_at, deleted_at
            )
            SELECT
              COALESCE(id, lower(hex(randomblob(16)))),
@@ -490,61 +559,32 @@ async function upgradeLegacyAssignmentsTablesIfNeeded(db: D1Database): Promise<v
              ${teacherIdExpr},
              ${teacherNameExpr},
              ${attExpr},
+             ${versionExpr},
              COALESCE(created_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
              COALESCE(updated_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
              deleted_at
            FROM assignments`
-        )
-        .run();
-
-      await db.prepare(`DROP TABLE assignments`).run();
-      await db.prepare(`ALTER TABLE assignments_v2 RENAME TO assignments`).run();
-    } catch (err) {
-      console.error("assignments auto-upgrade failed:", err);
-    } finally {
-      await db.prepare(`PRAGMA foreign_keys = ON`).run();
+        ),
+        db.prepare(`DROP TABLE assignments`),
+        db.prepare(`ALTER TABLE assignments_v2 RENAME TO assignments`),
+      ]);
     }
+  } catch (err) {
+    console.error("assignments auto-upgrade failed:", err);
   }
 
-  const subInfo = await db.prepare(`PRAGMA table_info(assignment_submissions)`).all<{ name: string; notnull: number }>();
-  const subCols = new Set((subInfo.results || []).map((c) => c.name.toLowerCase()));
-  const missingSubReq = REQUIRED_COLUMNS.assignment_submissions.some((c) => !subCols.has(c.name.toLowerCase()));
-  const needsSubUpgrade =
-    subCols.size > 0 &&
-    (missingSubReq ||
-      subCols.has("assignment_id") ||
-      subCols.has("submission_text"));
+  try {
+    const subInfo = await db.prepare(`PRAGMA table_info(assignment_submissions)`).all<{ name: string; notnull: number }>();
+    const subCols = new Set((subInfo.results || []).map((c) => c.name.toLowerCase()));
+    const isLegacySub =
+      subCols.size > 0 &&
+      (subCols.has("assignment_id") ||
+        subCols.has("submission_text") ||
+        !subCols.has("assignment_sync_id") ||
+        !subCols.has("answer_text") ||
+        !subCols.has("class_id"));
 
-  if (needsSubUpgrade) {
-    try {
-      await db.prepare(`PRAGMA foreign_keys = OFF`).run();
-      await db.prepare(`DROP TABLE IF EXISTS assignment_submissions_v2`).run();
-      await db
-        .prepare(
-          `CREATE TABLE assignment_submissions_v2 (
-            id TEXT PRIMARY KEY,
-            school_id TEXT NOT NULL,
-            assignment_sync_id TEXT NOT NULL,
-            class_id INTEGER NOT NULL,
-            student_id INTEGER NOT NULL,
-            student_user_id TEXT,
-            student_name TEXT NOT NULL,
-            answer_text TEXT NOT NULL DEFAULT '',
-            attachments_json TEXT NOT NULL DEFAULT '[]',
-            submitted_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-            score REAL,
-            max_score REAL,
-            grade TEXT,
-            feedback TEXT,
-            graded_by TEXT,
-            graded_at TEXT,
-            updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-            deleted_at TEXT,
-            UNIQUE(school_id, assignment_sync_id, student_id)
-          )`
-        )
-        .run();
-
+    if (isLegacySub) {
       const asgSyncExpr = subCols.has("assignment_sync_id")
         ? `COALESCE(assignment_sync_id, '')`
         : subCols.has("assignment_id")
@@ -561,13 +601,43 @@ async function upgradeLegacyAssignmentsTablesIfNeeded(db: D1Database): Promise<v
       const attExpr = subCols.has("attachments_json") ? `COALESCE(attachments_json, '[]')` : `'[]'`;
       const maxScoreExpr = subCols.has("max_score") ? `max_score` : `100`;
       const gradeExpr = subCols.has("grade") ? `grade` : `NULL`;
+      const versionExpr = subCols.has("version") ? `COALESCE(version, 1)` : `1`;
 
-      await db
-        .prepare(
+      await db.batch([
+        db.prepare(`PRAGMA defer_foreign_keys = ON`),
+        db.prepare(`DROP TABLE IF EXISTS assignment_submissions_v2`),
+        db.prepare(
+          `CREATE TABLE assignment_submissions_v2 (
+            id TEXT PRIMARY KEY,
+            school_id TEXT NOT NULL,
+            assignment_sync_id TEXT NOT NULL,
+            class_id INTEGER NOT NULL,
+            student_id INTEGER NOT NULL,
+            student_user_id TEXT,
+            student_name TEXT NOT NULL,
+            answer_text TEXT NOT NULL DEFAULT '',
+            attachments_json TEXT NOT NULL DEFAULT '[]',
+            submitted_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+            device_time TEXT,
+            server_time TEXT,
+            is_late_offline INTEGER NOT NULL DEFAULT 0,
+            score REAL,
+            max_score REAL,
+            grade TEXT,
+            feedback TEXT,
+            graded_by TEXT,
+            graded_at TEXT,
+            version INTEGER NOT NULL DEFAULT 1,
+            updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+            deleted_at TEXT,
+            UNIQUE(school_id, assignment_sync_id, student_id)
+          )`
+        ),
+        db.prepare(
           `INSERT OR IGNORE INTO assignment_submissions_v2 (
              id, school_id, assignment_sync_id, class_id, student_id, student_user_id,
              student_name, answer_text, attachments_json, submitted_at, score, max_score,
-             grade, feedback, graded_by, graded_at, updated_at, deleted_at
+             grade, feedback, graded_by, graded_at, version, updated_at, deleted_at
            )
            SELECT
              COALESCE(id, lower(hex(randomblob(16)))),
@@ -586,23 +656,24 @@ async function upgradeLegacyAssignmentsTablesIfNeeded(db: D1Database): Promise<v
              feedback,
              graded_by,
              graded_at,
+             ${versionExpr},
              COALESCE(updated_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
              deleted_at
            FROM assignment_submissions`
-        )
-        .run();
-
-      await db.prepare(`DROP TABLE assignment_submissions`).run();
-      await db.prepare(`ALTER TABLE assignment_submissions_v2 RENAME TO assignment_submissions`).run();
-    } catch (err) {
-      console.error("assignment_submissions auto-upgrade failed:", err);
-    } finally {
-      await db.prepare(`PRAGMA foreign_keys = ON`).run();
+        ),
+        db.prepare(`DROP TABLE assignment_submissions`),
+        db.prepare(`ALTER TABLE assignment_submissions_v2 RENAME TO assignment_submissions`),
+      ]);
     }
+  } catch (err) {
+    console.error("assignment_submissions auto-upgrade failed:", err);
   }
 }
 
 let schemaReady = false;
+let schemaInitPromise: Promise<void> | null = null;
+let lastSchemaAttemptAt = 0;
+let lastSchemaError: string | null = null;
 let cachedHealthMeta: {
   ready: boolean;
   missingTables: string[];
@@ -610,11 +681,33 @@ let cachedHealthMeta: {
   checkedAt: number;
 } | null = null;
 const HEALTH_SCHEMA_CACHE_MS = 60_000;
+const SCHEMA_RETRY_COOLDOWN_MS = 15_000;
 
-async function ensureCoreSchema(db: D1Database): Promise<void> {
-  if (schemaReady) return;
+async function ensureCoreSchema(db: D1Database, options?: { force?: boolean }): Promise<void> {
+  if (schemaReady && !options?.force) return;
+  if (schemaInitPromise) return schemaInitPromise;
 
-  await db.batch([
+  const nowMs = Date.now();
+  if (!options?.force && lastSchemaAttemptAt > 0 && nowMs - lastSchemaAttemptAt < SCHEMA_RETRY_COOLDOWN_MS) {
+    return;
+  }
+
+  schemaInitPromise = runEnsureCoreSchema(db)
+    .catch((err) => {
+      lastSchemaError = err instanceof Error ? err.message : String(err || "Unknown schema error");
+      console.error("ensureCoreSchema error:", err);
+    })
+    .finally(() => {
+      lastSchemaAttemptAt = Date.now();
+      schemaInitPromise = null;
+    });
+
+  return schemaInitPromise;
+}
+
+async function runEnsureCoreSchema(db: D1Database): Promise<void> {
+  lastSchemaError = null;
+  const createStatements = [
     db.prepare(`CREATE TABLE IF NOT EXISTS schools (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
@@ -663,6 +756,8 @@ async function ensureCoreSchema(db: D1Database): Promise<void> {
       password_hash TEXT NOT NULL,
       must_change_password INTEGER NOT NULL DEFAULT 1 CHECK (must_change_password IN (0, 1)),
       is_platform_owner INTEGER NOT NULL DEFAULT 0 CHECK (is_platform_owner IN (0, 1)),
+      linked_student_ids_json TEXT,
+      assigned_class_ids_json TEXT,
       mfa_enabled INTEGER NOT NULL DEFAULT 0 CHECK (mfa_enabled IN (0, 1)),
       mfa_secret_encrypted TEXT,
       email_verified_at TEXT,
@@ -744,6 +839,7 @@ async function ensureCoreSchema(db: D1Database): Promise<void> {
       teacher_id TEXT NOT NULL,
       teacher_name TEXT NOT NULL,
       attachments_json TEXT NOT NULL DEFAULT '[]',
+      version INTEGER NOT NULL DEFAULT 1,
       created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
       updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
       deleted_at TEXT
@@ -759,12 +855,16 @@ async function ensureCoreSchema(db: D1Database): Promise<void> {
       answer_text TEXT NOT NULL DEFAULT '',
       attachments_json TEXT NOT NULL DEFAULT '[]',
       submitted_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      device_time TEXT,
+      server_time TEXT,
+      is_late_offline INTEGER NOT NULL DEFAULT 0,
       score REAL,
       max_score REAL,
       grade TEXT,
       feedback TEXT,
       graded_by TEXT,
       graded_at TEXT,
+      version INTEGER NOT NULL DEFAULT 1,
       updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
       deleted_at TEXT,
       UNIQUE(school_id, assignment_sync_id, student_id)
@@ -844,93 +944,149 @@ async function ensureCoreSchema(db: D1Database): Promise<void> {
       reason TEXT,
       created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
     )`),
-  ]);
+  ];
 
-  // Ensure legacy file_assets / outbox_receipts / conflicts tables have expected online-first columns
+  try {
+    await db.batch(createStatements);
+  } catch (batchErr) {
+    console.error("CREATE TABLE batch failed, falling back per statement:", batchErr);
+    for (const stmt of createStatements) {
+      try {
+        await stmt.run();
+      } catch (stmtErr) {
+        console.error("Individual CREATE TABLE skipped:", stmtErr);
+      }
+    }
+  }
+
+  // Upgrade incompatible legacy outbox_receipts / conflicts / file_assets layouts safely
   try {
     const outboxInfo = await db.prepare(`PRAGMA table_info(outbox_receipts)`).all<{ name: string }>();
     const outboxCols = new Set((outboxInfo.results || []).map((c) => c.name.toLowerCase()));
     if (outboxCols.size > 0 && !outboxCols.has("client_uuid")) {
-      await db.prepare(`DROP TABLE IF EXISTS outbox_receipts`).run();
-      await db.prepare(
-        `CREATE TABLE outbox_receipts (
-          client_uuid TEXT PRIMARY KEY,
-          school_id TEXT NOT NULL,
-          user_id TEXT NOT NULL,
-          entity TEXT NOT NULL,
-          record_id TEXT,
-          status TEXT NOT NULL,
-          official_receipt_number TEXT,
-          duplicate_warning TEXT,
-          conflict_id TEXT,
-          processed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-        )`
-      ).run();
+      await db.batch([
+        db.prepare(`DROP TABLE IF EXISTS outbox_receipts`),
+        db.prepare(
+          `CREATE TABLE outbox_receipts (
+            client_uuid TEXT PRIMARY KEY,
+            school_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            entity TEXT NOT NULL,
+            record_id TEXT,
+            status TEXT NOT NULL,
+            official_receipt_number TEXT,
+            duplicate_warning TEXT,
+            conflict_id TEXT,
+            processed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+          )`
+        ),
+      ]);
     }
     const conflictInfo = await db.prepare(`PRAGMA table_info(conflicts)`).all<{ name: string }>();
     const conflictCols = new Set((conflictInfo.results || []).map((c) => c.name.toLowerCase()));
     if (conflictCols.size > 0 && !conflictCols.has("server_version")) {
-      await db.prepare(`DROP TABLE IF EXISTS conflicts`).run();
-      await db.prepare(
-        `CREATE TABLE conflicts (
-          id TEXT PRIMARY KEY,
-          school_id TEXT NOT NULL,
-          entity TEXT NOT NULL,
-          record_id TEXT NOT NULL,
-          client_uuid TEXT,
-          base_version INTEGER,
-          server_version INTEGER,
-          incoming_payload TEXT NOT NULL,
-          current_payload TEXT NOT NULL,
-          submitted_by TEXT NOT NULL,
-          submitted_by_name TEXT NOT NULL DEFAULT '',
-          status TEXT NOT NULL DEFAULT 'Open' CHECK (status IN ('Open', 'ResolvedIncoming', 'ResolvedCurrent', 'Dismissed')),
-          resolution_note TEXT,
-          resolved_by TEXT,
-          created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-          resolved_at TEXT
-        )`
-      ).run();
+      await db.batch([
+        db.prepare(`DROP TABLE IF EXISTS conflicts`),
+        db.prepare(
+          `CREATE TABLE conflicts (
+            id TEXT PRIMARY KEY,
+            school_id TEXT NOT NULL,
+            entity TEXT NOT NULL,
+            record_id TEXT NOT NULL,
+            client_uuid TEXT,
+            base_version INTEGER,
+            server_version INTEGER,
+            incoming_payload TEXT NOT NULL,
+            current_payload TEXT NOT NULL,
+            submitted_by TEXT NOT NULL,
+            submitted_by_name TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'Open' CHECK (status IN ('Open', 'ResolvedIncoming', 'ResolvedCurrent', 'Dismissed')),
+            resolution_note TEXT,
+            resolved_by TEXT,
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+            resolved_at TEXT
+          )`
+        ),
+      ]);
     }
     const fileInfo = await db.prepare(`PRAGMA table_info(file_assets)`).all<{ name: string }>();
     const fileCols = new Set((fileInfo.results || []).map((c) => c.name.toLowerCase()));
     if (fileCols.size > 0 && !fileCols.has("r2_key")) {
-      await db.prepare(`PRAGMA foreign_keys = OFF`).run();
-      await db.prepare(`DROP TABLE IF EXISTS file_assets`).run();
-      await db.prepare(
-        `CREATE TABLE file_assets (
-          id TEXT PRIMARY KEY,
-          school_id TEXT NOT NULL,
-          r2_key TEXT NOT NULL UNIQUE,
-          file_name TEXT NOT NULL,
-          mime_type TEXT NOT NULL,
-          size_bytes INTEGER NOT NULL DEFAULT 0,
-          uploaded_by TEXT NOT NULL,
-          entity_type TEXT,
-          entity_id TEXT,
-          content_base64 TEXT,
-          created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-        )`
-      ).run();
-      await db.prepare(`PRAGMA foreign_keys = ON`).run();
+      const keyExpr = fileCols.has("object_key") ? `COALESCE(object_key, id)` : `id`;
+      const nameExpr = fileCols.has("file_name")
+        ? `COALESCE(file_name, 'file')`
+        : fileCols.has("original_name")
+          ? `COALESCE(original_name, 'file')`
+          : `'file'`;
+      const catExpr = fileCols.has("entity_type")
+        ? `entity_type`
+        : fileCols.has("category")
+          ? `category`
+          : `NULL`;
+      const uploaderExpr = fileCols.has("uploaded_by") ? `COALESCE(uploaded_by, 'system')` : `'system'`;
+      const contentExpr = fileCols.has("content_base64") ? `content_base64` : `NULL`;
+
+      await db.batch([
+        db.prepare(`PRAGMA defer_foreign_keys = ON`),
+        db.prepare(`DROP TABLE IF EXISTS file_assets_v2`),
+        db.prepare(
+          `CREATE TABLE file_assets_v2 (
+            id TEXT PRIMARY KEY,
+            school_id TEXT NOT NULL,
+            r2_key TEXT NOT NULL UNIQUE,
+            file_name TEXT NOT NULL,
+            mime_type TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL DEFAULT 0,
+            uploaded_by TEXT NOT NULL,
+            entity_type TEXT,
+            entity_id TEXT,
+            content_base64 TEXT,
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+          )`
+        ),
+        db.prepare(
+          `INSERT OR IGNORE INTO file_assets_v2 (
+             id, school_id, r2_key, file_name, mime_type, size_bytes, uploaded_by, entity_type, entity_id, content_base64, created_at
+           )
+           SELECT
+             id,
+             COALESCE(school_id, 'comfort-academy'),
+             ${keyExpr},
+             ${nameExpr},
+             COALESCE(mime_type, 'application/octet-stream'),
+             COALESCE(size_bytes, 0),
+             ${uploaderExpr},
+             ${catExpr},
+             NULL,
+             ${contentExpr},
+             COALESCE(created_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+           FROM file_assets`
+        ),
+        db.prepare(`DROP TABLE file_assets`),
+        db.prepare(`ALTER TABLE file_assets_v2 RENAME TO file_assets`),
+      ]);
     }
   } catch (upgradeErr) {
     console.error("Online-first table upgrade check skipped:", upgradeErr);
   }
 
-  // Upgrade legacy assignments / assignment_submissions from 0001_initial_schema.sql cleanly
+  // Upgrade legacy assignments / assignment_submissions from 0001/0002_reset cleanly
   await upgradeLegacyAssignmentsTablesIfNeeded(db);
 
-  // Upgrade any pre-existing older tables by adding missing columns non-destructively
+  // Add any missing additive columns non-destructively
   const alterStatements: D1PreparedStatement[] = [];
   for (const [table, cols] of Object.entries(REQUIRED_COLUMNS)) {
-    const info = await db.prepare(`PRAGMA table_info(${table})`).all<{ name: string }>();
-    const existing = new Set((info.results || []).map((c) => c.name.toLowerCase()));
-    if (existing.size === 0) continue;
-    for (const col of cols) {
-      if (!existing.has(col.name.toLowerCase())) {
-        alterStatements.push(db.prepare(`ALTER TABLE ${table} ADD COLUMN ${col.name} ${col.ddl}`));
+    try {
+      const info = await db.prepare(`PRAGMA table_info(${table})`).all<{ name: string }>();
+      const existing = new Set((info.results || []).map((c) => c.name.toLowerCase()));
+      if (existing.size === 0) continue;
+      for (const col of cols) {
+        if (!existing.has(col.name.toLowerCase())) {
+          alterStatements.push(db.prepare(`ALTER TABLE ${table} ADD COLUMN ${col.name} ${col.ddl}`));
+        }
       }
+    } catch (infoErr) {
+      console.error(`Column check skipped for ${table}:`, infoErr);
     }
   }
 
@@ -938,42 +1094,55 @@ async function ensureCoreSchema(db: D1Database): Promise<void> {
     try {
       await stmt.run();
     } catch (alterErr) {
-      console.error("Schema column upgrade skipped:", alterErr);
+      if (!isDuplicateColumnError(alterErr)) {
+        console.error("Schema column upgrade skipped:", alterErr);
+      }
     }
   }
 
-  // Ensure unique index for username & token_hash even on upgraded legacy tables
-  try {
-    await db.prepare(`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_auto ON users(username) WHERE username IS NOT NULL`).run();
-  } catch (idxErr) {
-    console.error("Username index check skipped:", idxErr);
-  }
-  try {
-    await db.prepare(`CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_token_hash_auto ON user_sessions(token_hash) WHERE token_hash IS NOT NULL`).run();
-  } catch (idxErr) {
-    console.error("Session token index check skipped:", idxErr);
-  }
-  try {
-    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_assignments_school_class_updated ON assignments(school_id, class_id, updated_at)`).run();
-    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_assignments_school_updated ON assignments(school_id, updated_at)`).run();
-    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_submissions_school_class_updated ON assignment_submissions(school_id, class_id, updated_at)`).run();
-    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_submissions_assignment_student ON assignment_submissions(assignment_sync_id, student_id)`).run();
-    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_submissions_student_updated ON assignment_submissions(school_id, student_id, updated_at)`).run();
-    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_cloud_sync_delta ON cloud_sync_records(school_id, updated_at)`).run();
-    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_cloud_sync_table ON cloud_sync_records(school_id, table_name, updated_at)`).run();
-    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_change_log_school_seq ON change_log(school_id, seq)`).run();
-    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_conflicts_school_status ON conflicts(school_id, status, created_at)`).run();
-    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_file_assets_school ON file_assets(school_id, created_at)`).run();
-    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_payment_approvals_payment ON payment_approvals(school_id, payment_id, created_at)`).run();
-  } catch (idxErr) {
-    console.error("Assignment index check skipped:", idxErr);
+  // Ensure indexes idempotently without aborting on legacy quirks
+  const indexSqlList = [
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_auto ON users(username) WHERE username IS NOT NULL`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_token_hash_auto ON user_sessions(token_hash) WHERE token_hash IS NOT NULL`,
+    `CREATE INDEX IF NOT EXISTS idx_assignments_school_class_updated ON assignments(school_id, class_id, updated_at)`,
+    `CREATE INDEX IF NOT EXISTS idx_assignments_school_updated ON assignments(school_id, updated_at)`,
+    `CREATE INDEX IF NOT EXISTS idx_submissions_school_class_updated ON assignment_submissions(school_id, class_id, updated_at)`,
+    `CREATE INDEX IF NOT EXISTS idx_submissions_assignment_student ON assignment_submissions(assignment_sync_id, student_id)`,
+    `CREATE INDEX IF NOT EXISTS idx_submissions_student_updated ON assignment_submissions(school_id, student_id, updated_at)`,
+    `CREATE INDEX IF NOT EXISTS idx_cloud_sync_delta ON cloud_sync_records(school_id, updated_at)`,
+    `CREATE INDEX IF NOT EXISTS idx_cloud_sync_table ON cloud_sync_records(school_id, table_name, updated_at)`,
+    `CREATE INDEX IF NOT EXISTS idx_change_log_school_seq ON change_log(school_id, seq)`,
+    `CREATE INDEX IF NOT EXISTS idx_outbox_receipts_user ON outbox_receipts(user_id, processed_at)`,
+    `CREATE INDEX IF NOT EXISTS idx_conflicts_school_status ON conflicts(school_id, status, created_at)`,
+    `CREATE INDEX IF NOT EXISTS idx_file_assets_school ON file_assets(school_id, created_at)`,
+    `CREATE INDEX IF NOT EXISTS idx_payment_approvals_payment ON payment_approvals(school_id, payment_id, created_at)`,
+    `CREATE INDEX IF NOT EXISTS idx_audit_logs_school_time ON audit_logs(school_id, created_at DESC)`,
+    `CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action, created_at DESC)`,
+  ];
+  for (const idxSql of indexSqlList) {
+    try {
+      await db.prepare(idxSql).run();
+    } catch (idxErr) {
+      console.error("Index check skipped:", idxSql, idxErr);
+    }
   }
 
-  const remainingMissing = await getMissingColumns(db);
-  schemaReady = remainingMissing.length === 0;
+  let missingTables: string[] = [];
+  let remainingMissing: string[] = [];
+  try {
+    const { results } = await db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all<{ name: string }>();
+    const existingTables = new Set((results || []).map((t) => t.name));
+    missingTables = CORE_AUTH_TABLES.filter((t) => !existingTables.has(t));
+    remainingMissing = await getMissingColumns(db);
+  } catch (verifyErr) {
+    console.error("Schema verification query failed:", verifyErr);
+    lastSchemaError = verifyErr instanceof Error ? verifyErr.message : String(verifyErr || "Verification failed");
+  }
+
+  schemaReady = missingTables.length === 0 && remainingMissing.length === 0 && !lastSchemaError;
   cachedHealthMeta = {
     ready: schemaReady,
-    missingTables: [],
+    missingTables,
     missingColumns: remainingMissing,
     checkedAt: Date.now(),
   };
@@ -989,7 +1158,7 @@ function classifyServerError(err: unknown): { status: number; error: string; cod
     return {
       status: 503,
       code: "DB_TABLE_MISSING",
-      error: `Database table "${match?.[1] || "required"}" is missing in Cloudflare D1. Please refresh or run migrations/0006_upgrade_assignments_and_sync.sql in your D1 console.`,
+      error: `Database table "${match?.[1] || "required"}" is missing in Cloudflare D1. Please refresh or run migrations/0009_repair_and_sync_schema.sql in your D1 console.`,
     };
   }
 
@@ -1000,7 +1169,7 @@ function classifyServerError(err: unknown): { status: number; error: string; cod
     return {
       status: 503,
       code: "DB_COLUMN_MISSING",
-      error: `Database schema is out of date (missing column "${match?.[1] || ""}"). Please update your D1 database using migrations/0006_upgrade_assignments_and_sync.sql.`,
+      error: `Database schema is out of date (missing column "${match?.[1] || ""}"). Please update your D1 database using migrations/0009_repair_and_sync_schema.sql.`,
     };
   }
 
@@ -1011,7 +1180,7 @@ function classifyServerError(err: unknown): { status: number; error: string; cod
     return {
       status: 503,
       code: "DB_COLUMN_MISSING",
-      error: `An older D1 column ("${match?.[1] || "required"}") blocked the save because it is NOT NULL with no default. Please run migrations/0006_upgrade_assignments_and_sync.sql in your D1 console.`,
+      error: `An older D1 column ("${match?.[1] || "required"}") blocked the save because it is NOT NULL with no default. Please run migrations/0009_repair_and_sync_schema.sql in your D1 console.`,
     };
   }
 
@@ -1023,7 +1192,7 @@ function classifyServerError(err: unknown): { status: number; error: string; cod
     };
   }
 
-  if (/CHECK constraint failed/i.test(msg)) {
+  if (/CHECK constraint failed|D1_TYPE_ERROR/i.test(msg)) {
     return {
       status: 400,
       code: "INVALID_FIELD",
@@ -1039,6 +1208,22 @@ function classifyServerError(err: unknown): { status: number; error: string; cod
     };
   }
 
+  if (/SQLITE_BUSY|database is locked|temporarily overloaded/i.test(msg)) {
+    return {
+      status: 503,
+      code: "DB_BUSY",
+      error: "Cloudflare D1 is briefly busy with another write. Please retry in a moment.",
+    };
+  }
+
+  if (/exceeded|quota|too many requests|SQLITE_FULL|database or disk is full/i.test(msg)) {
+    return {
+      status: 503,
+      code: "DB_LIMIT",
+      error: "Cloudflare D1 reached a temporary usage or storage limit. Check your Cloudflare D1 dashboard.",
+    };
+  }
+
   if (/pbkdf2|NotSupportedError/i.test(msg)) {
     return {
       status: 500,
@@ -1048,6 +1233,8 @@ function classifyServerError(err: unknown): { status: number; error: string; cod
   }
 
   if (/D1_ERROR|SQLITE/i.test(msg)) {
+    schemaReady = false;
+    cachedHealthMeta = null;
     return {
       status: 503,
       code: "DB_ERROR",
@@ -2217,12 +2404,18 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         const row = await env.DB.prepare("SELECT 1 AS ok").first();
         const nowMs = Date.now();
         if (!cachedHealthMeta || !schemaReady || nowMs - cachedHealthMeta.checkedAt > HEALTH_SCHEMA_CACHE_MS) {
-          const [{ results }, missingColumns] = await Promise.all([
-            env.DB.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all<{ name: string }>(),
-            getMissingColumns(env.DB),
-          ]);
-          const existing = new Set((results || []).map((t) => t.name));
-          const missingTables = CORE_AUTH_TABLES.filter((t) => !existing.has(t));
+          let missingTables: string[] = [];
+          let missingColumns: string[] = [];
+          try {
+            const { results } = await env.DB.prepare(
+              `SELECT name FROM sqlite_master WHERE type = 'table'`
+            ).all<{ name: string }>();
+            const existing = new Set((results || []).map((t) => t.name));
+            missingTables = CORE_AUTH_TABLES.filter((t) => !existing.has(t));
+            missingColumns = await getMissingColumns(env.DB);
+          } catch (healthErr) {
+            console.error("Health schema inspection error:", healthErr);
+          }
           const ready = missingTables.length === 0 && missingColumns.length === 0;
           cachedHealthMeta = {
             ready,
@@ -2234,6 +2427,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         return noStoreJson({
           status: cachedHealthMeta.ready ? "ok" : "degraded",
           db: row,
+          dbReachable: !!row,
           schemaReady: cachedHealthMeta.ready,
           missingTables: cachedHealthMeta.missingTables,
           missingColumns: cachedHealthMeta.missingColumns,
@@ -3877,33 +4071,39 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           }
         }
 
-        // Fallback to legacy SQL students table only if cloud_sync_records has none
+        // Fallback to legacy SQL students table only if cloud_sync_records has none AND the table exists
         if (parsed.length === 0) {
-          const { results: legacyRows } = await env.DB.prepare(
-            `SELECT id, school_id, class_id, admission_number, full_name, dob, gender,
-                    national_id, physical_address, profile_photo_file_id, status,
-                    created_at, updated_at, version
-             FROM students
-             WHERE LOWER(school_id) = LOWER(?) AND deleted_at IS NULL
-             ORDER BY full_name ASC
-             LIMIT 500`
-          )
-            .bind(schoolId)
-            .all<Record<string, unknown>>();
-          parsed = (legacyRows || []).map((r) => ({
-            id: Number(r.id) || r.id,
-            schoolId: r.school_id,
-            fullName: r.full_name,
-            dob: r.dob || "",
-            gender: r.gender || "Other",
-            nationalId: r.national_id || r.admission_number || "",
-            physicalAddress: r.physical_address || "",
-            guardianData: [],
-            schoolData: { classId: r.class_id ? Number(r.class_id) : undefined },
-            version: Number(r.version || 1),
-            createdAt: r.created_at,
-            updatedAt: r.updated_at,
-          }));
+          try {
+            const { results: legacyRows } = await env.DB.prepare(
+              `SELECT id, school_id, class_id, admission_number, full_name, dob, gender,
+                      national_id, physical_address, profile_photo_file_id, status,
+                      created_at, updated_at, version
+               FROM students
+               WHERE LOWER(school_id) = LOWER(?) AND deleted_at IS NULL
+               ORDER BY full_name ASC
+               LIMIT 500`
+            )
+              .bind(schoolId)
+              .all<Record<string, unknown>>();
+            parsed = (legacyRows || []).map((r) => ({
+              id: Number(r.id) || r.id,
+              schoolId: r.school_id,
+              fullName: r.full_name,
+              dob: r.dob || "",
+              gender: r.gender || "Other",
+              nationalId: r.national_id || r.admission_number || "",
+              physicalAddress: r.physical_address || "",
+              guardianData: [],
+              schoolData: { classId: r.class_id ? Number(r.class_id) : undefined },
+              version: Number(r.version || 1),
+              createdAt: r.created_at,
+              updatedAt: r.updated_at,
+            }));
+          } catch (legacyErr) {
+            if (!isMissingTableError(legacyErr)) {
+              console.error("Legacy students fallback skipped:", legacyErr);
+            }
+          }
         }
 
         if (session.role === "Student") {
