@@ -38,6 +38,9 @@ import { hashSecret } from '../utils/authCrypto';
 import { dedupeStudents } from '../utils/studentStats';
 import { computeStudentFeeStatus, getStudentLedgerFees } from '../utils/grading';
 import { maskPhone, maskAddress } from '../utils/privacy';
+import StudentSisPanels, { ENROLMENT_STATUS_STYLES } from '../components/StudentSisPanels';
+import StudentImportModal from '../components/StudentImportModal';
+import type { EnrolmentStatus } from '../types';
 
 const ALLOWED_ADMIN_ROLES = new Set<UserRole>(['TenantAdmin', 'HeadTeacher', 'PlatformOwner']);
 
@@ -319,6 +322,9 @@ export default function Students() {
   const [loginModalStudent, setLoginModalStudent] = useState<Student | null>(null);
   const [issuedCreds, setIssuedCreds] = useState<IssuedStudentCreds | null>(null);
   const [actionError, setActionError] = useState('');
+  const [actionSuccess, setActionSuccess] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'ALL' | EnrolmentStatus>('ALL');
+  const [showImportModal, setShowImportModal] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -331,24 +337,42 @@ export default function Students() {
     };
   }, [activeSchoolId]);
 
-  const students = useLiveQuery(
+  const allSchoolStudents = useLiveQuery(
     async () => {
       const target = activeSchoolId.toLowerCase();
       const raw = (await db.students.reverse().toArray()).filter(
         (s) => !s.schoolId || s.schoolId.toLowerCase() === target
       );
-      const all = dedupeStudents(raw);
-      if (!searchQuery) return all;
-      const lowerQ = searchQuery.toLowerCase();
-      return all.filter(
-        (s) =>
-          s.fullName.toLowerCase().includes(lowerQ) ||
-          (s.nationalId || '').toLowerCase().includes(lowerQ) ||
-          (s.username || '').toLowerCase().includes(lowerQ)
-      );
+      return dedupeStudents(raw);
     },
-    [searchQuery, activeSchoolId]
+    [activeSchoolId]
   );
+
+  const students = useMemo(() => {
+    if (!allSchoolStudents) return undefined;
+    const byStatus =
+      statusFilter === 'ALL'
+        ? allSchoolStudents
+        : allSchoolStudents.filter((s) => (s.enrolmentStatus || 'Enrolled') === statusFilter);
+    if (!searchQuery) return byStatus;
+    const lowerQ = searchQuery.toLowerCase();
+    return byStatus.filter(
+      (s) =>
+        s.fullName.toLowerCase().includes(lowerQ) ||
+        (s.nationalId || '').toLowerCase().includes(lowerQ) ||
+        (s.username || '').toLowerCase().includes(lowerQ)
+    );
+  }, [allSchoolStudents, searchQuery, statusFilter]);
+
+  const familyCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    (allSchoolStudents || []).forEach((s) => {
+      if (s.familyId) {
+        counts.set(s.familyId, (counts.get(s.familyId) || 0) + 1);
+      }
+    });
+    return counts;
+  }, [allSchoolStudents]);
 
   const classes = useLiveQuery(
     async () => {
@@ -729,17 +753,27 @@ export default function Students() {
           <p className="text-gray-500 mt-1">Manage student profiles, guardians, and daily attendance logs.</p>
         </div>
         {activeTab === 'directory' && (
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {canManageLogins && (
+              <button
+                type="button"
+                onClick={() => setShowImportModal(true)}
+                className="glow-interactive bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-300 px-3.5 py-2 rounded-lg font-bold text-sm flex items-center gap-2 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 cursor-pointer shadow-sm"
+              >
+                <Upload className="w-4 h-4" />
+                Import CSV
+              </button>
+            )}
             <button 
               onClick={handlePrintStudentList}
-              className="bg-white dark:bg-slate-800 border border-gray-300 dark:border-cyan-900/40 text-gray-750 dark:text-gray-300 px-4 py-2 rounded-lg font-medium flex items-center gap-2 hover:bg-gray-50 dark:hover:bg-slate-700 transition-colors cursor-pointer shadow-sm animate-none"
+              className="glow-interactive bg-white dark:bg-slate-800 border border-gray-300 dark:border-cyan-900/40 text-gray-750 dark:text-gray-300 px-4 py-2 rounded-lg font-medium flex items-center gap-2 hover:bg-gray-50 dark:hover:bg-slate-700 transition-colors cursor-pointer shadow-sm animate-none"
             >
               <Download className="w-4 h-4" />
               Print List
             </button>
             <button 
               onClick={() => setIsAdding(true)}
-              className="bg-primary text-white px-4 py-2 rounded-lg font-medium flex items-center gap-2 hover:bg-primary/90 transition-colors cursor-pointer shadow-sm"
+              className="glow-interactive bg-primary text-white px-4 py-2 rounded-lg font-medium flex items-center gap-2 hover:bg-primary/90 transition-colors cursor-pointer shadow-sm"
             >
               <Plus className="w-4 h-4" />
               Add Student
@@ -804,6 +838,21 @@ export default function Students() {
                   className="w-full pl-10 pr-4 py-2 bg-gray-50 dark:bg-slate-950/45 border border-gray-150 dark:border-cyan-900/30 rounded-lg text-gray-950 dark:text-white placeholder-gray-400 dark:placeholder-gray-550 focus:outline-none focus:ring-2 focus:ring-primary/40 focus:border-primary"
                 />
               </div>
+              <select
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value as 'ALL' | EnrolmentStatus)}
+                aria-label="Filter by enrolment status"
+                className="px-3 py-2 rounded-lg border border-gray-200 dark:border-cyan-900/30 bg-gray-50 dark:bg-slate-950/45 text-sm font-bold text-gray-800 dark:text-slate-200"
+              >
+                <option value="ALL">All Statuses</option>
+                <option value="Enquiry">Enquiry</option>
+                <option value="Applied">Applied</option>
+                <option value="Verified">Verified</option>
+                <option value="Enrolled">Enrolled</option>
+                <option value="Suspended">Suspended</option>
+                <option value="Graduated">Graduated</option>
+                <option value="Withdrawn">Withdrawn</option>
+              </select>
               {selectedStudentIds.size > 0 && (
                 <button
                   onClick={handleBulkPrint}
@@ -814,6 +863,15 @@ export default function Students() {
               )}
             </div>
             
+            {actionSuccess && (
+              <div className="mx-4 mt-3 p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-xs font-bold text-emerald-700 dark:text-emerald-300 flex items-center justify-between">
+                <span>{actionSuccess}</span>
+                <button type="button" onClick={() => setActionSuccess('')} className="cursor-pointer">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+
             {actionError && (
               <div className="mx-4 mt-3 p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-xs font-bold text-rose-700 dark:text-rose-300 flex items-center justify-between">
                 <span>{actionError}</span>
@@ -879,8 +937,22 @@ export default function Students() {
                           />
                         </td>
                         <td className="py-3 px-4 font-bold text-gray-950 dark:text-white">
-                          <div>{student.fullName}</div>
-                          <div className="text-[11px] font-medium text-slate-400">{student.gender}</div>
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span>{student.fullName}</span>
+                            {student.enrolmentStatus && student.enrolmentStatus !== 'Enrolled' && (
+                              <span className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full ${ENROLMENT_STATUS_STYLES[student.enrolmentStatus]}`}>
+                                {student.enrolmentStatus}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] font-medium text-slate-400 flex items-center gap-2">
+                            <span>{student.gender}</span>
+                            {student.familyId && (familyCounts.get(student.familyId) || 0) > 1 && (
+                              <span className="text-indigo-600 dark:text-indigo-400 font-bold">
+                                • {(familyCounts.get(student.familyId) || 1) - 1} sibling{(familyCounts.get(student.familyId) || 1) - 1 === 1 ? '' : 's'}
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td className="py-3 px-4 text-gray-600 dark:text-cyan-100/70 font-mono text-xs">{student.nationalId}</td>
                         <td className="py-3 px-4">
@@ -1082,11 +1154,26 @@ export default function Students() {
               activeSchoolId={activeSchoolId}
               onClose={() => setSelectedStudent(null)} 
               onEdit={() => setEditingStudent(selectedStudent)}
+              onStudentUpdated={(updated) => setSelectedStudent(updated)}
+              onOpenSibling={(sibling) => setSelectedStudent(sibling)}
               onAssignLogin={() => {
                 setLoginModalStudent(selectedStudent);
                 setSelectedStudent(null);
               }}
               onCredsIssued={(creds) => setIssuedCreds(creds)}
+            />
+          )}
+
+          {showImportModal && (
+            <StudentImportModal
+              schoolId={activeSchoolId}
+              existingStudents={allSchoolStudents || []}
+              classes={classes}
+              onClose={() => setShowImportModal(false)}
+              onImported={(count) => {
+                setActionSuccess(`Imported ${count} learner${count === 1 ? '' : 's'} successfully.`);
+                setTimeout(() => setActionSuccess(''), 4000);
+              }}
             />
           )}
         </>
@@ -1754,6 +1841,8 @@ function StudentDetailsModal({
   activeSchoolId,
   onClose,
   onEdit,
+  onStudentUpdated,
+  onOpenSibling,
   onAssignLogin,
   onCredsIssued,
 }: {
@@ -1763,6 +1852,8 @@ function StudentDetailsModal({
   activeSchoolId: string;
   onClose: () => void;
   onEdit: () => void;
+  onStudentUpdated: (updated: Student) => void;
+  onOpenSibling: (sibling: Student) => void;
   onAssignLogin: () => void;
   onCredsIssued: (creds: IssuedStudentCreds) => void;
 }) {
@@ -2234,6 +2325,14 @@ function StudentDetailsModal({
               </div>
             )}
           </section>
+
+          <StudentSisPanels
+            student={student}
+            activeSchoolId={activeSchoolId}
+            canManage={canManageLogins || session?.role === 'Teacher'}
+            onStudentUpdated={onStudentUpdated}
+            onOpenSibling={onOpenSibling}
+          />
         </div>
       </div>
     </div>

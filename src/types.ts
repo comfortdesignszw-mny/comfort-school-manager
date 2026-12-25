@@ -112,7 +112,7 @@ export interface FileOutboxItem {
   id: string;
   userId: string;
   schoolId: string;
-  entityType: 'assignment' | 'submission' | 'paymentProof' | 'payment_proof' | 'fees';
+  entityType: 'assignment' | 'submission' | 'paymentProof' | 'payment_proof' | 'fees' | 'student_document';
   entityRecordId: string;
   entityId?: string;
   fileName: string;
@@ -162,10 +162,56 @@ export interface Guardian {
   userId?: string;
 }
 
+export type EnrolmentStatus =
+  | 'Enquiry'
+  | 'Applied'
+  | 'Verified'
+  | 'Enrolled'
+  | 'Suspended'
+  | 'Graduated'
+  | 'Withdrawn';
+
+export interface EnrolmentHistoryEntry {
+  status: EnrolmentStatus;
+  changedAt: string;
+  changedBy: string;
+  note?: string;
+}
+
+export interface StudentDocumentRef {
+  id: string;
+  label: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  uploadedAt: string;
+  uploadedBy: string;
+  r2Key?: string;
+  url?: string;
+  fileAssetId?: string;
+  pendingFileId?: string;
+  pendingUpload?: boolean;
+}
+
+export interface HealthImmunisationEntry {
+  id: string;
+  type: 'allergy' | 'condition' | 'immunisation' | 'medication' | 'note';
+  title: string;
+  details: string;
+  date?: string;
+  recordedAt: string;
+  recordedBy: string;
+}
+
 export interface Student {
   id?: number;
   schoolId?: string;
   campusId?: string;
+  familyId?: string;
+  enrolmentStatus?: EnrolmentStatus;
+  enrolmentHistory?: EnrolmentHistoryEntry[];
+  documents?: StudentDocumentRef[];
+  healthNotes?: HealthImmunisationEntry[];
   userId?: string;
   username?: string;
   profilePhoto?: string;
@@ -393,6 +439,14 @@ export interface Staff {
   updatedAt?: string;
 }
 
+export interface AttendanceCorrectionEntry {
+  changedAt: string;
+  changedBy: string;
+  previousStatus: 'Present' | 'Absent' | 'Late';
+  newStatus: 'Present' | 'Absent' | 'Late';
+  reason: string;
+}
+
 export interface Attendance {
   id?: number;
   schoolId?: string;
@@ -405,6 +459,8 @@ export interface Attendance {
   markedBy?: string;
   deviceTime?: string;
   serverTime?: string;
+  absenceAlertSentAt?: string;
+  correctionHistory?: AttendanceCorrectionEntry[];
   version?: number;
   syncStatus?: SyncItemStatus;
   updatedAt?: string;

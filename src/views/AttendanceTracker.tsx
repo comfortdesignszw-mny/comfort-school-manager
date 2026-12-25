@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db, getCurrentSession, getSettings } from '../db';
-import type { Attendance } from '../types';
+import type { Attendance, AttendanceCorrectionEntry } from '../types';
 import {
   CheckCircle,
   XCircle,
@@ -15,7 +15,12 @@ import {
   ScanLine,
   Calendar,
   Lock,
+  Flag,
+  MessageCircle,
+  History,
 } from 'lucide-react';
+import { getAcademicTerms, getActiveTermForDate, getZimPublicHolidays } from '../utils/zimCalendar';
+import { recordClientAuditEvent } from '../utils/auditClient';
 import {
   AreaChart,
   Area,
@@ -92,10 +97,54 @@ export default function AttendanceTracker() {
 
   const [showScanner, setShowScanner] = useState(false);
   const [scanMessage, setScanMessage] = useState<{ text: string; type: 'success' | 'late' | 'error' } | null>(null);
+  const [overrideHoliday, setOverrideHoliday] = useState(false);
+  const [correctionReason, setCorrectionReason] = useState('');
+  const [alertNoticeBanner, setAlertNoticeBanner] = useState('');
+  const [showCorrectionLog, setShowCorrectionLog] = useState(false);
 
   useEffect(() => {
-    setTermLabel(deriveTermLabel(selectedDate));
-  }, [selectedDate]);
+    setOverrideHoliday(false);
+    setCorrectionReason('');
+    setAlertNoticeBanner('');
+  }, [selectedDate, selectedClassId]);
+
+  const calendarEvents = useLiveQuery(async () => {
+    const rows = await db.calendarEvents.toArray();
+    return rows.filter((e) => !e.schoolId || e.schoolId === activeSchoolId);
+  }, [activeSchoolId]) || [];
+
+  const holidayInfo = useMemo(() => {
+    if (!selectedDate) return { isHoliday: false, label: '', outOfTerm: false, activeTermName: '' };
+    const year = Number(selectedDate.slice(0, 4)) || new Date().getFullYear();
+    const zimHolidays = getZimPublicHolidays(year);
+    const matchedZim = zimHolidays.find((h) => h.date === selectedDate);
+    const matchedDbHoliday = calendarEvents.find(
+      (e) => e.date === selectedDate && (e.type === 'holiday' || e.isPublicHoliday)
+    );
+    const terms = getAcademicTerms(activeSchoolId, year);
+    const activeTerm = getActiveTermForDate(selectedDate, terms);
+    const dt = new Date(`${selectedDate}T00:00:00`);
+    const isWeekend = !Number.isNaN(dt.getTime()) && (dt.getDay() === 0 || dt.getDay() === 6);
+    const label =
+      matchedZim?.title ||
+      matchedDbHoliday?.title ||
+      (isWeekend ? (dt.getDay() === 0 ? 'Sunday (Weekend)' : 'Saturday (Weekend)') : '');
+    return {
+      isHoliday: Boolean(matchedZim || matchedDbHoliday),
+      isWeekend,
+      label,
+      outOfTerm: !activeTerm,
+      activeTermName: activeTerm ? `${activeTerm.name} ${activeTerm.academicYear}` : '',
+    };
+  }, [selectedDate, calendarEvents, activeSchoolId]);
+
+  useEffect(() => {
+    if (holidayInfo.activeTermName) {
+      setTermLabel(holidayInfo.activeTermName);
+    } else {
+      setTermLabel(deriveTermLabel(selectedDate));
+    }
+  }, [selectedDate, holidayInfo.activeTermName]);
 
   useEffect(() => {
     if (classes.length > 0 && selectedClassId === null) {
@@ -173,23 +222,59 @@ export default function AttendanceTracker() {
     setSheet(newSheet);
   };
 
+  const pendingCorrections = useMemo(() => {
+    const diffs: Array<{ studentId: number; studentName: string; from: 'Present' | 'Absent' | 'Late'; to: 'Present' | 'Absent' | 'Late' }> = [];
+    students.forEach((s) => {
+      if (!s.id) return;
+      const existing = existingAttendance.find((a) => a.studentId === s.id);
+      const nextSt = sheet[s.id] || 'Present';
+      if (existing && existing.status !== nextSt) {
+        diffs.push({ studentId: s.id, studentName: s.fullName, from: existing.status, to: nextSt });
+      }
+    });
+    return diffs;
+  }, [students, existingAttendance, sheet]);
+
+  const holidayLocked = holidayInfo.isHoliday && !overrideHoliday;
+
+  const sessionCorrectionHistory = useMemo(() => {
+    const entries: Array<AttendanceCorrectionEntry & { studentName: string }> = [];
+    students.forEach((s) => {
+      if (!s.id) return;
+      const rec = existingAttendance.find((a) => a.studentId === s.id);
+      if (rec?.correctionHistory?.length) {
+        rec.correctionHistory.forEach((c) => {
+          entries.push({ ...c, studentName: s.fullName });
+        });
+      }
+    });
+    return entries.sort((a, b) => b.changedAt.localeCompare(a.changedAt));
+  }, [students, existingAttendance]);
+
   const handleSaveSheet = async () => {
-    if (!selectedClassId || !canWriteActiveClass) return;
+    if (!selectedClassId || !canWriteActiveClass || holidayLocked) return;
+    if (pendingCorrections.length > 0 && !correctionReason.trim()) {
+      setAlertNoticeBanner('Please enter a short reason before saving corrections to previously marked learners.');
+      return;
+    }
     try {
+      setAlertNoticeBanner('');
       const nowIso = new Date().toISOString();
       const nowTime = getCurrentTimeHHMM();
+      const actorName = session?.fullName || 'Teacher';
       const recordsToSave: Attendance[] = [];
       students.forEach((s) => {
         if (s.id) {
           const st = sheet[s.id] || 'Present';
           recordsToSave.push({
             schoolId: activeSchoolId,
+            campusId: 'main',
             date: selectedDate,
             studentId: s.id,
             status: st,
             checkInTime: checkInTimes[s.id] || (st !== 'Absent' ? nowTime : undefined),
             termLabel: termLabel.trim() || deriveTermLabel(selectedDate),
-            markedBy: session?.fullName || 'Teacher',
+            markedBy: actorName,
             deviceTime: nowIso,
             updatedAt: nowIso,
             syncStatus: 'Pending',
@@ -198,33 +283,93 @@ export default function AttendanceTracker() {
       });
 
       const savedRows: Array<{ id: number; record: Attendance; baseVersion?: number }> = [];
-      await db.transaction('rw', db.attendance, async () => {
+      const correctionLogs: Array<{ studentId: number; studentName: string; from: string; to: string }> = [];
+      const newAbsenceAlerts: Array<{ studentId: number; studentName: string }> = [];
+
+      await db.transaction('rw', [db.attendance, db.notices], async () => {
         for (const record of recordsToSave) {
+          const studentObj = students.find((s) => s.id === record.studentId);
+          const studentName = studentObj?.fullName || `Student #${record.studentId}`;
           const existing = await db.attendance
             .where('date')
             .equals(record.date)
             .and((item) => item.studentId === record.studentId && (!item.schoolId || item.schoolId === activeSchoolId))
             .first();
+
+          const alreadyAlerted = Boolean(existing?.absenceAlertSentAt);
+          const shouldSendAlert = record.status === 'Absent' && !alreadyAlerted;
+
           if (existing && existing.id) {
             const baseVersion = existing.version ?? 1;
+            const prevHistory = Array.isArray(existing.correctionHistory) ? existing.correctionHistory : [];
+            const changed = existing.status !== record.status;
+            const updatedHistory = changed
+              ? [
+                  {
+                    changedAt: nowIso,
+                    changedBy: actorName,
+                    previousStatus: existing.status,
+                    newStatus: record.status,
+                    reason: correctionReason.trim() || 'Updated register',
+                  },
+                  ...prevHistory,
+                ]
+              : prevHistory;
+
             const updated: Attendance = {
               ...existing,
               schoolId: activeSchoolId,
+              campusId: existing.campusId || 'main',
               status: record.status,
               checkInTime: record.checkInTime,
               termLabel: record.termLabel,
               markedBy: record.markedBy,
               deviceTime: nowIso,
               updatedAt: nowIso,
+              absenceAlertSentAt: shouldSendAlert ? nowIso : existing.absenceAlertSentAt,
+              correctionHistory: updatedHistory,
               syncStatus: 'Pending',
               version: baseVersion,
             };
-            await db.attendance.update(existing.id, updated);
+            await db.attendance.put(updated);
             savedRows.push({ id: existing.id, record: updated, baseVersion });
+            if (changed) {
+              correctionLogs.push({
+                studentId: record.studentId,
+                studentName,
+                from: existing.status,
+                to: record.status,
+              });
+            }
           } else {
-            const toAdd = { ...record, version: 1 };
+            const toAdd: Attendance = {
+              ...record,
+              absenceAlertSentAt: shouldSendAlert ? nowIso : undefined,
+              version: 1,
+            };
             const newId = await db.attendance.add(toAdd);
             savedRows.push({ id: newId, record: { ...toAdd, id: newId } });
+          }
+
+          // Deduplicated once-per-learner-per-day absence alert notice
+          if (shouldSendAlert) {
+            const alertTitle = `Absence Alert — ${studentName} (${selectedDate})`;
+            const existingNotice = await db.notices
+              .filter((n) => (n.schoolId || activeSchoolId) === activeSchoolId && n.title === alertTitle)
+              .first();
+            if (!existingNotice) {
+              await db.notices.add({
+                schoolId: activeSchoolId,
+                title: alertTitle,
+                content: `${studentName} (${activeClass?.name || 'Class'}) was marked absent on ${selectedDate}. Follow up with parent/guardian.`,
+                date: nowIso,
+                author: actorName,
+                audience: 'Teachers',
+                version: 1,
+                updatedAt: nowIso,
+              });
+              newAbsenceAlerts.push({ studentId: record.studentId, studentName });
+            }
           }
         }
       });
@@ -243,8 +388,29 @@ export default function AttendanceTracker() {
           }
         );
       }
-      void syncPendingQueue();
 
+      if (correctionLogs.length > 0) {
+        const summaryText = correctionLogs
+          .map((c) => `${c.studentName}: ${c.from} → ${c.to}`)
+          .join('; ');
+        await recordClientAuditEvent({
+          schoolId: activeSchoolId,
+          action: 'ATTENDANCE_CORRECTED',
+          entityType: 'attendance',
+          entityId: `${selectedClassId}-${selectedDate}`,
+          details: `Attendance corrected for ${selectedDate} (${correctionLogs.length} learner(s)): ${summaryText}. Reason: ${correctionReason.trim()}`,
+        });
+      }
+
+      void syncPendingQueue();
+      setCorrectionReason('');
+      if (newAbsenceAlerts.length > 0) {
+        setAlertNoticeBanner(
+          `Logged ${newAbsenceAlerts.length} new daily absence alert${newAbsenceAlerts.length === 1 ? '' : 's'} (duplicate alerts suppressed for this date).`
+        );
+      } else {
+        setAlertNoticeBanner('');
+      }
       setSaveStatus('success');
       setTimeout(() => setSaveStatus('idle'), 3500);
     } catch (err) {
@@ -317,7 +483,7 @@ export default function AttendanceTracker() {
             syncStatus: 'Pending',
             version: baseVersion,
           };
-          await db.attendance.update(existing.id, payloadRecord);
+          await db.attendance.put({ ...payloadRecord, id: existing.id });
           savedId = existing.id;
         } else {
           const toAdd = { ...record, version: 1 };
@@ -536,6 +702,49 @@ export default function AttendanceTracker() {
         </div>
       </div>
 
+      {holidayInfo.isHoliday && (
+        <div className="p-4 rounded-xl bg-rose-50 dark:bg-rose-950/25 border border-rose-200 dark:border-rose-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 text-sm font-bold text-rose-900 dark:text-rose-200">
+            <Flag className="w-5 h-5 shrink-0 text-rose-600 mt-0.5" />
+            <div>
+              <div>Public Holiday: {holidayInfo.label} ({selectedDate})</div>
+              <p className="text-xs font-medium text-rose-800/80 dark:text-rose-300/80 mt-0.5">
+                Attendance roll call is paused on Zimbabwe public holidays and scheduled school holidays.
+              </p>
+            </div>
+          </div>
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => setOverrideHoliday((v) => !v)}
+              className="glow-interactive px-3.5 py-2 rounded-xl bg-rose-600 text-white text-xs font-extrabold cursor-pointer shrink-0"
+            >
+              {overrideHoliday ? 'Re-lock Holiday' : 'Override Holiday Lock'}
+            </button>
+          )}
+        </div>
+      )}
+
+      {!holidayInfo.isHoliday && (holidayInfo.outOfTerm || holidayInfo.isWeekend) && (
+        <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-800 text-xs font-bold text-amber-900 dark:text-amber-200 flex items-center gap-2">
+          <Calendar className="w-4 h-4 shrink-0" />
+          <span>
+            {holidayInfo.isWeekend
+              ? `Note: ${selectedDate} falls on a ${holidayInfo.label}.`
+              : `Note: ${selectedDate} is outside the configured Zimbabwe school term dates. You can adjust term dates on the Dashboard calendar.`}
+          </span>
+        </div>
+      )}
+
+      {alertNoticeBanner && (
+        <div className="p-3 rounded-xl bg-sky-50 dark:bg-sky-950/25 border border-sky-200 dark:border-sky-800 text-xs font-bold text-sky-900 dark:text-sky-200 flex items-center justify-between gap-2">
+          <span>{alertNoticeBanner}</span>
+          <button type="button" onClick={() => setAlertNoticeBanner('')} className="cursor-pointer">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
       {!canWriteActiveClass && isTeacher && activeClass && (
         <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 text-sm font-bold text-amber-900 dark:text-amber-200 flex items-center gap-2">
           <Lock className="w-4 h-4 shrink-0" />
@@ -584,11 +793,30 @@ export default function AttendanceTracker() {
                 <p className="text-emerald-700 dark:text-emerald-400 font-semibold">No absent students for this session.</p>
               ) : (
                 <div className="flex flex-wrap gap-1.5">
-                  {todaySummary.absentNames.map((name, i) => (
-                    <span key={i} className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-800 font-bold text-rose-800 dark:text-rose-200">
-                      {name}
-                    </span>
-                  ))}
+                  {todaySummary.absentNames.map((name, i) => {
+                    const stObj = students.find((s) => s.fullName === name);
+                    const rawPhone = stObj?.guardianData?.[0]?.contact || '';
+                    const cleanDigits = rawPhone.replace(/[^\d]/g, '');
+                    const waHref = cleanDigits.length >= 9
+                      ? `https://wa.me/${cleanDigits}?text=${encodeURIComponent(`Hello, ${name} was marked absent on ${selectedDate} (${activeClass?.name || 'School'}). Please let us know if everything is okay.`)}`
+                      : '';
+                    return (
+                      <span key={i} className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-800 font-bold text-rose-800 dark:text-rose-200">
+                        {name}
+                        {waHref && (
+                          <a
+                            href={waHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-emerald-600 hover:text-emerald-700"
+                            title="Send WhatsApp absence follow-up"
+                          >
+                            <MessageCircle className="w-3 h-3" />
+                          </a>
+                        )}
+                      </span>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -760,7 +988,22 @@ export default function AttendanceTracker() {
               </div>
             </div>
 
-            <div className="p-4 bg-gray-50/50 dark:bg-slate-950/15 border-t border-gray-200 dark:border-cyan-900/10 flex items-center justify-between gap-4">
+            {pendingCorrections.length > 0 && canWriteActiveClass && !holidayLocked && (
+              <div className="px-4 py-3 bg-amber-50 dark:bg-amber-950/25 border-t border-amber-200 dark:border-amber-800 space-y-2">
+                <div className="text-xs font-extrabold text-amber-900 dark:text-amber-200">
+                  Correction Detected ({pendingCorrections.length} learner{pendingCorrections.length === 1 ? '' : 's'}) — enter a reason for the audit log:
+                </div>
+                <input
+                  type="text"
+                  value={correctionReason}
+                  onChange={(e) => setCorrectionReason(e.target.value)}
+                  placeholder="e.g. Parent called with sick note / arrived late after assembly"
+                  className="input-field py-2 text-sm"
+                />
+              </div>
+            )}
+
+            <div className="p-4 bg-gray-50/50 dark:bg-slate-950/15 border-t border-gray-200 dark:border-cyan-900/10 flex flex-wrap items-center justify-between gap-4">
               <div className="text-xs">
                 {saveStatus === 'success' && (
                   <span className="text-emerald-600 font-bold flex items-center gap-1">
@@ -773,17 +1016,22 @@ export default function AttendanceTracker() {
                   </span>
                 )}
                 {saveStatus === 'idle' && (
-                  <span className="text-gray-500">{Object.keys(sheet).length} students ready to save</span>
+                  <span className="text-gray-500">
+                    {holidayLocked
+                      ? 'Public holiday lock active'
+                      : `${Object.keys(sheet).length} students ready to save`}
+                  </span>
                 )}
               </div>
               {canWriteActiveClass ? (
                 <button
                   type="button"
+                  disabled={holidayLocked}
                   onClick={handleSaveSheet}
-                  className="px-5 py-2 bg-primary text-white font-bold text-xs rounded-lg hover:bg-primary/95 shadow-md cursor-pointer flex items-center gap-1.5"
+                  className="glow-interactive px-5 py-2 bg-primary text-white font-bold text-xs rounded-lg hover:bg-primary/95 disabled:opacity-50 disabled:cursor-not-allowed shadow-md cursor-pointer flex items-center gap-1.5"
                 >
                   <CheckSquare className="w-4 h-4" />
-                  Save Session Register
+                  {holidayLocked ? 'Holiday Locked' : 'Save Session Register'}
                 </button>
               ) : (
                 <span className="inline-flex items-center gap-1 text-xs font-bold text-gray-400">
@@ -791,6 +1039,31 @@ export default function AttendanceTracker() {
                 </span>
               )}
             </div>
+
+            {sessionCorrectionHistory.length > 0 && (
+              <div className="border-t border-gray-200 dark:border-cyan-900/15 px-4 py-3 bg-slate-50/70 dark:bg-slate-950/20">
+                <button
+                  type="button"
+                  onClick={() => setShowCorrectionLog((v) => !v)}
+                  className="text-xs font-extrabold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 cursor-pointer hover:text-primary"
+                >
+                  <History className="w-3.5 h-3.5" />
+                  Correction History ({sessionCorrectionHistory.length})
+                </button>
+                {showCorrectionLog && (
+                  <div className="mt-2 space-y-1.5 max-h-40 overflow-y-auto text-xs">
+                    {sessionCorrectionHistory.map((c, idx) => (
+                      <div key={idx} className="p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                        <span className="font-bold text-slate-900 dark:text-white">{c.studentName}</span>{' '}
+                        <span className="text-slate-500">({c.previousStatus} → {c.newStatus})</span>{' '}
+                        <span className="text-slate-400">by {c.changedBy}</span>
+                        <div className="text-slate-600 dark:text-slate-300 mt-0.5">Reason: {c.reason}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Right Side: Historical, Monthly & Term Stats */}

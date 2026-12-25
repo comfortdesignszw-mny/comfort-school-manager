@@ -3300,6 +3300,60 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         });
       }
 
+      if (url.pathname === "/api/audit-logs/event" && request.method === "POST") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session) return noStoreJson({ error: "Unauthorized" }, 401);
+
+        const body = await readJson<{
+          action?: string;
+          entityType?: string;
+          entityId?: string;
+          details?: string;
+        }>(request);
+
+        const ALLOWED_CLIENT_AUDIT_ACTIONS = new Set([
+          "HEALTH_NOTE_VIEWED",
+          "HEALTH_NOTE_UPDATED",
+          "ATTENDANCE_CORRECTED",
+          "STUDENT_STATUS_CHANGED",
+          "STUDENT_DOCUMENT_ADDED",
+          "STUDENT_BULK_IMPORTED",
+        ]);
+        const HEALTH_AUDIT_ACTIONS = new Set(["HEALTH_NOTE_VIEWED", "HEALTH_NOTE_UPDATED"]);
+        const STAFF_AUDIT_ROLES = new Set(["PlatformOwner", "TenantAdmin", "HeadTeacher", "Teacher"]);
+
+        const action = String(body?.action || "").trim().toUpperCase();
+        if (!ALLOWED_CLIENT_AUDIT_ACTIONS.has(action)) {
+          return noStoreJson({ error: "Invalid audit action." }, 400);
+        }
+
+        if (HEALTH_AUDIT_ACTIONS.has(action)) {
+          if (!USER_MANAGER_ROLES.has(session.role)) {
+            return noStoreJson({ error: "Forbidden: health note access is restricted." }, 403);
+          }
+        } else if (!STAFF_AUDIT_ROLES.has(session.role)) {
+          return noStoreJson({ error: "Forbidden" }, 403);
+        }
+
+        const schoolId = session.active_school_id || null;
+        const entityType = body?.entityType ? String(body.entityType).trim().slice(0, 60) : undefined;
+        const entityId = body?.entityId ? String(body.entityId).trim().slice(0, 120) : undefined;
+        const details = String(body?.details || "").trim().slice(0, 600);
+
+        await writeAudit(env, {
+          schoolId,
+          actorId: session.user_id,
+          actorName: session.full_name,
+          action,
+          entityType,
+          entityId,
+          details,
+          request,
+        });
+
+        return noStoreJson({ ok: true }, 201);
+      }
+
       if (url.pathname === "/api/users" && request.method === "POST") {
         const session = await getAuthenticatedSession(request, env);
         if (!session) return Response.json({ error: "Unauthorized" }, { status: 401 });
@@ -5457,6 +5511,15 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           asset.school_id.toLowerCase() !== (session.active_school_id || "").toLowerCase()
         ) {
           return noStoreJson({ error: "Forbidden: cross-school file access blocked." }, 403);
+        }
+
+        // Restrict learner documents to authorized school staff/admin roles
+        if (
+          asset.entity_type === "student_document" &&
+          !USER_MANAGER_ROLES.has(session.role) &&
+          session.role !== "Teacher"
+        ) {
+          return noStoreJson({ error: "Forbidden: learner documents are restricted to authorized school staff." }, 403);
         }
 
         // Strict Student/Parent file ownership check
