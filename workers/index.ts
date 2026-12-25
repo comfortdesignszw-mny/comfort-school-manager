@@ -834,6 +834,654 @@ async function inspectSchemaState(db: D1Database): Promise<SchemaInspection> {
   };
 }
 
+interface ExpectedForeignKeySpec {
+  from: string;
+  refTable: string;
+  refColumn: string;
+}
+
+interface ExpectedConstraintSpec {
+  kind: "unique" | "check";
+  label: string;
+  pattern: RegExp;
+  uniqueCols?: string[];
+}
+
+interface ExpectedTableModelSpec {
+  pkColumns: string[];
+  requiredColumns: string[];
+  expectedForeignKeys: ExpectedForeignKeySpec[];
+  expectedConstraints: ExpectedConstraintSpec[];
+}
+
+const EXPECTED_INDEX_SPECS: Array<{
+  name: string;
+  table: string;
+  unique: boolean;
+  columns: string[];
+}> = [
+  { name: "idx_users_username_auto", table: "users", unique: true, columns: ["username"] },
+  { name: "idx_sessions_token_hash_auto", table: "user_sessions", unique: true, columns: ["token_hash"] },
+  { name: "idx_assignments_school_class_updated", table: "assignments", unique: false, columns: ["school_id", "class_id", "updated_at"] },
+  { name: "idx_assignments_school_updated", table: "assignments", unique: false, columns: ["school_id", "updated_at"] },
+  { name: "idx_submissions_school_class_updated", table: "assignment_submissions", unique: false, columns: ["school_id", "class_id", "updated_at"] },
+  { name: "idx_submissions_assignment_student", table: "assignment_submissions", unique: false, columns: ["assignment_sync_id", "student_id"] },
+  { name: "idx_submissions_student_updated", table: "assignment_submissions", unique: false, columns: ["school_id", "student_id", "updated_at"] },
+  { name: "idx_cloud_sync_delta", table: "cloud_sync_records", unique: false, columns: ["school_id", "updated_at"] },
+  { name: "idx_cloud_sync_table", table: "cloud_sync_records", unique: false, columns: ["school_id", "table_name", "updated_at"] },
+  { name: "idx_change_log_school_seq", table: "change_log", unique: false, columns: ["school_id", "seq"] },
+  { name: "idx_outbox_receipts_user", table: "outbox_receipts", unique: false, columns: ["user_id", "processed_at"] },
+  { name: "idx_conflicts_school_status", table: "conflicts", unique: false, columns: ["school_id", "status", "created_at"] },
+  { name: "idx_file_assets_school", table: "file_assets", unique: false, columns: ["school_id", "created_at"] },
+  { name: "idx_payment_approvals_payment", table: "payment_approvals", unique: false, columns: ["school_id", "payment_id", "created_at"] },
+  { name: "idx_audit_logs_school_time", table: "audit_logs", unique: false, columns: ["school_id", "created_at"] },
+  { name: "idx_audit_logs_action", table: "audit_logs", unique: false, columns: ["action", "created_at"] },
+];
+
+const EXPECTED_MODEL_SPECS: Record<string, ExpectedTableModelSpec> = {
+  schools: {
+    pkColumns: ["id"],
+    requiredColumns: ["id", "name", "level", "ownership", "status", "currency_code", "version"],
+    expectedForeignKeys: [],
+    expectedConstraints: [
+      { kind: "check", label: "level CHECK", pattern: /CHECK\s*\(\s*level\s+IN\s*\(/i },
+      { kind: "check", label: "ownership CHECK", pattern: /CHECK\s*\(\s*ownership\s+IN\s*\(/i },
+      { kind: "check", label: "status CHECK", pattern: /CHECK\s*\(\s*status\s+IN\s*\(/i },
+    ],
+  },
+  school_settings: {
+    pkColumns: ["id"],
+    requiredColumns: ["id", "school_id", "system_mode", "currency_code", "academic_year", "current_term", "calendar_config_json"],
+    expectedForeignKeys: [{ from: "school_id", refTable: "schools", refColumn: "id" }],
+    expectedConstraints: [
+      { kind: "unique", label: "UNIQUE(school_id)", pattern: /school_id\s+TEXT[^,]*UNIQUE/i, uniqueCols: ["school_id"] },
+      { kind: "check", label: "system_mode CHECK", pattern: /CHECK\s*\(\s*system_mode\s+IN\s*\(/i },
+    ],
+  },
+  users: {
+    pkColumns: ["id"],
+    requiredColumns: ["id", "username", "full_name", "password_hash", "status", "is_platform_owner", "linked_student_ids_json", "assigned_class_ids_json"],
+    expectedForeignKeys: [],
+    expectedConstraints: [
+      { kind: "unique", label: "UNIQUE(username)", pattern: /username\s+TEXT[^,]*UNIQUE/i, uniqueCols: ["username"] },
+      { kind: "check", label: "status CHECK", pattern: /CHECK\s*\(\s*status\s+IN\s*\(/i },
+    ],
+  },
+  user_school_memberships: {
+    pkColumns: ["id"],
+    requiredColumns: ["id", "school_id", "user_id", "role", "is_active"],
+    expectedForeignKeys: [
+      { from: "school_id", refTable: "schools", refColumn: "id" },
+      { from: "user_id", refTable: "users", refColumn: "id" },
+    ],
+    expectedConstraints: [
+      { kind: "unique", label: "UNIQUE(school_id, user_id, role)", pattern: /UNIQUE\s*\(\s*school_id\s*,\s*user_id\s*,\s*role\s*\)/i, uniqueCols: ["school_id", "user_id", "role"] },
+      { kind: "check", label: "role CHECK", pattern: /CHECK\s*\(\s*role\s+IN\s*\(/i },
+    ],
+  },
+  user_sessions: {
+    pkColumns: ["id"],
+    requiredColumns: ["id", "user_id", "active_school_id", "token_hash", "expires_at", "revoked_at"],
+    expectedForeignKeys: [
+      { from: "user_id", refTable: "users", refColumn: "id" },
+      { from: "active_school_id", refTable: "schools", refColumn: "id" },
+    ],
+    expectedConstraints: [
+      { kind: "unique", label: "UNIQUE(token_hash)", pattern: /token_hash\s+TEXT[^,]*UNIQUE/i, uniqueCols: ["token_hash"] },
+    ],
+  },
+  recovery_codes: {
+    pkColumns: ["id"],
+    requiredColumns: ["id", "user_id", "code_hash", "used_at"],
+    expectedForeignKeys: [{ from: "user_id", refTable: "users", refColumn: "id" }],
+    expectedConstraints: [],
+  },
+  audit_logs: {
+    pkColumns: ["id"],
+    requiredColumns: ["id", "school_id", "actor_id", "actor_name", "action", "created_at"],
+    expectedForeignKeys: [
+      { from: "school_id", refTable: "schools", refColumn: "id" },
+      { from: "actor_id", refTable: "users", refColumn: "id" },
+    ],
+    expectedConstraints: [],
+  },
+  assignments: {
+    pkColumns: ["id"],
+    requiredColumns: ["id", "school_id", "class_id", "subject", "title", "due_date", "teacher_id", "teacher_name", "version"],
+    expectedForeignKeys: [],
+    expectedConstraints: [],
+  },
+  assignment_submissions: {
+    pkColumns: ["id"],
+    requiredColumns: ["id", "school_id", "assignment_sync_id", "class_id", "student_id", "answer_text", "device_time", "server_time", "is_late_offline", "version"],
+    expectedForeignKeys: [],
+    expectedConstraints: [
+      {
+        kind: "unique",
+        label: "UNIQUE(school_id, assignment_sync_id, student_id)",
+        pattern: /UNIQUE\s*\(\s*school_id\s*,\s*assignment_sync_id\s*,\s*student_id\s*\)/i,
+        uniqueCols: ["school_id", "assignment_sync_id", "student_id"],
+      },
+    ],
+  },
+  cloud_sync_records: {
+    pkColumns: ["school_id", "table_name", "record_id"],
+    requiredColumns: ["school_id", "table_name", "record_id", "payload", "updated_at", "version", "device_time", "server_time"],
+    expectedForeignKeys: [],
+    expectedConstraints: [],
+  },
+  change_log: {
+    pkColumns: ["seq"],
+    requiredColumns: ["seq", "school_id", "entity", "record_id", "operation", "time"],
+    expectedForeignKeys: [],
+    expectedConstraints: [
+      { kind: "check", label: "operation CHECK", pattern: /CHECK\s*\(\s*operation\s+IN\s*\(/i },
+    ],
+  },
+  outbox_receipts: {
+    pkColumns: ["client_uuid"],
+    requiredColumns: ["client_uuid", "school_id", "user_id", "entity", "status", "processed_at"],
+    expectedForeignKeys: [],
+    expectedConstraints: [],
+  },
+  conflicts: {
+    pkColumns: ["id"],
+    requiredColumns: ["id", "school_id", "entity", "record_id", "base_version", "server_version", "incoming_payload", "current_payload", "status"],
+    expectedForeignKeys: [],
+    expectedConstraints: [
+      { kind: "check", label: "status CHECK", pattern: /CHECK\s*\(\s*status\s+IN\s*\(/i },
+    ],
+  },
+  file_assets: {
+    pkColumns: ["id"],
+    requiredColumns: ["id", "school_id", "r2_key", "file_name", "mime_type", "size_bytes", "content_base64"],
+    expectedForeignKeys: [],
+    expectedConstraints: [
+      { kind: "unique", label: "UNIQUE(r2_key)", pattern: /r2_key\s+TEXT[^,]*UNIQUE/i, uniqueCols: ["r2_key"] },
+    ],
+  },
+  payment_approvals: {
+    pkColumns: ["id"],
+    requiredColumns: ["id", "school_id", "payment_id", "action", "actor_id", "actor_name", "created_at"],
+    expectedForeignKeys: [],
+    expectedConstraints: [
+      { kind: "check", label: "action CHECK", pattern: /CHECK\s*\(\s*action\s+IN\s*\(/i },
+    ],
+  },
+};
+
+function arraysEqualLower(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].toLowerCase() !== b[i].toLowerCase()) return false;
+  }
+  return true;
+}
+
+/**
+ * Deep, read-only D1 schema validation diagnostic executed in <= 6 D1 calls.
+ * Inspects tables, columns, legacy drift, primary/unique/check/NOT NULL constraints,
+ * foreign keys (+ live orphan references), and required indexes without exposing row data.
+ */
+async function runDeepSchemaDiagnostics(db: D1Database) {
+  const startedAt = Date.now();
+  let d1CallsUsed = 0;
+
+  // Call 1: Read schema catalog (tables, indexes, CREATE SQL)
+  const masterRes = await db
+    .prepare(`SELECT type, name, tbl_name, sql FROM sqlite_master WHERE type IN ('table', 'index')`)
+    .all<{ type: string; name: string; tbl_name: string; sql: string | null }>();
+  d1CallsUsed += 1;
+
+  const tableSqlMap = new Map<string, string>();
+  const existingTables = new Set<string>();
+  const indexMetaMap = new Map<string, { tblName: string; sql: string }>();
+
+  for (const row of masterRes.results || []) {
+    if (row.type === "table") {
+      existingTables.add(row.name);
+      if (row.sql) tableSqlMap.set(row.name, row.sql);
+    } else if (row.type === "index") {
+      indexMetaMap.set(row.name, { tblName: row.tbl_name, sql: row.sql || "" });
+    }
+  }
+
+  const tablesToInspect = CORE_AUTH_TABLES.filter((t) => existingTables.has(t));
+
+  // Call 2: Batch PRAGMA table_info for all existing expected tables
+  const tableInfoMap = new Map<
+    string,
+    Array<{ name: string; type: string; notnull: number; dflt_value: string | null; pk: number }>
+  >();
+  if (tablesToInspect.length > 0) {
+    const res = await db.batch<{
+      name: string;
+      type: string;
+      notnull: number;
+      dflt_value: string | null;
+      pk: number;
+    }>(tablesToInspect.map((t) => db.prepare(`PRAGMA table_info(${t})`)));
+    d1CallsUsed += 1;
+    for (let i = 0; i < tablesToInspect.length; i++) {
+      tableInfoMap.set(tablesToInspect[i], res[i]?.results || []);
+    }
+  }
+
+  // Call 3: Batch PRAGMA foreign_key_list for all existing expected tables
+  const fkListMap = new Map<
+    string,
+    Array<{ id: number; seq: number; table: string; from: string; to: string | null; on_delete: string }>
+  >();
+  if (tablesToInspect.length > 0) {
+    const res = await db.batch<{
+      id: number;
+      seq: number;
+      table: string;
+      from: string;
+      to: string | null;
+      on_delete: string;
+    }>(tablesToInspect.map((t) => db.prepare(`PRAGMA foreign_key_list(${t})`)));
+    d1CallsUsed += 1;
+    for (let i = 0; i < tablesToInspect.length; i++) {
+      fkListMap.set(tablesToInspect[i], res[i]?.results || []);
+    }
+  }
+
+  // Call 4: Batch PRAGMA index_list for all existing expected tables
+  const idxListMap = new Map<string, Array<{ seq: number; name: string; unique: number; origin: string }>>();
+  if (tablesToInspect.length > 0) {
+    const res = await db.batch<{ seq: number; name: string; unique: number; origin: string }>(
+      tablesToInspect.map((t) => db.prepare(`PRAGMA index_list(${t})`))
+    );
+    d1CallsUsed += 1;
+    for (let i = 0; i < tablesToInspect.length; i++) {
+      idxListMap.set(tablesToInspect[i], res[i]?.results || []);
+    }
+  }
+
+  // Call 5: Batch PRAGMA index_info for expected & unique auto-indexes (safe identifier allowlist)
+  const safeIndexNames = new Set<string>();
+  const expectedIndexSet = new Set(EXPECTED_INDEX_SPECS.map((s) => s.name));
+  for (const t of tablesToInspect) {
+    for (const idx of idxListMap.get(t) || []) {
+      if ((expectedIndexSet.has(idx.name) || idx.unique === 1) && /^[a-zA-Z0-9_]+$/.test(idx.name)) {
+        safeIndexNames.add(idx.name);
+      }
+    }
+  }
+  const indexNamesToInspect = Array.from(safeIndexNames).slice(0, 45);
+  const idxColsMap = new Map<string, string[]>();
+  if (indexNamesToInspect.length > 0) {
+    const res = await db.batch<{ seqno: number; cid: number; name: string | null }>(
+      indexNamesToInspect.map((name) => db.prepare(`PRAGMA index_info("${name}")`))
+    );
+    d1CallsUsed += 1;
+    for (let i = 0; i < indexNamesToInspect.length; i++) {
+      const sorted = (res[i]?.results || [])
+        .slice()
+        .sort((a, b) => Number(a.seqno) - Number(b.seqno))
+        .map((c) => c.name || "");
+      idxColsMap.set(indexNamesToInspect[i], sorted);
+    }
+  }
+
+  // Call 6: Check FK enforcement flag + live orphaned foreign-key references (zero row payloads returned)
+  let foreignKeysEnforced: boolean | null = null;
+  const orphanCountsByTable = new Map<string, number>();
+  const orphanPairs = new Map<string, { table: string; parentTable: string; count: number }>();
+  try {
+    const fkBatch = await db.batch([
+      db.prepare(`PRAGMA foreign_keys`),
+      db.prepare(`PRAGMA foreign_key_check`),
+    ]);
+    d1CallsUsed += 1;
+    const fkFlagRow = (fkBatch[0]?.results?.[0] || null) as { foreign_keys?: number } | null;
+    if (fkFlagRow && typeof fkFlagRow.foreign_keys === "number") {
+      foreignKeysEnforced = fkFlagRow.foreign_keys === 1;
+    }
+    const violations = (fkBatch[1]?.results || []) as Array<{ table: string; parent: string }>;
+    for (const v of violations) {
+      const tbl = String(v.table || "unknown");
+      const parent = String(v.parent || "unknown");
+      orphanCountsByTable.set(tbl, (orphanCountsByTable.get(tbl) || 0) + 1);
+      const pairKey = `${tbl}->${parent}`;
+      const prev = orphanPairs.get(pairKey);
+      if (prev) prev.count += 1;
+      else orphanPairs.set(pairKey, { table: tbl, parentTable: parent, count: 1 });
+    }
+  } catch (fkErr) {
+    console.error("Schema diagnostics foreign_key_check skipped:", fkErr);
+  }
+
+  let totalMissingTables = 0;
+  let totalMissingColumns = 0;
+  let totalConstraintIssues = 0;
+  let totalFkIssues = 0;
+  let totalIndexIssues = 0;
+  let totalLegacyDriftTables = 0;
+  let totalWarnings = 0;
+  let totalErrors = 0;
+
+  const tablesReport = CORE_AUTH_TABLES.map((tableName) => {
+    const spec = EXPECTED_MODEL_SPECS[tableName];
+    const reqCols = REQUIRED_COLUMNS[tableName] || [];
+    const exists = existingTables.has(tableName);
+
+    if (!exists) {
+      totalMissingTables += 1;
+      totalErrors += 1;
+      return {
+        name: tableName,
+        exists: false,
+        status: "error" as const,
+        columnCount: 0,
+        missingColumns: [...spec.requiredColumns],
+        legacyDriftIssues: [],
+        unexpectedNotNullColumns: [],
+        constraints: [],
+        foreignKeys: [],
+        indexes: EXPECTED_INDEX_SPECS.filter((ix) => ix.table === tableName).map((ix) => ({
+          name: ix.name,
+          expectedUnique: ix.unique,
+          actualUnique: null,
+          expectedColumns: ix.columns,
+          actualColumns: [],
+          status: "error" as const,
+          message: "Table is missing.",
+        })),
+        orphanCount: 0,
+      };
+    }
+
+    const colInfos = tableInfoMap.get(tableName) || [];
+    const colSet = new Set(colInfos.map((c) => c.name.toLowerCase()));
+    const ddl = tableSqlMap.get(tableName) || "";
+    const expectedColSet = new Set([
+      ...spec.pkColumns.map((c) => c.toLowerCase()),
+      ...spec.requiredColumns.map((c) => c.toLowerCase()),
+      ...reqCols.map((c) => c.name.toLowerCase()),
+    ]);
+
+    const missingColumns = Array.from(
+      new Set([
+        ...reqCols.filter((c) => !colSet.has(c.name.toLowerCase())).map((c) => c.name),
+        ...spec.requiredColumns.filter((c) => !colSet.has(c.toLowerCase())),
+      ])
+    );
+
+    const legacyDriftIssues: string[] = [];
+    if (tableName === "outbox_receipts" && !colSet.has("client_uuid")) {
+      legacyDriftIssues.push("Legacy outbox_receipts layout detected (missing client_uuid primary key).");
+    }
+    if (tableName === "conflicts" && !colSet.has("server_version")) {
+      legacyDriftIssues.push("Legacy conflicts layout detected (missing server_version column).");
+    }
+    if (tableName === "file_assets" && (!colSet.has("r2_key") || colSet.has("object_key"))) {
+      legacyDriftIssues.push("Legacy file_assets layout detected (uses object_key instead of r2_key).");
+    }
+    if (
+      tableName === "assignments" &&
+      (colSet.has("subject_id") || colSet.has("created_by") || !colSet.has("subject") || !colSet.has("teacher_id"))
+    ) {
+      legacyDriftIssues.push("Legacy assignments layout detected (uses subject_id/created_by instead of subject/teacher_id).");
+    }
+    if (
+      tableName === "assignment_submissions" &&
+      (colSet.has("assignment_id") || colSet.has("submission_text") || !colSet.has("assignment_sync_id") || !colSet.has("class_id"))
+    ) {
+      legacyDriftIssues.push("Legacy assignment_submissions layout detected (uses assignment_id/submission_text).");
+    }
+
+    const unexpectedNotNullColumns = colInfos
+      .filter(
+        (c) =>
+          !expectedColSet.has(c.name.toLowerCase()) &&
+          c.notnull === 1 &&
+          (c.dflt_value === null || c.dflt_value === undefined) &&
+          c.pk === 0
+      )
+      .map((c) => c.name);
+
+    const constraints: Array<{
+      kind: "primary_key" | "unique" | "check" | "not_null";
+      target: string;
+      expected: string;
+      actual: string;
+      status: "pass" | "warning" | "error";
+      message?: string;
+    }> = [];
+
+    // Primary key check
+    const actualPkCols = colInfos
+      .filter((c) => c.pk > 0)
+      .sort((a, b) => a.pk - b.pk)
+      .map((c) => c.name);
+    const pkMatches = arraysEqualLower(actualPkCols, spec.pkColumns);
+    constraints.push({
+      kind: "primary_key",
+      target: `PK(${spec.pkColumns.join(", ")})`,
+      expected: spec.pkColumns.join(", "),
+      actual: actualPkCols.length > 0 ? actualPkCols.join(", ") : "none",
+      status: pkMatches ? "pass" : "error",
+      message: pkMatches ? undefined : "Primary key does not match expected model.",
+    });
+
+    // Unique index list on this table for matching UNIQUE constraints
+    const tableIndexes = idxListMap.get(tableName) || [];
+    const uniqueColSets = tableIndexes
+      .filter((ix) => ix.unique === 1)
+      .map((ix) => idxColsMap.get(ix.name) || []);
+
+    for (const cSpec of spec.expectedConstraints) {
+      if (cSpec.kind === "unique" && cSpec.uniqueCols) {
+        const matched =
+          cSpec.pattern.test(ddl) ||
+          uniqueColSets.some((cols) => arraysEqualLower(cols, cSpec.uniqueCols || []));
+        constraints.push({
+          kind: "unique",
+          target: cSpec.label,
+          expected: `UNIQUE(${cSpec.uniqueCols.join(", ")})`,
+          actual: matched ? "present" : "missing",
+          status: matched ? "pass" : "warning",
+          message: matched ? undefined : `Missing ${cSpec.label}; duplicate records may not be blocked automatically.`,
+        });
+      } else {
+        const matched = cSpec.pattern.test(ddl);
+        constraints.push({
+          kind: "check",
+          target: cSpec.label,
+          expected: "CHECK constraint defined",
+          actual: matched ? "present" : "missing",
+          status: matched ? "pass" : "warning",
+          message: matched ? undefined : `Missing ${cSpec.label} constraint on table DDL.`,
+        });
+      }
+    }
+
+    for (const extraCol of unexpectedNotNullColumns) {
+      constraints.push({
+        kind: "not_null",
+        target: `${tableName}.${extraCol}`,
+        expected: "Nullable or has DEFAULT",
+        actual: "NOT NULL without DEFAULT",
+        status: "error",
+        message: "Legacy required column without a default value can block inserts and trigger unavailability errors.",
+      });
+    }
+
+    // Foreign key definition check
+    const actualFks = fkListMap.get(tableName) || [];
+    const foreignKeys = spec.expectedForeignKeys.map((fkSpec) => {
+      const match = actualFks.find(
+        (a) =>
+          a.from.toLowerCase() === fkSpec.from.toLowerCase() &&
+          a.table.toLowerCase() === fkSpec.refTable.toLowerCase() &&
+          (!a.to || a.to.toLowerCase() === fkSpec.refColumn.toLowerCase())
+      );
+      return {
+        from: fkSpec.from,
+        refTable: fkSpec.refTable,
+        refColumn: fkSpec.refColumn,
+        onDelete: match?.on_delete || "none",
+        status: (match ? "pass" : "warning") as "pass" | "warning" | "error",
+        message: match
+          ? undefined
+          : `Foreign key ${fkSpec.from} -> ${fkSpec.refTable}(${fkSpec.refColumn}) is not declared on this table.`,
+      };
+    });
+
+    // Index check (existence, uniqueness, column order)
+    const indexes = EXPECTED_INDEX_SPECS.filter((ix) => ix.table === tableName).map((ixSpec) => {
+      const listed = tableIndexes.find((ix) => ix.name === ixSpec.name);
+      const existsInMaster = indexMetaMap.has(ixSpec.name);
+      if (!listed && !existsInMaster) {
+        return {
+          name: ixSpec.name,
+          expectedUnique: ixSpec.unique,
+          actualUnique: null,
+          expectedColumns: ixSpec.columns,
+          actualColumns: [],
+          status: "warning" as const,
+          message: "Index is missing — sync queries may run slower on large schools.",
+        };
+      }
+      const actualUnique = listed ? listed.unique === 1 : /CREATE\s+UNIQUE\s+INDEX/i.test(indexMetaMap.get(ixSpec.name)?.sql || "");
+      const actualCols = idxColsMap.get(ixSpec.name) || [];
+      const colsOk = actualCols.length === 0 ? true : arraysEqualLower(actualCols.slice(0, ixSpec.columns.length), ixSpec.columns);
+      const uniqueOk = !ixSpec.unique || actualUnique;
+      const ok = colsOk && uniqueOk;
+      return {
+        name: ixSpec.name,
+        expectedUnique: ixSpec.unique,
+        actualUnique,
+        expectedColumns: ixSpec.columns,
+        actualColumns: actualCols,
+        status: (ok ? "pass" : "error") as "pass" | "warning" | "error",
+        message: !uniqueOk
+          ? "Index exists but is not UNIQUE as expected."
+          : !colsOk
+            ? `Index columns (${actualCols.join(", ")}) do not match expected (${ixSpec.columns.join(", ")}).`
+            : undefined,
+      };
+    });
+
+    const orphanCount = orphanCountsByTable.get(tableName) || 0;
+
+    // Accumulate counters
+    totalMissingColumns += missingColumns.length;
+    if (legacyDriftIssues.length > 0) totalLegacyDriftTables += 1;
+
+    const tblConstraintErrs = constraints.filter((c) => c.status === "error").length;
+    const tblConstraintWarns = constraints.filter((c) => c.status === "warning").length;
+    totalConstraintIssues += tblConstraintErrs + tblConstraintWarns;
+
+    const tblFkErrs = orphanCount > 0 ? 1 : 0;
+    const tblFkWarns = foreignKeys.filter((f) => f.status === "warning").length;
+    totalFkIssues += tblFkWarns + tblFkErrs;
+
+    const tblIdxErrs = indexes.filter((ix) => ix.status === "error").length;
+    const tblIdxWarns = indexes.filter((ix) => ix.status === "warning").length;
+    totalIndexIssues += tblIdxErrs + tblIdxWarns;
+
+    const hasError =
+      missingColumns.length > 0 ||
+      legacyDriftIssues.length > 0 ||
+      unexpectedNotNullColumns.length > 0 ||
+      tblConstraintErrs > 0 ||
+      tblIdxErrs > 0 ||
+      orphanCount > 0;
+    const hasWarning = tblConstraintWarns > 0 || tblFkWarns > 0 || tblIdxWarns > 0;
+
+    totalErrors +=
+      (missingColumns.length > 0 ? 1 : 0) +
+      legacyDriftIssues.length +
+      tblConstraintErrs +
+      tblIdxErrs +
+      (orphanCount > 0 ? 1 : 0);
+    totalWarnings += tblConstraintWarns + tblFkWarns + tblIdxWarns;
+
+    return {
+      name: tableName,
+      exists: true,
+      status: hasError ? ("error" as const) : hasWarning ? ("warning" as const) : ("pass" as const),
+      columnCount: colInfos.length,
+      missingColumns,
+      legacyDriftIssues,
+      unexpectedNotNullColumns,
+      constraints,
+      foreignKeys,
+      indexes,
+      orphanCount,
+    };
+  });
+
+  const orphanViolations = Array.from(orphanPairs.values()).slice(0, 50);
+  const totalFkViolations = orphanViolations.reduce((sum, v) => sum + v.count, 0);
+
+  const recommendations: string[] = [];
+  if (totalMissingTables > 0 || totalMissingColumns > 0) {
+    recommendations.push(
+      `Run "Auto-Repair Schema" below (or run migrations/0009_repair_and_sync_schema.sql in Cloudflare D1) to add ${totalMissingTables} missing table(s) and ${totalMissingColumns} missing column(s).`
+    );
+  }
+  if (totalLegacyDriftTables > 0) {
+    recommendations.push(
+      `${totalLegacyDriftTables} table(s) still use an older schema layout. Click "Auto-Repair Schema" after deploying the latest Worker to migrate them child-first without dropping data.`
+    );
+  }
+  if (tablesReport.some((t) => t.unexpectedNotNullColumns.length > 0)) {
+    recommendations.push(
+      "Legacy NOT NULL columns without default values were found. These commonly cause 'Database temporarily unavailable' errors during writes and must be migrated."
+    );
+  }
+  if (totalFkViolations > 0) {
+    recommendations.push(
+      `${totalFkViolations} orphaned foreign-key reference(s) detected across ${orphanViolations.length} relationship(s). Review the affected tables in Cloudflare D1 before deleting parent records.`
+    );
+  }
+  if (totalIndexIssues > 0) {
+    recommendations.push(
+      `${totalIndexIssues} index check(s) reported missing or mismatched indexes. Click "Auto-Repair Schema" to create missing indexes safely.`
+    );
+  }
+  if (totalConstraintIssues > 0 && totalMissingTables === 0 && totalLegacyDriftTables === 0) {
+    recommendations.push(
+      "One or more UNIQUE or CHECK constraints differ from the expected model. Verify migrations match the current Worker version."
+    );
+  }
+  if (recommendations.length === 0) {
+    recommendations.push(
+      "All 15 core tables, columns, primary/unique/check constraints, foreign keys, and indexes match the expected D1 models."
+    );
+  }
+
+  const overallStatus = totalErrors > 0 ? "error" : totalWarnings > 0 ? "warning" : "healthy";
+
+  return {
+    checkedAt: nowIso(),
+    latencyMs: Date.now() - startedAt,
+    d1CallsUsed,
+    overallStatus,
+    foreignKeysEnforced,
+    summary: {
+      expectedTables: CORE_AUTH_TABLES.length,
+      presentTables: CORE_AUTH_TABLES.length - totalMissingTables,
+      missingTables: totalMissingTables,
+      missingColumns: totalMissingColumns,
+      constraintIssues: totalConstraintIssues,
+      foreignKeyIssues: totalFkIssues,
+      foreignKeyViolations: totalFkViolations,
+      indexIssues: totalIndexIssues,
+      legacyDriftTables: totalLegacyDriftTables,
+      warnings: totalWarnings,
+      errors: totalErrors,
+    },
+    tables: tablesReport,
+    orphanViolations,
+    recommendations,
+  };
+}
+
 let schemaReady = false;
 let schemaInitPromise: Promise<void> | null = null;
 let lastSchemaAttemptAt = 0;
@@ -2528,6 +3176,54 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           issue: cachedHealthMeta.issue,
           issueCode: cachedHealthMeta.issueCode,
         });
+      }
+
+      // -------------------------------------------------------------
+      // D1 SCHEMA VALIDATION DIAGNOSTICS (Read-only, runs before ensureCoreSchema gate)
+      // -------------------------------------------------------------
+      if (url.pathname === "/api/diagnostics/schema" && request.method === "GET") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session) return noStoreJson({ error: "Unauthorized" }, 401);
+        const DIAG_ROLES = new Set(["PlatformOwner", "TenantAdmin", "HeadTeacher"]);
+        if (!DIAG_ROLES.has(session.role)) {
+          return noStoreJson({ error: "Forbidden" }, 403);
+        }
+        const report = await runDeepSchemaDiagnostics(env.DB);
+        return noStoreJson(report);
+      }
+
+      if (url.pathname === "/api/diagnostics/schema/repair" && request.method === "POST") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session) return noStoreJson({ error: "Unauthorized" }, 401);
+        const REPAIR_ROLES = new Set(["PlatformOwner", "TenantAdmin"]);
+        if (!REPAIR_ROLES.has(session.role)) {
+          return noStoreJson({ error: "Forbidden" }, 403);
+        }
+        schemaReady = false;
+        cachedHealthMeta = null;
+        let repairError: string | undefined;
+        try {
+          await ensureCoreSchema(env.DB, { force: true });
+          if (lastSchemaError) {
+            repairError = classifyServerError(new Error(lastSchemaError)).error;
+          }
+        } catch (repErr) {
+          repairError = classifyServerError(repErr).error;
+        }
+        await writeAudit(env, {
+          schoolId: session.active_school_id || null,
+          actorId: session.user_id,
+          actorName: session.full_name,
+          action: "D1_SCHEMA_REPAIR",
+          entityType: "database",
+          entityId: "core-schema",
+          details: repairError
+            ? `Triggered D1 schema auto-repair with error: ${repairError}`
+            : "Triggered D1 schema auto-repair successfully.",
+          request,
+        });
+        const report = await runDeepSchemaDiagnostics(env.DB);
+        return noStoreJson({ ...report, repairAttempted: true, repairError });
       }
 
       // Ensure core multi-school auth tables exist (2 D1 calls on healthy DB, single-flight)

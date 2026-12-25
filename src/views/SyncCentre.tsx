@@ -26,6 +26,7 @@ import {
 } from '../services/syncService';
 import { apiFetch } from '../services/apiClient';
 import { pullCloudTruth, subscribeCloudDataUpdated } from '../services/cloudSyncService';
+import D1SchemaDiagnosticsPanel from '../components/D1SchemaDiagnosticsPanel';
 
 type TabFilter = 'all' | 'Pending' | 'Failed' | 'Conflict' | 'Synced' | 'files';
 
@@ -34,6 +35,10 @@ export default function SyncCentre() {
   const schoolId = session?.schoolId || 'comfort-academy';
   const isStaffAuthorised =
     !!session && !['Student', 'Parent'].includes(session.role);
+  const canInspectSchema =
+    !!session && ['PlatformOwner', 'TenantAdmin', 'HeadTeacher'].includes(session.role);
+  const canRepairSchema =
+    !!session && ['PlatformOwner', 'TenantAdmin'].includes(session.role);
 
   const [syncStatus, setSyncStatus] = useState<SyncStatusState>(() => getSyncStatus());
   const [queueItems, setQueueItems] = useState<SyncQueueItem[]>([]);
@@ -642,6 +647,10 @@ export default function SyncCentre() {
             </div>
           )}
         </div>
+      )}
+
+      {canInspectSchema && (
+        <D1SchemaDiagnosticsPanel isOffline={isOffline} canRepair={canRepairSchema} />
       )}
     </div>
   );
