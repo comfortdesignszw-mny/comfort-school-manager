@@ -40,6 +40,7 @@ import { computeStudentFeeStatus, getStudentLedgerFees } from '../utils/grading'
 import { maskPhone, maskAddress } from '../utils/privacy';
 import StudentSisPanels, { ENROLMENT_STATUS_STYLES } from '../components/StudentSisPanels';
 import StudentImportModal from '../components/StudentImportModal';
+import ReportCardModal from '../components/ReportCardModal';
 import type { EnrolmentStatus } from '../types';
 
 const ALLOWED_ADMIN_ROLES = new Set<UserRole>(['TenantAdmin', 'HeadTeacher', 'PlatformOwner']);
@@ -1867,6 +1868,7 @@ function StudentDetailsModal({
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [shareFeedback, setShareFeedback] = useState('');
   const [loginFeedback, setLoginFeedback] = useState('');
+  const [showReportCard, setShowReportCard] = useState(false);
 
   const handleConfirmDelete = async () => {
     if (student.id) {
@@ -2141,6 +2143,14 @@ function StudentDetailsModal({
             </button>
             <button
               type="button"
+              onClick={() => setShowReportCard(true)}
+              className="glow-interactive min-h-[44px] px-3.5 py-2 flex items-center justify-center gap-2 text-sm font-bold text-indigo-800 dark:text-indigo-200 bg-indigo-50 dark:bg-indigo-950/40 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 border border-indigo-200 dark:border-indigo-700 rounded-xl transition-colors cursor-pointer"
+            >
+              <Download className="w-4 h-4 shrink-0" />
+              <span>Report Card</span>
+            </button>
+            <button
+              type="button"
               onClick={() => setConfirmingDelete(true)}
               className="min-h-[44px] px-3.5 py-2 flex items-center justify-center gap-2 text-sm font-bold text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 hover:bg-red-600 hover:text-white dark:hover:bg-red-600 border border-red-300 dark:border-red-800 rounded-xl transition-colors cursor-pointer"
             >
@@ -2335,6 +2345,15 @@ function StudentDetailsModal({
           />
         </div>
       </div>
+
+      {showReportCard && (
+        <ReportCardModal
+          student={student}
+          assignedClass={assignedClass}
+          schoolId={activeSchoolId}
+          onClose={() => setShowReportCard(false)}
+        />
+      )}
     </div>
   );
 }

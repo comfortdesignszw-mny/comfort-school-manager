@@ -8,8 +8,11 @@ import SystemHealth from '../components/SystemHealth';
 import { countUnifiedStudents, dedupeStudents } from '../utils/studentStats';
 import { countUnifiedStaff } from '../utils/staffStats';
 import { computeStudentFeeStatus, getStudentLedgerFees } from '../utils/grading';
+import LeadershipSnapshot from '../components/LeadershipSnapshot';
+import OnboardingChecklist from '../components/OnboardingChecklist';
+import type { ViewType } from '../components/Sidebar';
 
-export default function Dashboard() {
+export default function Dashboard({ onNavigate }: { onNavigate?: (view: ViewType) => void } = {}) {
   const session = getCurrentSession();
   const activeSchoolId = session?.schoolId || 'comfort-academy';
 
@@ -44,6 +47,10 @@ export default function Dashboard() {
   const recentNotices = useLiveQuery(async () => {
     const all = await db.notices.orderBy('date').reverse().toArray();
     return all.filter((n) => (n.schoolId || 'comfort-academy') === activeSchoolId).slice(0, 5);
+  }, [activeSchoolId]) || [];
+  const attendanceRows = useLiveQuery(async () => {
+    const all = await db.attendance.toArray();
+    return all.filter((a) => !a.schoolId || a.schoolId === activeSchoolId);
   }, [activeSchoolId]) || [];
 
   const studentsList = dedupeStudents(rawStudentsList);
@@ -138,6 +145,15 @@ export default function Dashboard() {
         </div>
       )}
 
+      <LeadershipSnapshot
+        schoolId={activeSchoolId}
+        students={studentsList}
+        classes={classesList}
+        fees={activeFees}
+        attendance={attendanceRows}
+        standardFeeAmount={defaultExpectedFeeAmount}
+      />
+
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
         <StatCard title="Enrolled Students" value={studentsCount} icon={Users} color="bg-blue-100/80 text-blue-600 dark:bg-blue-500/10 dark:text-blue-400" />
         <StatCard title="Active Classes" value={classesCount} icon={GraduationCap} color="bg-purple-100/80 text-purple-600 dark:bg-purple-500/10 dark:text-purple-400" />
@@ -146,6 +162,16 @@ export default function Dashboard() {
         <StatCard title="Total Unpaid Fees" value={`$${totalUnpaidSum.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}`} icon={AlertCircle} color="bg-rose-100/80 text-rose-600 dark:bg-rose-500/10 dark:text-rose-400" />
         <StatCard title="Paid Coverage" value={`${percentagePaidCoverage}%`} icon={Percent} color="bg-amber-100/80 text-amber-600 dark:bg-amber-500/10 dark:text-amber-400" />
       </div>
+
+      {onNavigate && (
+        <OnboardingChecklist
+          schoolId={activeSchoolId}
+          userId={session?.userId || 'local'}
+          role={session?.role}
+          compact
+          onNavigate={onNavigate}
+        />
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Financial Widget */}

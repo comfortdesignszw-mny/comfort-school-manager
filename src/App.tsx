@@ -756,7 +756,7 @@ export default function App() {
 
   const renderView = () => {
     switch (effectiveView) {
-      case 'dashboard': return <Dashboard />;
+      case 'dashboard': return <Dashboard onNavigate={navigateView} />;
       case 'students': return <Students />;
       case 'classes': return <Classes />;
       case 'assignments': return <Assignments />;
