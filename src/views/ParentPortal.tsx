@@ -30,6 +30,7 @@ import {
   GraduationCap,
 } from 'lucide-react';
 import { maskPhone, maskEmail } from '../utils/privacy';
+import ParentTeacherBookingPanel from '../components/ParentTeacherBookingPanel';
 import {
   computeStudentFeeStatus,
   downloadAttachment,
@@ -1620,6 +1621,12 @@ export default function ParentPortal() {
             </div>
           </div>
           </div>
+
+          <ParentTeacherBookingPanel
+            schoolId={activeSchoolId}
+            currentChild={currentChild}
+            defaultTeacherName={childClass?.assignedTeacherName}
+          />
         </>
       )}
     </div>

@@ -239,6 +239,8 @@ export interface TimetableSlot {
   time: string;
   subject: string;
   teacherName?: string;
+  room?: string;
+  onlineUrl?: string;
 }
 
 export interface Class {
@@ -257,6 +259,7 @@ export interface Class {
   }[];
   courses?: { code: string; title: string; lecturer: string; credits: number }[];
   timetable?: TimetableSlot[];
+  lmsUrl?: string;
   classPerformanceNote?: string;
   classPerformanceUpdatedAt?: string;
   classPerformanceUpdatedBy?: string;
@@ -288,6 +291,7 @@ export interface Assignment {
   maxScore: number;
   teacherId: string;
   teacherName: string;
+  lmsUrl?: string;
   attachments: AssignmentAttachment[];
   version?: number;
   syncStatus?: SyncItemStatus;
@@ -417,9 +421,40 @@ export interface Notice {
   audience: 'All' | 'Parents' | 'Teachers' | 'Students' | 'Bursar';
   category?: 'general' | 'fee_balance' | 'result' | 'deadline' | 'payment_proof';
   targetStudentIds?: number[];
+  readBy?: string[];
   version?: number;
   syncStatus?: SyncItemStatus;
   updatedAt?: string;
+}
+
+export interface ScholarshipDiscount {
+  studentId: number;
+  studentName: string;
+  percent: number;
+  reason: string;
+}
+
+export interface FeeDiscountSettings {
+  siblingDiscountPercent: number;
+  termMultiplier?: number;
+  scholarships: ScholarshipDiscount[];
+}
+
+export interface ParentTeacherBooking {
+  id: string;
+  schoolId: string;
+  studentId: number;
+  studentName: string;
+  parentUserId: string;
+  parentName: string;
+  teacherName: string;
+  date: string;
+  timeSlot: string;
+  topic: string;
+  status: 'Requested' | 'Confirmed' | 'Declined' | 'Completed';
+  notes?: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface Staff {

@@ -26,6 +26,7 @@ import { downloadPDF } from '../utils/pdf';
 import { computeStudentFeeStatus, getStudentLedgerFees } from '../utils/grading';
 import { flushPendingCloudMutations } from '../services/cloudSyncService';
 import Tooltip from '../components/Tooltip';
+import FeesLedgerExtras from '../components/FeesLedgerExtras';
 import html2pdf from 'html2pdf.js';
 import {
   BarChart,
@@ -1145,6 +1146,18 @@ export default function Fees() {
             </div>
           )}
         </div>
+      )}
+
+      {!isTeacher && (
+        <FeesLedgerExtras
+          schoolId={activeSchoolId}
+          currency={branding.currency}
+          standardFeeAmount={branding.standardFeeAmount}
+          students={allStudents}
+          classes={allClasses}
+          fees={allSchoolFees}
+          canEditDiscounts={isAdmin || isBursar}
+        />
       )}
 
       {/* Totals KPI Cards */}

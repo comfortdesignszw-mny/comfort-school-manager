@@ -92,6 +92,40 @@ export default function Noticeboard() {
     });
   }, [rawNotices, categoryFilter, session?.role, currentUser?.linkedStudentIds, session?.linkedStudentIds]);
 
+  const currentReaderId = session?.userId || session?.username || 'local-user';
+
+  const isNoticeRead = (notice: Notice) =>
+    Array.isArray(notice.readBy) && notice.readBy.includes(currentReaderId);
+
+  const unreadCount = useMemo(
+    () => notices.filter((n) => !isNoticeRead(n)).length,
+    [notices, currentReaderId]
+  );
+
+  const markNoticeRead = async (notice: Notice) => {
+    if (!notice.id || isNoticeRead(notice)) return;
+    const nextReadBy = [...(notice.readBy || []), currentReaderId];
+    await db.notices.put({
+      ...notice,
+      readBy: nextReadBy,
+      updatedAt: new Date().toISOString(),
+    });
+  };
+
+  const markAllNoticesRead = async () => {
+    const unread = notices.filter((n) => n.id && !isNoticeRead(n));
+    for (const n of unread) {
+      await db.notices.put({
+        ...n,
+        readBy: [...(n.readBy || []), currentReaderId],
+        updatedAt: new Date().toISOString(),
+      });
+    }
+    if (unread.length > 0) {
+      showTempBanner(`Marked ${unread.length} notice${unread.length === 1 ? '' : 's'} as read.`);
+    }
+  };
+
   const showTempBanner = (msg: string) => {
     setStatusBanner(msg);
     setTimeout(() => setStatusBanner(''), 4000);
@@ -332,30 +366,46 @@ export default function Noticeboard() {
         </div>
       )}
 
-      {/* Category Filter */}
-      <div className="flex flex-wrap gap-2">
-        {(
-          [
-            { id: 'all', label: 'All Notices' },
-            { id: 'fee_balance', label: 'Fee Balances' },
-            { id: 'result', label: 'Results' },
-            { id: 'deadline', label: 'Deadlines' },
-            { id: 'general', label: 'General' },
-          ] as const
-        ).map((c) => (
-          <button
-            key={c.id}
-            type="button"
-            onClick={() => setCategoryFilter(c.id)}
-            className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
-              categoryFilter === c.id
-                ? 'bg-primary text-white'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
-            }`}
-          >
-            {c.label}
-          </button>
-        ))}
+      {/* Category Filter + Unread Tracker */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap gap-2">
+          {(
+            [
+              { id: 'all', label: 'All Notices' },
+              { id: 'fee_balance', label: 'Fee Balances' },
+              { id: 'result', label: 'Results' },
+              { id: 'deadline', label: 'Deadlines' },
+              { id: 'general', label: 'General' },
+            ] as const
+          ).map((c) => (
+            <button
+              key={c.id}
+              type="button"
+              onClick={() => setCategoryFilter(c.id)}
+              className={`glow-interactive px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                categoryFilter === c.id
+                  ? 'bg-primary text-white'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+              }`}
+            >
+              {c.label}
+            </button>
+          ))}
+        </div>
+        {unreadCount > 0 && (
+          <div className="flex items-center gap-2">
+            <span className="px-2.5 py-1 rounded-full bg-rose-600 text-white text-xs font-black">
+              {unreadCount} Unread
+            </span>
+            <button
+              type="button"
+              onClick={() => void markAllNoticesRead()}
+              className="glow-interactive px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
+            >
+              Mark All Read
+            </button>
+          </div>
+        )}
       </div>
 
       <div className="grid gap-4">
@@ -369,10 +419,22 @@ export default function Noticeboard() {
           notices.map((notice) => {
             const cat = CATEGORY_BADGE[notice.category || 'general'] || CATEGORY_BADGE.general;
             const waText = `*${notice.title}* (${settings.schoolName})\nAudience: ${notice.audience}\n\n${notice.content}`;
+            const read = isNoticeRead(notice);
+            const readCount = Array.isArray(notice.readBy) ? notice.readBy.length : 0;
             return (
-              <div key={notice.id} className="glass-card relative flex flex-col justify-between group">
+              <div
+                key={notice.id}
+                className={`glass-card relative flex flex-col justify-between group ${
+                  !read ? 'ring-2 ring-rose-500/25 border-rose-200 dark:border-rose-800/60' : ''
+                }`}
+              >
                 <div>
                   <div className="flex flex-wrap items-center gap-2 mb-3">
+                    {!read && (
+                      <span className="bg-rose-600 text-white px-2 py-0.5 rounded-full text-[10px] font-black uppercase">
+                        Unread
+                      </span>
+                    )}
                     <span className="bg-blue-50 dark:bg-blue-500/15 text-[#0056b3] dark:text-blue-300 border border-blue-200 dark:border-blue-500/25 px-2.5 py-1 rounded-full text-xs font-bold uppercase tracking-wider">
                       {notice.audience}
                     </span>
@@ -385,6 +447,11 @@ export default function Noticeboard() {
                     <span className="text-xs text-slate-600 dark:text-slate-400 font-semibold">
                       &bull; By {notice.author}
                     </span>
+                    {canManageNotices && readCount > 0 && (
+                      <span className="text-xs font-bold text-emerald-700 dark:text-emerald-400">
+                        &bull; Read by {readCount}
+                      </span>
+                    )}
                   </div>
                   <h3 className="text-xl font-extrabold text-[#111111] dark:text-white mb-2">{notice.title}</h3>
                   <p className="text-base text-slate-800 dark:text-slate-200 whitespace-pre-wrap leading-relaxed">
@@ -393,6 +460,19 @@ export default function Noticeboard() {
                 </div>
 
                 <div className="mt-6 pt-4 border-t border-slate-200 dark:border-slate-800 flex flex-wrap justify-end gap-2 shrink-0">
+                  {!read ? (
+                    <button
+                      type="button"
+                      onClick={() => void markNoticeRead(notice)}
+                      className="glow-interactive min-h-[40px] px-3.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 cursor-pointer"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5" /> Mark Read
+                    </button>
+                  ) : (
+                    <span className="min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1 text-emerald-700 dark:text-emerald-400">
+                      <CheckCircle2 className="w-3.5 h-3.5" /> Read
+                    </span>
+                  )}
                   {canManageNotices && (
                     <Tooltip content="Edit announcement notice">
                       <button

@@ -1,11 +1,12 @@
 import React, { useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db, getCurrentSession, getSettings } from '../db';
-import { Plus, X, Trash2, Edit2, BookOpen, User, BarChart2, Award, UserPlus, Clock, Lock, Calendar, Users, CheckCircle2 } from 'lucide-react';
+import { Plus, X, Trash2, Edit2, BookOpen, User, BarChart2, Award, UserPlus, Clock, Lock, Calendar, Users, CheckCircle2, ExternalLink, MapPin, AlertCircle } from 'lucide-react';
 import type { Class, Student, TimetableSlot, UserAccount } from '../types';
 import { flushPendingCloudMutations } from '../services/cloudSyncService';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, ResponsiveContainer } from 'recharts';
 import Tooltip from '../components/Tooltip';
+import { detectTimetableClash, sanitizeHttpUrl } from '../utils/timetable';
 
 const WEEKDAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
@@ -873,20 +874,52 @@ export default function Classes() {
                 </button>
               )}
             </div>
+            {selectedClassObj.lmsUrl && sanitizeHttpUrl(selectedClassObj.lmsUrl) && (
+              <div className="mb-3">
+                <a
+                  href={sanitizeHttpUrl(selectedClassObj.lmsUrl)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="glow-interactive inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 text-xs font-bold text-primary dark:text-blue-300"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" /> Open Class LMS / Online Classroom
+                </a>
+              </div>
+            )}
             {selectedClassObj.timetable && selectedClassObj.timetable.length > 0 ? (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                {selectedClassObj.timetable.map((slot, i) => (
-                  <div key={i} className="p-3 rounded-xl bg-gray-50 dark:bg-slate-800/50 border border-gray-200 dark:border-slate-700 text-xs">
-                    <div className="flex items-center justify-between font-bold text-primary dark:text-cyan-400">
-                      <span>{slot.day}</span>
-                      <span className="inline-flex items-center gap-1 font-mono text-[11px] text-gray-600 dark:text-slate-300">
-                        <Clock className="w-3 h-3" /> {slot.time}
-                      </span>
+                {selectedClassObj.timetable.map((slot, i) => {
+                  const safeOnline = sanitizeHttpUrl(slot.onlineUrl);
+                  return (
+                    <div key={i} className="p-3 rounded-xl bg-gray-50 dark:bg-slate-800/50 border border-gray-200 dark:border-slate-700 text-xs">
+                      <div className="flex items-center justify-between font-bold text-primary dark:text-cyan-400">
+                        <span>{slot.day}</span>
+                        <span className="inline-flex items-center gap-1 font-mono text-[11px] text-gray-600 dark:text-slate-300">
+                          <Clock className="w-3 h-3" /> {slot.time}
+                        </span>
+                      </div>
+                      <div className="font-bold text-gray-900 dark:text-white mt-1">{slot.subject}</div>
+                      {slot.teacherName && <div className="text-[11px] text-gray-500 mt-0.5">{slot.teacherName}</div>}
+                      <div className="flex items-center gap-2 flex-wrap mt-1">
+                        {slot.room && (
+                          <span className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                            <MapPin className="w-3 h-3" /> {slot.room}
+                          </span>
+                        )}
+                        {safeOnline && (
+                          <a
+                            href={safeOnline}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-0.5 text-[11px] font-bold text-primary dark:text-blue-300 hover:underline"
+                          >
+                            <ExternalLink className="w-3 h-3" /> Join Online
+                          </a>
+                        )}
+                      </div>
                     </div>
-                    <div className="font-bold text-gray-900 dark:text-white mt-1">{slot.subject}</div>
-                    {slot.teacherName && <div className="text-[11px] text-gray-500 mt-0.5">{slot.teacherName}</div>}
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             ) : (
               <p className="text-xs text-gray-400 italic">No timetable slots added for this class yet.</p>
@@ -1018,19 +1051,58 @@ function ClassModal({ classToEdit, onClose, systemMode, availableTeachers }: Cla
   const [newCourseLecturer, setNewCourseLecturer] = useState('');
   const [newCourseCredits, setNewCourseCredits] = useState(3);
 
-  // Class Fee Amount & Timetable Slots State
+  // Class Fee Amount, LMS Link & Timetable Slots State
   const [feeAmount, setFeeAmount] = useState(classToEdit?.feeAmount ? String(classToEdit.feeAmount) : '');
+  const [lmsUrl, setLmsUrl] = useState(classToEdit?.lmsUrl || '');
   const [timetable, setTimetable] = useState<TimetableSlot[]>(classToEdit?.timetable || []);
   const [ttDay, setTtDay] = useState('Monday');
   const [ttTime, setTtTime] = useState('08:00 - 09:00');
   const [ttSubject, setTtSubject] = useState('');
   const [ttTeacher, setTtTeacher] = useState('');
+  const [ttRoom, setTtRoom] = useState('');
+  const [ttOnlineUrl, setTtOnlineUrl] = useState('');
+  const [ttClashError, setTtClashError] = useState('');
 
-  const addTimetableSlot = () => {
+  const addTimetableSlot = async () => {
+    setTtClashError('');
     if (!ttSubject.trim() || !ttTime.trim()) return;
-    setTimetable([...timetable, { day: ttDay, time: ttTime.trim(), subject: ttSubject.trim(), teacherName: ttTeacher.trim() || teacher || undefined }]);
+    if (ttOnlineUrl.trim() && !sanitizeHttpUrl(ttOnlineUrl)) {
+      setTtClashError('Online class link must start with https:// or http://.');
+      return;
+    }
+
+    const candidate: TimetableSlot = {
+      day: ttDay,
+      time: ttTime.trim(),
+      subject: ttSubject.trim(),
+      teacherName: ttTeacher.trim() || teacher || undefined,
+      room: ttRoom.trim() || undefined,
+      onlineUrl: ttOnlineUrl.trim() ? sanitizeHttpUrl(ttOnlineUrl) : undefined,
+    };
+
+    const session = getCurrentSession();
+    const schoolId = (classToEdit?.schoolId || session?.schoolId || 'comfort-academy').toLowerCase();
+    const allClasses = (await db.classes.toArray()).filter(
+      (c) => !c.schoolId || c.schoolId.toLowerCase() === schoolId
+    );
+
+    const clash = detectTimetableClash({
+      candidate,
+      draftSlots: timetable,
+      allClasses,
+      editingClassId: classToEdit?.id,
+      editingClassName: name.trim() || classToEdit?.name,
+    });
+    if (clash) {
+      setTtClashError(clash.message);
+      return;
+    }
+
+    setTimetable([...timetable, candidate]);
     setTtSubject('');
     setTtTeacher('');
+    setTtRoom('');
+    setTtOnlineUrl('');
   };
 
   const removeTimetableSlot = (idx: number) => {
@@ -1118,6 +1190,7 @@ function ClassModal({ classToEdit, onClose, systemMode, availableTeachers }: Cla
       subjectTeachers: systemMode === 'Secondary' || systemMode === 'Combined' ? subjectTeachers : (classToEdit?.subjectTeachers || []),
       courses: systemMode === 'Tertiary' ? courses : (classToEdit?.courses || []),
       feeAmount: !Number.isNaN(parsedFee) && parsedFee > 0 ? parsedFee : undefined,
+      lmsUrl: lmsUrl.trim() ? sanitizeHttpUrl(lmsUrl) : undefined,
       timetable,
     };
 
@@ -1365,9 +1438,24 @@ function ClassModal({ classToEdit, onClose, systemMode, availableTeachers }: Cla
             </div>
           )}
 
-          {/* Timetable & Roster Builder */}
+          {/* Timetable & Roster Builder (Clash-Free) */}
           <div className="space-y-3 border-t pt-4 border-gray-200 dark:border-slate-800">
-            <span className="block text-sm font-semibold text-gray-800 dark:text-white">Timetable / Subject Roster</span>
+            <div className="space-y-1.5">
+              <label className="block text-sm font-semibold text-gray-800 dark:text-white">
+                Optional Class LMS / Online Classroom Link
+              </label>
+              <input
+                type="url"
+                value={lmsUrl}
+                onChange={(e) => setLmsUrl(e.target.value)}
+                placeholder="https://classroom.google.com/... or https://meet.jit.si/..."
+                className="input-field py-2 text-sm"
+              />
+            </div>
+
+            <span className="block text-sm font-semibold text-gray-800 dark:text-white">
+              Timetable / Subject Roster (Blocks class, teacher &amp; room clashes)
+            </span>
             {timetable.length > 0 && (
               <div className="space-y-1.5 max-h-36 overflow-y-auto">
                 {timetable.map((slot, idx) => (
@@ -1379,6 +1467,7 @@ function ClassModal({ classToEdit, onClose, systemMode, availableTeachers }: Cla
                       <span className="mx-1.5 text-gray-400">&bull;</span>
                       <span className="font-bold text-gray-900 dark:text-white">{slot.subject}</span>
                       {slot.teacherName && <span className="text-gray-500"> ({slot.teacherName})</span>}
+                      {slot.room && <span className="text-slate-500"> &bull; Rm {slot.room}</span>}
                     </div>
                     <button type="button" onClick={() => removeTimetableSlot(idx)} className="text-rose-500 p-1 cursor-pointer">
                       <Trash2 className="w-3.5 h-3.5" />
@@ -1387,19 +1476,27 @@ function ClassModal({ classToEdit, onClose, systemMode, availableTeachers }: Cla
                 ))}
               </div>
             )}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 bg-gray-50 dark:bg-slate-950/30 p-3 rounded-lg border border-gray-200 dark:border-slate-800">
-              <select value={ttDay} onChange={(e) => setTtDay(e.target.value)} className="input-field py-1 text-xs">
+            {ttClashError && (
+              <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-xs font-bold text-rose-700 dark:text-rose-300 flex items-start gap-1.5">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{ttClashError}</span>
+              </div>
+            )}
+            <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 bg-gray-50 dark:bg-slate-950/30 p-3 rounded-lg border border-gray-200 dark:border-slate-800">
+              <select value={ttDay} onChange={(e) => setTtDay(e.target.value)} className="input-field py-1.5 text-xs">
                 {WEEKDAYS.map((d) => <option key={d} value={d}>{d}</option>)}
               </select>
-              <input type="text" value={ttTime} onChange={(e) => setTtTime(e.target.value)} placeholder="08:00 - 09:00" className="input-field py-1 text-xs" />
-              <input type="text" value={ttSubject} onChange={(e) => setTtSubject(e.target.value)} placeholder="Subject" className="input-field py-1 text-xs" />
-              <input type="text" value={ttTeacher} onChange={(e) => setTtTeacher(e.target.value)} placeholder="Teacher" className="input-field py-1 text-xs" />
+              <input type="text" value={ttTime} onChange={(e) => setTtTime(e.target.value)} placeholder="08:00 - 09:00" className="input-field py-1.5 text-xs" />
+              <input type="text" value={ttSubject} onChange={(e) => setTtSubject(e.target.value)} placeholder="Subject" className="input-field py-1.5 text-xs" />
+              <input type="text" value={ttTeacher} onChange={(e) => setTtTeacher(e.target.value)} placeholder="Teacher" className="input-field py-1.5 text-xs" />
+              <input type="text" value={ttRoom} onChange={(e) => setTtRoom(e.target.value)} placeholder="Room (e.g. Lab 1)" className="input-field py-1.5 text-xs" />
+              <input type="url" value={ttOnlineUrl} onChange={(e) => setTtOnlineUrl(e.target.value)} placeholder="Online URL (opt.)" className="input-field py-1.5 text-xs" />
               <button
                 type="button"
-                onClick={addTimetableSlot}
-                className="col-span-2 sm:col-span-4 py-1.5 bg-primary/10 text-primary dark:text-cyan-400 hover:bg-primary hover:text-white font-bold rounded text-xs transition-colors cursor-pointer"
+                onClick={() => void addTimetableSlot()}
+                className="glow-interactive col-span-2 sm:col-span-6 py-2 bg-primary/10 text-primary dark:text-cyan-400 hover:bg-primary hover:text-white font-bold rounded text-xs transition-colors cursor-pointer"
               >
-                + Add Timetable Slot
+                + Add Timetable Slot (Clash Checked)
               </button>
             </div>
           </div>
