@@ -734,13 +734,123 @@ async function executeBatchChunked(
   }
 }
 
+interface StatusCheckSpec {
+  table: "schools" | "users" | "conflicts";
+  allowedValues: string[];
+  insertTrigger: string;
+  updateTrigger: string;
+  normalizeSql: string;
+  insertTriggerSql: string;
+  updateTriggerSql: string;
+  ddlPattern: RegExp;
+}
+
+const STATUS_CHECK_SPECS: StatusCheckSpec[] = [
+  {
+    table: "schools",
+    allowedValues: ["Pending", "Approved", "Rejected", "Suspended"],
+    insertTrigger: "trg_schools_status_check_insert",
+    updateTrigger: "trg_schools_status_check_update",
+    ddlPattern: /CHECK\s*\(+\s*["`\[]?status["`\]]?\s+IN\s*\(/i,
+    normalizeSql: `UPDATE schools SET status = CASE
+      WHEN LOWER(COALESCE(status, '')) = 'approved' THEN 'Approved'
+      WHEN LOWER(COALESCE(status, '')) = 'rejected' THEN 'Rejected'
+      WHEN LOWER(COALESCE(status, '')) = 'suspended' THEN 'Suspended'
+      ELSE 'Pending'
+    END WHERE status IS NULL OR status NOT IN ('Pending', 'Approved', 'Rejected', 'Suspended')`,
+    insertTriggerSql: `CREATE TRIGGER IF NOT EXISTS trg_schools_status_check_insert
+      BEFORE INSERT ON schools
+      FOR EACH ROW
+      WHEN NEW.status IS NULL OR NEW.status NOT IN ('Pending', 'Approved', 'Rejected', 'Suspended')
+      BEGIN
+        SELECT RAISE(ABORT, 'CHECK constraint failed: schools.status');
+      END`,
+    updateTriggerSql: `CREATE TRIGGER IF NOT EXISTS trg_schools_status_check_update
+      BEFORE UPDATE OF status ON schools
+      FOR EACH ROW
+      WHEN NEW.status IS NULL OR NEW.status NOT IN ('Pending', 'Approved', 'Rejected', 'Suspended')
+      BEGIN
+        SELECT RAISE(ABORT, 'CHECK constraint failed: schools.status');
+      END`,
+  },
+  {
+    table: "users",
+    allowedValues: ["Active", "Locked", "Disabled"],
+    insertTrigger: "trg_users_status_check_insert",
+    updateTrigger: "trg_users_status_check_update",
+    ddlPattern: /CHECK\s*\(+\s*["`\[]?status["`\]]?\s+IN\s*\(/i,
+    normalizeSql: `UPDATE users SET status = CASE
+      WHEN LOWER(COALESCE(status, '')) = 'active' THEN 'Active'
+      WHEN LOWER(COALESCE(status, '')) = 'locked' THEN 'Locked'
+      ELSE 'Disabled'
+    END WHERE status IS NULL OR status NOT IN ('Active', 'Locked', 'Disabled')`,
+    insertTriggerSql: `CREATE TRIGGER IF NOT EXISTS trg_users_status_check_insert
+      BEFORE INSERT ON users
+      FOR EACH ROW
+      WHEN NEW.status IS NULL OR NEW.status NOT IN ('Active', 'Locked', 'Disabled')
+      BEGIN
+        SELECT RAISE(ABORT, 'CHECK constraint failed: users.status');
+      END`,
+    updateTriggerSql: `CREATE TRIGGER IF NOT EXISTS trg_users_status_check_update
+      BEFORE UPDATE OF status ON users
+      FOR EACH ROW
+      WHEN NEW.status IS NULL OR NEW.status NOT IN ('Active', 'Locked', 'Disabled')
+      BEGIN
+        SELECT RAISE(ABORT, 'CHECK constraint failed: users.status');
+      END`,
+  },
+  {
+    table: "conflicts",
+    allowedValues: ["Open", "ResolvedIncoming", "ResolvedCurrent", "Dismissed"],
+    insertTrigger: "trg_conflicts_status_check_insert",
+    updateTrigger: "trg_conflicts_status_check_update",
+    ddlPattern: /CHECK\s*\(+\s*["`\[]?status["`\]]?\s+IN\s*\(/i,
+    normalizeSql: `UPDATE conflicts SET status = CASE
+      WHEN LOWER(COALESCE(status, '')) = 'resolvedincoming' THEN 'ResolvedIncoming'
+      WHEN LOWER(COALESCE(status, '')) = 'resolvedcurrent' THEN 'ResolvedCurrent'
+      WHEN LOWER(COALESCE(status, '')) = 'dismissed' THEN 'Dismissed'
+      ELSE 'Open'
+    END WHERE status IS NULL OR status NOT IN ('Open', 'ResolvedIncoming', 'ResolvedCurrent', 'Dismissed')`,
+    insertTriggerSql: `CREATE TRIGGER IF NOT EXISTS trg_conflicts_status_check_insert
+      BEFORE INSERT ON conflicts
+      FOR EACH ROW
+      WHEN NEW.status IS NULL OR NEW.status NOT IN ('Open', 'ResolvedIncoming', 'ResolvedCurrent', 'Dismissed')
+      BEGIN
+        SELECT RAISE(ABORT, 'CHECK constraint failed: conflicts.status');
+      END`,
+    updateTriggerSql: `CREATE TRIGGER IF NOT EXISTS trg_conflicts_status_check_update
+      BEFORE UPDATE OF status ON conflicts
+      FOR EACH ROW
+      WHEN NEW.status IS NULL OR NEW.status NOT IN ('Open', 'ResolvedIncoming', 'ResolvedCurrent', 'Dismissed')
+      BEGIN
+        SELECT RAISE(ABORT, 'CHECK constraint failed: conflicts.status');
+      END`,
+  },
+];
+
+function hasStatusCheckEnforcement(
+  table: string,
+  ddl: string,
+  existingTriggers: Set<string>
+): "ddl" | "trigger" | null {
+  const spec = STATUS_CHECK_SPECS.find((s) => s.table === table);
+  if (!spec) return null;
+  if (spec.ddlPattern.test(ddl)) return "ddl";
+  if (existingTriggers.has(spec.insertTrigger) && existingTriggers.has(spec.updateTrigger)) {
+    return "trigger";
+  }
+  return null;
+}
+
 interface SchemaInspection {
   existingTables: Set<string>;
   existingIndexes: Set<string>;
+  existingTriggers: Set<string>;
   tableCols: Map<string, Set<string>>;
   missingTables: string[];
   missingColumns: string[];
   missingIndexes: string[];
+  missingStatusCheckTables: Array<"schools" | "users" | "conflicts">;
   hasLegacyOutbox: boolean;
   hasLegacyConflicts: boolean;
   hasLegacyFileAssets: boolean;
@@ -754,14 +864,22 @@ interface SchemaInspection {
  */
 async function inspectSchemaState(db: D1Database): Promise<SchemaInspection> {
   const masterRes = await db
-    .prepare(`SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index')`)
-    .all<{ type: string; name: string }>();
+    .prepare(`SELECT type, name, sql FROM sqlite_master WHERE type IN ('table', 'index', 'trigger')`)
+    .all<{ type: string; name: string; sql: string | null }>();
 
   const existingTables = new Set<string>();
   const existingIndexes = new Set<string>();
+  const existingTriggers = new Set<string>();
+  const tableSqlMap = new Map<string, string>();
   for (const row of masterRes.results || []) {
-    if (row.type === "table") existingTables.add(row.name);
-    else if (row.type === "index") existingIndexes.add(row.name);
+    if (row.type === "table") {
+      existingTables.add(row.name);
+      if (row.sql) tableSqlMap.set(row.name, row.sql);
+    } else if (row.type === "index") {
+      existingIndexes.add(row.name);
+    } else if (row.type === "trigger") {
+      existingTriggers.add(row.name);
+    }
   }
 
   const missingTables = CORE_AUTH_TABLES.filter((t) => !existingTables.has(t));
@@ -819,13 +937,22 @@ async function inspectSchemaState(db: D1Database): Promise<SchemaInspection> {
     (idx) => idx.name
   );
 
+  const missingStatusCheckTables = STATUS_CHECK_SPECS.filter((spec) => {
+    if (!existingTables.has(spec.table)) return false;
+    const cols = tableCols.get(spec.table);
+    if (!cols || !cols.has("status")) return false;
+    return hasStatusCheckEnforcement(spec.table, tableSqlMap.get(spec.table) || "", existingTriggers) === null;
+  }).map((spec) => spec.table);
+
   return {
     existingTables,
     existingIndexes,
+    existingTriggers,
     tableCols,
     missingTables,
     missingColumns,
     missingIndexes,
+    missingStatusCheckTables,
     hasLegacyOutbox,
     hasLegacyConflicts,
     hasLegacyFileAssets,
@@ -884,9 +1011,9 @@ const EXPECTED_MODEL_SPECS: Record<string, ExpectedTableModelSpec> = {
     requiredColumns: ["id", "name", "level", "ownership", "status", "currency_code", "version"],
     expectedForeignKeys: [],
     expectedConstraints: [
-      { kind: "check", label: "level CHECK", pattern: /CHECK\s*\(\s*level\s+IN\s*\(/i },
-      { kind: "check", label: "ownership CHECK", pattern: /CHECK\s*\(\s*ownership\s+IN\s*\(/i },
-      { kind: "check", label: "status CHECK", pattern: /CHECK\s*\(\s*status\s+IN\s*\(/i },
+      { kind: "check", label: "level CHECK", pattern: /CHECK\s*\(+\s*["`\[]?level["`\]]?\s+IN\s*\(/i },
+      { kind: "check", label: "ownership CHECK", pattern: /CHECK\s*\(+\s*["`\[]?ownership["`\]]?\s+IN\s*\(/i },
+      { kind: "check", label: "status CHECK", pattern: /CHECK\s*\(+\s*["`\[]?status["`\]]?\s+IN\s*\(/i },
     ],
   },
   school_settings: {
@@ -895,7 +1022,7 @@ const EXPECTED_MODEL_SPECS: Record<string, ExpectedTableModelSpec> = {
     expectedForeignKeys: [{ from: "school_id", refTable: "schools", refColumn: "id" }],
     expectedConstraints: [
       { kind: "unique", label: "UNIQUE(school_id)", pattern: /school_id\s+TEXT[^,]*UNIQUE/i, uniqueCols: ["school_id"] },
-      { kind: "check", label: "system_mode CHECK", pattern: /CHECK\s*\(\s*system_mode\s+IN\s*\(/i },
+      { kind: "check", label: "system_mode CHECK", pattern: /CHECK\s*\(+\s*["`\[]?system_mode["`\]]?\s+IN\s*\(/i },
     ],
   },
   users: {
@@ -904,7 +1031,7 @@ const EXPECTED_MODEL_SPECS: Record<string, ExpectedTableModelSpec> = {
     expectedForeignKeys: [],
     expectedConstraints: [
       { kind: "unique", label: "UNIQUE(username)", pattern: /username\s+TEXT[^,]*UNIQUE/i, uniqueCols: ["username"] },
-      { kind: "check", label: "status CHECK", pattern: /CHECK\s*\(\s*status\s+IN\s*\(/i },
+      { kind: "check", label: "status CHECK", pattern: /CHECK\s*\(+\s*["`\[]?status["`\]]?\s+IN\s*\(/i },
     ],
   },
   user_school_memberships: {
@@ -916,7 +1043,7 @@ const EXPECTED_MODEL_SPECS: Record<string, ExpectedTableModelSpec> = {
     ],
     expectedConstraints: [
       { kind: "unique", label: "UNIQUE(school_id, user_id, role)", pattern: /UNIQUE\s*\(\s*school_id\s*,\s*user_id\s*,\s*role\s*\)/i, uniqueCols: ["school_id", "user_id", "role"] },
-      { kind: "check", label: "role CHECK", pattern: /CHECK\s*\(\s*role\s+IN\s*\(/i },
+      { kind: "check", label: "role CHECK", pattern: /CHECK\s*\(+\s*["`\[]?role["`\]]?\s+IN\s*\(/i },
     ],
   },
   user_sessions: {
@@ -975,7 +1102,7 @@ const EXPECTED_MODEL_SPECS: Record<string, ExpectedTableModelSpec> = {
     requiredColumns: ["seq", "school_id", "entity", "record_id", "operation", "time"],
     expectedForeignKeys: [],
     expectedConstraints: [
-      { kind: "check", label: "operation CHECK", pattern: /CHECK\s*\(\s*operation\s+IN\s*\(/i },
+      { kind: "check", label: "operation CHECK", pattern: /CHECK\s*\(+\s*["`\[]?operation["`\]]?\s+IN\s*\(/i },
     ],
   },
   outbox_receipts: {
@@ -989,7 +1116,7 @@ const EXPECTED_MODEL_SPECS: Record<string, ExpectedTableModelSpec> = {
     requiredColumns: ["id", "school_id", "entity", "record_id", "base_version", "server_version", "incoming_payload", "current_payload", "status"],
     expectedForeignKeys: [],
     expectedConstraints: [
-      { kind: "check", label: "status CHECK", pattern: /CHECK\s*\(\s*status\s+IN\s*\(/i },
+      { kind: "check", label: "status CHECK", pattern: /CHECK\s*\(+\s*["`\[]?status["`\]]?\s+IN\s*\(/i },
     ],
   },
   file_assets: {
@@ -1005,7 +1132,7 @@ const EXPECTED_MODEL_SPECS: Record<string, ExpectedTableModelSpec> = {
     requiredColumns: ["id", "school_id", "payment_id", "action", "actor_id", "actor_name", "created_at"],
     expectedForeignKeys: [],
     expectedConstraints: [
-      { kind: "check", label: "action CHECK", pattern: /CHECK\s*\(\s*action\s+IN\s*\(/i },
+      { kind: "check", label: "action CHECK", pattern: /CHECK\s*\(+\s*["`\[]?action["`\]]?\s+IN\s*\(/i },
     ],
   },
 };
@@ -1027,14 +1154,15 @@ async function runDeepSchemaDiagnostics(db: D1Database) {
   const startedAt = Date.now();
   let d1CallsUsed = 0;
 
-  // Call 1: Read schema catalog (tables, indexes, CREATE SQL)
+  // Call 1: Read schema catalog (tables, indexes, triggers, CREATE SQL)
   const masterRes = await db
-    .prepare(`SELECT type, name, tbl_name, sql FROM sqlite_master WHERE type IN ('table', 'index')`)
+    .prepare(`SELECT type, name, tbl_name, sql FROM sqlite_master WHERE type IN ('table', 'index', 'trigger')`)
     .all<{ type: string; name: string; tbl_name: string; sql: string | null }>();
   d1CallsUsed += 1;
 
   const tableSqlMap = new Map<string, string>();
   const existingTables = new Set<string>();
+  const existingTriggers = new Set<string>();
   const indexMetaMap = new Map<string, { tblName: string; sql: string }>();
 
   for (const row of masterRes.results || []) {
@@ -1043,6 +1171,8 @@ async function runDeepSchemaDiagnostics(db: D1Database) {
       if (row.sql) tableSqlMap.set(row.name, row.sql);
     } else if (row.type === "index") {
       indexMetaMap.set(row.name, { tblName: row.tbl_name, sql: row.sql || "" });
+    } else if (row.type === "trigger") {
+      existingTriggers.add(row.name);
     }
   }
 
@@ -1286,12 +1416,21 @@ async function runDeepSchemaDiagnostics(db: D1Database) {
           message: matched ? undefined : `Missing ${cSpec.label}; duplicate records may not be blocked automatically.`,
         });
       } else {
-        const matched = cSpec.pattern.test(ddl);
+        const ddlMatched = cSpec.pattern.test(ddl);
+        const statusEnforcement =
+          cSpec.label === "status CHECK"
+            ? hasStatusCheckEnforcement(tableName, ddl, existingTriggers)
+            : null;
+        const matched = ddlMatched || statusEnforcement === "trigger";
         constraints.push({
           kind: "check",
           target: cSpec.label,
           expected: "CHECK constraint defined",
-          actual: matched ? "present" : "missing",
+          actual: ddlMatched
+            ? "present (table DDL)"
+            : statusEnforcement === "trigger"
+              ? "enforced (trigger)"
+              : "missing",
           status: matched ? "pass" : "warning",
           message: matched ? undefined : `Missing ${cSpec.label} constraint on table DDL.`,
         });
@@ -1527,6 +1666,7 @@ async function runEnsureCoreSchema(db: D1Database): Promise<void> {
     initial.missingTables.length > 0 ||
     initial.missingColumns.length > 0 ||
     initial.missingIndexes.length > 0 ||
+    initial.missingStatusCheckTables.length > 0 ||
     initial.hasLegacyOutbox ||
     initial.hasLegacyConflicts ||
     initial.hasLegacyFileAssets ||
@@ -1808,11 +1948,75 @@ async function runEnsureCoreSchema(db: D1Database): Promise<void> {
     }
   }
 
+  // 4b. Safely enforce missing status CHECK constraints without risking ON DELETE CASCADE drops on parent tables
+  if (initial.missingStatusCheckTables.length > 0) {
+    for (const tbl of initial.missingStatusCheckTables) {
+      const spec = STATUS_CHECK_SPECS.find((s) => s.table === tbl);
+      if (!spec) continue;
+      if (tbl === "conflicts" && !initial.hasLegacyConflicts) {
+        // conflicts is a leaf table (no foreign-key children), so rebuilding with inline CHECK preserves every row safely
+        try {
+          await db.batch([
+            db.prepare(spec.normalizeSql),
+            db.prepare(`DROP TABLE IF EXISTS conflicts_v2`),
+            db.prepare(
+              CORE_CREATE_TABLE_SQL.conflicts.replace(
+                "CREATE TABLE IF NOT EXISTS conflicts",
+                "CREATE TABLE conflicts_v2"
+              )
+            ),
+            db.prepare(
+              `INSERT OR IGNORE INTO conflicts_v2 (
+                 id, school_id, entity, record_id, client_uuid, base_version, server_version,
+                 incoming_payload, current_payload, submitted_by, submitted_by_name, status,
+                 resolution_note, resolved_by, created_at, resolved_at
+               )
+               SELECT
+                 id, school_id, entity, record_id, client_uuid, base_version, server_version,
+                 COALESCE(incoming_payload, '{}'), COALESCE(current_payload, '{}'),
+                 COALESCE(submitted_by, ''), COALESCE(submitted_by_name, ''),
+                 COALESCE(status, 'Open'), resolution_note, resolved_by,
+                 COALESCE(created_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), resolved_at
+               FROM conflicts`
+            ),
+            db.prepare(`DROP TABLE conflicts`),
+            db.prepare(`ALTER TABLE conflicts_v2 RENAME TO conflicts`),
+            db.prepare(`CREATE INDEX IF NOT EXISTS idx_conflicts_school_status ON conflicts(school_id, status, created_at)`),
+          ]);
+        } catch (err) {
+          console.error("conflicts status CHECK rebuild skipped, installing trigger fallback:", err);
+          try {
+            await db.batch([
+              db.prepare(spec.normalizeSql),
+              db.prepare(spec.insertTriggerSql),
+              db.prepare(spec.updateTriggerSql),
+            ]);
+          } catch (trgErr) {
+            console.error("conflicts status CHECK trigger fallback skipped:", trgErr);
+          }
+        }
+      } else {
+        // Parent tables (schools, users) have ON DELETE CASCADE children — never drop them in db.batch();
+        // normalize legacy values and install database-level BEFORE INSERT / BEFORE UPDATE triggers instead.
+        try {
+          await db.batch([
+            db.prepare(spec.normalizeSql),
+            db.prepare(spec.insertTriggerSql),
+            db.prepare(spec.updateTriggerSql),
+          ]);
+        } catch (trgErr) {
+          console.error(`${tbl} status CHECK trigger repair skipped:`, trgErr);
+        }
+      }
+    }
+  }
+
   // 5. Final 2-call verification
   const after = await inspectSchemaState(db);
   schemaReady =
     after.missingTables.length === 0 &&
     after.missingColumns.length === 0 &&
+    after.missingStatusCheckTables.length === 0 &&
     !after.hasLegacyOutbox &&
     !after.hasLegacyConflicts &&
     !after.hasLegacyFileAssets &&
