@@ -328,6 +328,8 @@ async function runSingleHealthProbe(timeoutMs: number): Promise<ApiHealthStatus 
   const res = await apiFetch<{
     status?: string;
     error?: string;
+    issue?: string;
+    dbReachable?: boolean;
     missingTables?: string[];
     missingColumns?: string[];
   }>(url, { skipAuth: true, timeoutMs });
@@ -381,9 +383,10 @@ async function runSingleHealthProbe(timeoutMs: number): Promise<ApiHealthStatus 
       offline: false,
       status: 'degraded',
       detail:
-        missing.length > 0
+        res.data?.issue ||
+        (missing.length > 0
           ? `Cloud database schema needs update (${missing.slice(0, 3).join(', ')}).`
-          : 'Cloud database reported degraded status.',
+          : 'Cloud database reported degraded status.'),
       httpStatus: res.status,
       durationMs,
       url: '/api/health',

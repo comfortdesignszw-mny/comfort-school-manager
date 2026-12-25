@@ -15,6 +15,9 @@
 --
 -- Option B (Cloudflare Dashboard -> D1 -> comfort-school-manager -> Console):
 --   Paste and run this file in the Console.
+--   Note: If your database was originally created with 0002_reset_schema.sql,
+--   deploy the latest Worker first and hit /api/health so it safely migrates
+--   legacy file_assets/assignments/assignment_submissions before indexes run.
 -- =====================================================================
 
 CREATE TABLE IF NOT EXISTS schools (

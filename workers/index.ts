@@ -465,126 +465,534 @@ function isMissingTableError(err: unknown): boolean {
   return /no such table/i.test(msg);
 }
 
-async function getMissingColumns(db: D1Database): Promise<string[]> {
-  const entries = Object.entries(REQUIRED_COLUMNS);
-  const missing: string[] = [];
-  for (const [table, cols] of entries) {
-    try {
-      const info = await db.prepare(`PRAGMA table_info(${table})`).all<{ name: string }>();
-      const existing = new Set((info?.results || []).map((c) => c.name.toLowerCase()));
-      if (existing.size === 0) continue;
-      for (const col of cols) {
-        if (!existing.has(col.name.toLowerCase())) {
-          missing.push(`${table}.${col.name}`);
-        }
-      }
-    } catch (err) {
-      console.error(`PRAGMA table_info(${table}) failed:`, err);
-    }
+const REQUIRED_INDEX_DEFINITIONS: Array<{ name: string; sql: string }> = [
+  { name: "idx_users_username_auto", sql: `CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_auto ON users(username) WHERE username IS NOT NULL` },
+  { name: "idx_sessions_token_hash_auto", sql: `CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_token_hash_auto ON user_sessions(token_hash) WHERE token_hash IS NOT NULL` },
+  { name: "idx_assignments_school_class_updated", sql: `CREATE INDEX IF NOT EXISTS idx_assignments_school_class_updated ON assignments(school_id, class_id, updated_at)` },
+  { name: "idx_assignments_school_updated", sql: `CREATE INDEX IF NOT EXISTS idx_assignments_school_updated ON assignments(school_id, updated_at)` },
+  { name: "idx_submissions_school_class_updated", sql: `CREATE INDEX IF NOT EXISTS idx_submissions_school_class_updated ON assignment_submissions(school_id, class_id, updated_at)` },
+  { name: "idx_submissions_assignment_student", sql: `CREATE INDEX IF NOT EXISTS idx_submissions_assignment_student ON assignment_submissions(assignment_sync_id, student_id)` },
+  { name: "idx_submissions_student_updated", sql: `CREATE INDEX IF NOT EXISTS idx_submissions_student_updated ON assignment_submissions(school_id, student_id, updated_at)` },
+  { name: "idx_cloud_sync_delta", sql: `CREATE INDEX IF NOT EXISTS idx_cloud_sync_delta ON cloud_sync_records(school_id, updated_at)` },
+  { name: "idx_cloud_sync_table", sql: `CREATE INDEX IF NOT EXISTS idx_cloud_sync_table ON cloud_sync_records(school_id, table_name, updated_at)` },
+  { name: "idx_change_log_school_seq", sql: `CREATE INDEX IF NOT EXISTS idx_change_log_school_seq ON change_log(school_id, seq)` },
+  { name: "idx_outbox_receipts_user", sql: `CREATE INDEX IF NOT EXISTS idx_outbox_receipts_user ON outbox_receipts(user_id, processed_at)` },
+  { name: "idx_conflicts_school_status", sql: `CREATE INDEX IF NOT EXISTS idx_conflicts_school_status ON conflicts(school_id, status, created_at)` },
+  { name: "idx_file_assets_school", sql: `CREATE INDEX IF NOT EXISTS idx_file_assets_school ON file_assets(school_id, created_at)` },
+  { name: "idx_payment_approvals_payment", sql: `CREATE INDEX IF NOT EXISTS idx_payment_approvals_payment ON payment_approvals(school_id, payment_id, created_at)` },
+  { name: "idx_audit_logs_school_time", sql: `CREATE INDEX IF NOT EXISTS idx_audit_logs_school_time ON audit_logs(school_id, created_at DESC)` },
+  { name: "idx_audit_logs_action", sql: `CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action, created_at DESC)` },
+];
+
+const CORE_CREATE_TABLE_SQL: Record<string, string> = {
+  schools: `CREATE TABLE IF NOT EXISTS schools (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    motto TEXT NOT NULL DEFAULT '',
+    logo_url TEXT,
+    logo_file_key TEXT,
+    phone TEXT NOT NULL DEFAULT '',
+    email TEXT NOT NULL DEFAULT '',
+    website TEXT,
+    physical_address TEXT NOT NULL DEFAULT '',
+    level TEXT NOT NULL CHECK (level IN ('ECD', 'Primary', 'Secondary', 'Tertiary', 'Combined')),
+    ownership TEXT NOT NULL CHECK (ownership IN ('Government', 'Council', 'Mission', 'Private', 'Other')),
+    status TEXT NOT NULL DEFAULT 'Pending' CHECK (status IN ('Pending', 'Approved', 'Rejected', 'Suspended')),
+    currency_code TEXT NOT NULL DEFAULT 'USD',
+    approved_at TEXT,
+    approved_by TEXT,
+    rejection_reason TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    version INTEGER NOT NULL DEFAULT 1,
+    deleted_at TEXT
+  )`,
+  school_settings: `CREATE TABLE IF NOT EXISTS school_settings (
+    id TEXT PRIMARY KEY,
+    school_id TEXT NOT NULL UNIQUE,
+    system_mode TEXT NOT NULL DEFAULT 'Combined' CHECK (system_mode IN ('ECD', 'Primary', 'Secondary', 'Tertiary', 'Combined')),
+    theme_color TEXT NOT NULL DEFAULT '#0056b3',
+    currency_code TEXT NOT NULL DEFAULT 'USD',
+    grading_scale_json TEXT NOT NULL DEFAULT '[]',
+    academic_year TEXT NOT NULL DEFAULT '2026',
+    current_term TEXT NOT NULL DEFAULT 'Term 1',
+    calendar_config_json TEXT NOT NULL DEFAULT '{}',
+    public_contact_address TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    version INTEGER NOT NULL DEFAULT 1,
+    deleted_at TEXT,
+    FOREIGN KEY (school_id) REFERENCES schools(id) ON DELETE CASCADE
+  )`,
+  users: `CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    username TEXT NOT NULL UNIQUE,
+    full_name TEXT NOT NULL,
+    email TEXT,
+    phone TEXT,
+    password_hash TEXT NOT NULL,
+    must_change_password INTEGER NOT NULL DEFAULT 1 CHECK (must_change_password IN (0, 1)),
+    is_platform_owner INTEGER NOT NULL DEFAULT 0 CHECK (is_platform_owner IN (0, 1)),
+    linked_student_ids_json TEXT,
+    assigned_class_ids_json TEXT,
+    mfa_enabled INTEGER NOT NULL DEFAULT 0 CHECK (mfa_enabled IN (0, 1)),
+    mfa_secret_encrypted TEXT,
+    email_verified_at TEXT,
+    phone_verified_at TEXT,
+    status TEXT NOT NULL DEFAULT 'Active' CHECK (status IN ('Active', 'Locked', 'Disabled')),
+    last_login_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    version INTEGER NOT NULL DEFAULT 1,
+    deleted_at TEXT
+  )`,
+  user_school_memberships: `CREATE TABLE IF NOT EXISTS user_school_memberships (
+    id TEXT PRIMARY KEY,
+    school_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN (
+      'TenantAdmin',
+      'HeadTeacher',
+      'Teacher',
+      'Bursar',
+      'Admissions',
+      'Student',
+      'Parent'
+    )),
+    is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    version INTEGER NOT NULL DEFAULT 1,
+    deleted_at TEXT,
+    UNIQUE (school_id, user_id, role),
+    FOREIGN KEY (school_id) REFERENCES schools(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  )`,
+  user_sessions: `CREATE TABLE IF NOT EXISTS user_sessions (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    active_school_id TEXT,
+    token_hash TEXT NOT NULL UNIQUE,
+    mfa_verified INTEGER NOT NULL DEFAULT 0 CHECK (mfa_verified IN (0, 1)),
+    ip_address TEXT,
+    user_agent TEXT,
+    expires_at TEXT NOT NULL,
+    revoked_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (active_school_id) REFERENCES schools(id) ON DELETE SET NULL
+  )`,
+  recovery_codes: `CREATE TABLE IF NOT EXISTS recovery_codes (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    code_hash TEXT NOT NULL,
+    used_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  )`,
+  audit_logs: `CREATE TABLE IF NOT EXISTS audit_logs (
+    id TEXT PRIMARY KEY,
+    school_id TEXT,
+    actor_id TEXT,
+    actor_name TEXT NOT NULL,
+    action TEXT NOT NULL,
+    entity_type TEXT,
+    entity_id TEXT,
+    details TEXT NOT NULL DEFAULT '',
+    ip_address TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    FOREIGN KEY (school_id) REFERENCES schools(id) ON DELETE SET NULL,
+    FOREIGN KEY (actor_id) REFERENCES users(id) ON DELETE SET NULL
+  )`,
+  assignments: `CREATE TABLE IF NOT EXISTS assignments (
+    id TEXT PRIMARY KEY,
+    school_id TEXT NOT NULL,
+    class_id INTEGER NOT NULL,
+    subject TEXT NOT NULL,
+    title TEXT NOT NULL,
+    instructions TEXT NOT NULL DEFAULT '',
+    due_date TEXT NOT NULL,
+    max_score REAL NOT NULL DEFAULT 100,
+    teacher_id TEXT NOT NULL,
+    teacher_name TEXT NOT NULL,
+    attachments_json TEXT NOT NULL DEFAULT '[]',
+    version INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    deleted_at TEXT
+  )`,
+  assignment_submissions: `CREATE TABLE IF NOT EXISTS assignment_submissions (
+    id TEXT PRIMARY KEY,
+    school_id TEXT NOT NULL,
+    assignment_sync_id TEXT NOT NULL,
+    class_id INTEGER NOT NULL,
+    student_id INTEGER NOT NULL,
+    student_user_id TEXT,
+    student_name TEXT NOT NULL,
+    answer_text TEXT NOT NULL DEFAULT '',
+    attachments_json TEXT NOT NULL DEFAULT '[]',
+    submitted_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    device_time TEXT,
+    server_time TEXT,
+    is_late_offline INTEGER NOT NULL DEFAULT 0,
+    score REAL,
+    max_score REAL,
+    grade TEXT,
+    feedback TEXT,
+    graded_by TEXT,
+    graded_at TEXT,
+    version INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    deleted_at TEXT,
+    UNIQUE(school_id, assignment_sync_id, student_id)
+  )`,
+  cloud_sync_records: `CREATE TABLE IF NOT EXISTS cloud_sync_records (
+    school_id TEXT NOT NULL,
+    table_name TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT,
+    updated_by TEXT,
+    version INTEGER NOT NULL DEFAULT 1,
+    device_time TEXT,
+    server_time TEXT,
+    PRIMARY KEY (school_id, table_name, record_id)
+  )`,
+  change_log: `CREATE TABLE IF NOT EXISTS change_log (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    school_id TEXT NOT NULL,
+    entity TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    operation TEXT NOT NULL CHECK (operation IN ('upsert', 'delete')),
+    time TEXT NOT NULL,
+    updated_by TEXT
+  )`,
+  outbox_receipts: `CREATE TABLE IF NOT EXISTS outbox_receipts (
+    client_uuid TEXT PRIMARY KEY,
+    school_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    entity TEXT NOT NULL,
+    record_id TEXT,
+    status TEXT NOT NULL,
+    official_receipt_number TEXT,
+    duplicate_warning TEXT,
+    conflict_id TEXT,
+    processed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+  )`,
+  conflicts: `CREATE TABLE IF NOT EXISTS conflicts (
+    id TEXT PRIMARY KEY,
+    school_id TEXT NOT NULL,
+    entity TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    client_uuid TEXT,
+    base_version INTEGER,
+    server_version INTEGER,
+    incoming_payload TEXT NOT NULL,
+    current_payload TEXT NOT NULL,
+    submitted_by TEXT NOT NULL,
+    submitted_by_name TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'Open' CHECK (status IN ('Open', 'ResolvedIncoming', 'ResolvedCurrent', 'Dismissed')),
+    resolution_note TEXT,
+    resolved_by TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    resolved_at TEXT
+  )`,
+  file_assets: `CREATE TABLE IF NOT EXISTS file_assets (
+    id TEXT PRIMARY KEY,
+    school_id TEXT NOT NULL,
+    r2_key TEXT NOT NULL UNIQUE,
+    file_name TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    uploaded_by TEXT NOT NULL,
+    entity_type TEXT,
+    entity_id TEXT,
+    content_base64 TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+  )`,
+  payment_approvals: `CREATE TABLE IF NOT EXISTS payment_approvals (
+    id TEXT PRIMARY KEY,
+    school_id TEXT NOT NULL,
+    payment_id TEXT NOT NULL,
+    action TEXT NOT NULL CHECK (action IN ('Approve', 'Verify', 'Reject', 'Reverse')),
+    actor_id TEXT NOT NULL,
+    actor_name TEXT NOT NULL,
+    reason TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+  )`,
+};
+
+async function executeBatchChunked(
+  db: D1Database,
+  stmts: D1PreparedStatement[],
+  chunkSize = 40
+): Promise<void> {
+  if (stmts.length === 0) return;
+  for (let i = 0; i < stmts.length; i += chunkSize) {
+    await db.batch(stmts.slice(i, i + chunkSize));
   }
-  return missing;
 }
 
-async function upgradeLegacyAssignmentsTablesIfNeeded(db: D1Database): Promise<void> {
-  // Only rebuild tables when genuinely incompatible legacy column layouts exist
-  // (e.g. 0001_initial_schema.sql / 0002_reset_schema.sql). Additive missing columns
-  // like `version`, `device_time`, `server_time`, `is_late_offline` are handled safely
-  // by non-destructive ALTER TABLE ADD COLUMN below.
-  try {
-    const asgInfo = await db.prepare(`PRAGMA table_info(assignments)`).all<{ name: string; notnull: number }>();
-    const asgCols = new Set((asgInfo.results || []).map((c) => c.name.toLowerCase()));
-    const isLegacyAsg =
-      asgCols.size > 0 &&
-      (asgCols.has("subject_id") ||
-        asgCols.has("created_by") ||
-        !asgCols.has("subject") ||
-        !asgCols.has("teacher_id") ||
-        !asgCols.has("teacher_name"));
+interface SchemaInspection {
+  existingTables: Set<string>;
+  existingIndexes: Set<string>;
+  tableCols: Map<string, Set<string>>;
+  missingTables: string[];
+  missingColumns: string[];
+  missingIndexes: string[];
+  hasLegacyOutbox: boolean;
+  hasLegacyConflicts: boolean;
+  hasLegacyFileAssets: boolean;
+  hasLegacyAssignments: boolean;
+  hasLegacySubmissions: boolean;
+}
 
-    if (isLegacyAsg) {
-      const subjectExpr = asgCols.has("subject")
-        ? `COALESCE(subject, 'General')`
-        : asgCols.has("subject_id")
-          ? `COALESCE(subject_id, 'General')`
-          : `'General'`;
-      const teacherIdExpr = asgCols.has("teacher_id")
-        ? `COALESCE(teacher_id, 'teacher')`
-        : asgCols.has("created_by")
-          ? `COALESCE(created_by, 'teacher')`
-          : `'teacher'`;
-      const teacherNameExpr = asgCols.has("teacher_name")
-        ? `COALESCE(teacher_name, 'Teacher')`
-        : asgCols.has("created_by")
-          ? `COALESCE(created_by, 'Teacher')`
-          : `'Teacher'`;
-      const attExpr = asgCols.has("attachments_json") ? `COALESCE(attachments_json, '[]')` : `'[]'`;
-      const versionExpr = asgCols.has("version") ? `COALESCE(version, 1)` : `1`;
+/**
+ * Inspect entire D1 schema in at most 2 D1 calls total (sqlite_master + 1 batched PRAGMA table_info).
+ * Keeps Cloudflare Workers well below per-invocation subrequest limits.
+ */
+async function inspectSchemaState(db: D1Database): Promise<SchemaInspection> {
+  const masterRes = await db
+    .prepare(`SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index')`)
+    .all<{ type: string; name: string }>();
 
-      await db.batch([
-        db.prepare(`PRAGMA defer_foreign_keys = ON`),
-        db.prepare(`DROP TABLE IF EXISTS assignments_v2`),
-        db.prepare(
-          `CREATE TABLE assignments_v2 (
-            id TEXT PRIMARY KEY,
-            school_id TEXT NOT NULL,
-            class_id INTEGER NOT NULL,
-            subject TEXT NOT NULL,
-            title TEXT NOT NULL,
-            instructions TEXT NOT NULL DEFAULT '',
-            due_date TEXT NOT NULL,
-            max_score REAL NOT NULL DEFAULT 100,
-            teacher_id TEXT NOT NULL,
-            teacher_name TEXT NOT NULL,
-            attachments_json TEXT NOT NULL DEFAULT '[]',
-            version INTEGER NOT NULL DEFAULT 1,
-            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-            updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-            deleted_at TEXT
-          )`
-        ),
-        db.prepare(
-          `INSERT OR IGNORE INTO assignments_v2 (
-             id, school_id, class_id, subject, title, instructions, due_date,
-             max_score, teacher_id, teacher_name, attachments_json, version, created_at, updated_at, deleted_at
-           )
-           SELECT
-             COALESCE(id, lower(hex(randomblob(16)))),
-             COALESCE(school_id, 'comfort-academy'),
-             COALESCE(CAST(class_id AS INTEGER), 0),
-             ${subjectExpr},
-             COALESCE(title, 'Assignment'),
-             COALESCE(instructions, ''),
-             COALESCE(due_date, ''),
-             COALESCE(max_score, 100),
-             ${teacherIdExpr},
-             ${teacherNameExpr},
-             ${attExpr},
-             ${versionExpr},
-             COALESCE(created_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-             COALESCE(updated_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-             deleted_at
-           FROM assignments`
-        ),
-        db.prepare(`DROP TABLE assignments`),
-        db.prepare(`ALTER TABLE assignments_v2 RENAME TO assignments`),
-      ]);
-    }
-  } catch (err) {
-    console.error("assignments auto-upgrade failed:", err);
+  const existingTables = new Set<string>();
+  const existingIndexes = new Set<string>();
+  for (const row of masterRes.results || []) {
+    if (row.type === "table") existingTables.add(row.name);
+    else if (row.type === "index") existingIndexes.add(row.name);
   }
 
-  try {
-    const subInfo = await db.prepare(`PRAGMA table_info(assignment_submissions)`).all<{ name: string; notnull: number }>();
-    const subCols = new Set((subInfo.results || []).map((c) => c.name.toLowerCase()));
-    const isLegacySub =
-      subCols.size > 0 &&
-      (subCols.has("assignment_id") ||
-        subCols.has("submission_text") ||
-        !subCols.has("assignment_sync_id") ||
-        !subCols.has("answer_text") ||
-        !subCols.has("class_id"));
+  const missingTables = CORE_AUTH_TABLES.filter((t) => !existingTables.has(t));
+  const tablesToInspect = Object.keys(REQUIRED_COLUMNS).filter((t) => existingTables.has(t));
+  const tableCols = new Map<string, Set<string>>();
 
-    if (isLegacySub) {
+  if (tablesToInspect.length > 0) {
+    const pragmaStmts = tablesToInspect.map((t) => db.prepare(`PRAGMA table_info(${t})`));
+    const pragmaResults = await db.batch<{ name: string }>(pragmaStmts);
+    for (let i = 0; i < tablesToInspect.length; i++) {
+      const t = tablesToInspect[i];
+      const rows = pragmaResults[i]?.results || [];
+      tableCols.set(t, new Set(rows.map((c) => c.name.toLowerCase())));
+    }
+  }
+
+  const outboxCols = tableCols.get("outbox_receipts");
+  const conflictCols = tableCols.get("conflicts");
+  const fileCols = tableCols.get("file_assets");
+  const asgCols = tableCols.get("assignments");
+  const subCols = tableCols.get("assignment_submissions");
+
+  const hasLegacyOutbox = !!outboxCols && outboxCols.size > 0 && !outboxCols.has("client_uuid");
+  const hasLegacyConflicts = !!conflictCols && conflictCols.size > 0 && !conflictCols.has("server_version");
+  const hasLegacyFileAssets = !!fileCols && fileCols.size > 0 && !fileCols.has("r2_key");
+  const hasLegacyAssignments =
+    !!asgCols &&
+    asgCols.size > 0 &&
+    (asgCols.has("subject_id") ||
+      asgCols.has("created_by") ||
+      !asgCols.has("subject") ||
+      !asgCols.has("teacher_id") ||
+      !asgCols.has("teacher_name"));
+  const hasLegacySubmissions =
+    !!subCols &&
+    subCols.size > 0 &&
+    (subCols.has("assignment_id") ||
+      subCols.has("submission_text") ||
+      !subCols.has("assignment_sync_id") ||
+      !subCols.has("answer_text") ||
+      !subCols.has("class_id"));
+
+  const missingColumns: string[] = [];
+  for (const [table, cols] of Object.entries(REQUIRED_COLUMNS)) {
+    const existing = tableCols.get(table);
+    if (!existing || existing.size === 0) continue;
+    for (const col of cols) {
+      if (!existing.has(col.name.toLowerCase())) {
+        missingColumns.push(`${table}.${col.name}`);
+      }
+    }
+  }
+
+  const missingIndexes = REQUIRED_INDEX_DEFINITIONS.filter((idx) => !existingIndexes.has(idx.name)).map(
+    (idx) => idx.name
+  );
+
+  return {
+    existingTables,
+    existingIndexes,
+    tableCols,
+    missingTables,
+    missingColumns,
+    missingIndexes,
+    hasLegacyOutbox,
+    hasLegacyConflicts,
+    hasLegacyFileAssets,
+    hasLegacyAssignments,
+    hasLegacySubmissions,
+  };
+}
+
+let schemaReady = false;
+let schemaInitPromise: Promise<void> | null = null;
+let lastSchemaAttemptAt = 0;
+let lastSchemaError: string | null = null;
+let cachedHealthMeta: {
+  ready: boolean;
+  missingTables: string[];
+  missingColumns: string[];
+  issue?: string;
+  issueCode?: string;
+  checkedAt: number;
+} | null = null;
+const HEALTH_SCHEMA_CACHE_MS = 60_000;
+const SCHEMA_RETRY_COOLDOWN_MS = 15_000;
+
+async function ensureCoreSchema(db: D1Database, options?: { force?: boolean }): Promise<void> {
+  if (schemaReady && !options?.force) return;
+  if (schemaInitPromise) return schemaInitPromise;
+
+  const nowMs = Date.now();
+  if (!options?.force && lastSchemaAttemptAt > 0 && nowMs - lastSchemaAttemptAt < SCHEMA_RETRY_COOLDOWN_MS) {
+    return;
+  }
+
+  schemaInitPromise = runEnsureCoreSchema(db)
+    .catch((err) => {
+      lastSchemaError = err instanceof Error ? err.message : String(err || "Unknown schema error");
+      console.error("ensureCoreSchema error:", err);
+    })
+    .finally(() => {
+      lastSchemaAttemptAt = Date.now();
+      schemaInitPromise = null;
+    });
+
+  return schemaInitPromise;
+}
+
+async function runEnsureCoreSchema(db: D1Database): Promise<void> {
+  lastSchemaError = null;
+  const initial = await inspectSchemaState(db);
+
+  const needsWork =
+    initial.missingTables.length > 0 ||
+    initial.missingColumns.length > 0 ||
+    initial.missingIndexes.length > 0 ||
+    initial.hasLegacyOutbox ||
+    initial.hasLegacyConflicts ||
+    initial.hasLegacyFileAssets ||
+    initial.hasLegacyAssignments ||
+    initial.hasLegacySubmissions;
+
+  // Fast path: healthy database costs only 2 D1 calls and ZERO writes!
+  if (!needsWork) {
+    schemaReady = true;
+    cachedHealthMeta = {
+      ready: true,
+      missingTables: [],
+      missingColumns: [],
+      checkedAt: Date.now(),
+    };
+    return;
+  }
+
+  // 1. Create only missing tables in a single batch
+  if (initial.missingTables.length > 0) {
+    const createStmts = initial.missingTables
+      .map((t) => CORE_CREATE_TABLE_SQL[t])
+      .filter(Boolean)
+      .map((sql) => db.prepare(sql));
+    if (createStmts.length > 0) {
+      try {
+        await db.batch(createStmts);
+      } catch (batchErr) {
+        console.error("CREATE TABLE batch failed, retrying individually:", batchErr);
+        for (const stmt of createStmts) {
+          try {
+            await stmt.run();
+          } catch (stmtErr) {
+            console.error("Individual CREATE TABLE skipped:", stmtErr);
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Rebuild ONLY genuinely incompatible legacy tables using D1-safe defer_foreign_keys inside 1 batch each
+  if (initial.hasLegacyOutbox) {
+    try {
+      await db.batch([
+        db.prepare(`PRAGMA defer_foreign_keys = ON`),
+        db.prepare(`DROP TABLE IF EXISTS outbox_receipts`),
+        db.prepare(CORE_CREATE_TABLE_SQL.outbox_receipts),
+      ]);
+    } catch (err) {
+      console.error("outbox_receipts upgrade skipped:", err);
+    }
+  }
+
+  if (initial.hasLegacyConflicts) {
+    try {
+      await db.batch([
+        db.prepare(`PRAGMA defer_foreign_keys = ON`),
+        db.prepare(`DROP TABLE IF EXISTS conflicts`),
+        db.prepare(CORE_CREATE_TABLE_SQL.conflicts),
+      ]);
+    } catch (err) {
+      console.error("conflicts upgrade skipped:", err);
+    }
+  }
+
+  if (initial.hasLegacyFileAssets) {
+    try {
+      const fileCols = initial.tableCols.get("file_assets") || new Set<string>();
+      const keyExpr = fileCols.has("object_key") ? `COALESCE(object_key, id)` : `id`;
+      const nameExpr = fileCols.has("file_name")
+        ? `COALESCE(file_name, 'file')`
+        : fileCols.has("original_name")
+          ? `COALESCE(original_name, 'file')`
+          : `'file'`;
+      const catExpr = fileCols.has("entity_type")
+        ? `entity_type`
+        : fileCols.has("category")
+          ? `category`
+          : `NULL`;
+      const uploaderExpr = fileCols.has("uploaded_by") ? `COALESCE(uploaded_by, 'system')` : `'system'`;
+      const contentExpr = fileCols.has("content_base64") ? `content_base64` : `NULL`;
+      await db.batch([
+        db.prepare(`PRAGMA defer_foreign_keys = ON`),
+        db.prepare(`DROP TABLE IF EXISTS file_assets_v2`),
+        db.prepare(CORE_CREATE_TABLE_SQL.file_assets.replace("CREATE TABLE IF NOT EXISTS file_assets", "CREATE TABLE file_assets_v2")),
+        db.prepare(
+          `INSERT OR IGNORE INTO file_assets_v2 (
+             id, school_id, r2_key, file_name, mime_type, size_bytes, uploaded_by, entity_type, entity_id, content_base64, created_at
+           )
+           SELECT
+             id,
+             COALESCE(school_id, 'comfort-academy'),
+             ${keyExpr},
+             ${nameExpr},
+             COALESCE(mime_type, 'application/octet-stream'),
+             COALESCE(size_bytes, 0),
+             ${uploaderExpr},
+             ${catExpr},
+             NULL,
+             ${contentExpr},
+             COALESCE(created_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+           FROM file_assets`
+        ),
+        db.prepare(`DROP TABLE file_assets`),
+        db.prepare(`ALTER TABLE file_assets_v2 RENAME TO file_assets`),
+      ]);
+    } catch (err) {
+      console.error("file_assets upgrade skipped:", err);
+    }
+  }
+
+  if (initial.hasLegacySubmissions) {
+    try {
+      const subCols = initial.tableCols.get("assignment_submissions") || new Set<string>();
       const asgSyncExpr = subCols.has("assignment_sync_id")
         ? `COALESCE(assignment_sync_id, '')`
         : subCols.has("assignment_id")
@@ -602,37 +1010,10 @@ async function upgradeLegacyAssignmentsTablesIfNeeded(db: D1Database): Promise<v
       const maxScoreExpr = subCols.has("max_score") ? `max_score` : `100`;
       const gradeExpr = subCols.has("grade") ? `grade` : `NULL`;
       const versionExpr = subCols.has("version") ? `COALESCE(version, 1)` : `1`;
-
       await db.batch([
         db.prepare(`PRAGMA defer_foreign_keys = ON`),
         db.prepare(`DROP TABLE IF EXISTS assignment_submissions_v2`),
-        db.prepare(
-          `CREATE TABLE assignment_submissions_v2 (
-            id TEXT PRIMARY KEY,
-            school_id TEXT NOT NULL,
-            assignment_sync_id TEXT NOT NULL,
-            class_id INTEGER NOT NULL,
-            student_id INTEGER NOT NULL,
-            student_user_id TEXT,
-            student_name TEXT NOT NULL,
-            answer_text TEXT NOT NULL DEFAULT '',
-            attachments_json TEXT NOT NULL DEFAULT '[]',
-            submitted_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-            device_time TEXT,
-            server_time TEXT,
-            is_late_offline INTEGER NOT NULL DEFAULT 0,
-            score REAL,
-            max_score REAL,
-            grade TEXT,
-            feedback TEXT,
-            graded_by TEXT,
-            graded_at TEXT,
-            version INTEGER NOT NULL DEFAULT 1,
-            updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-            deleted_at TEXT,
-            UNIQUE(school_id, assignment_sync_id, student_id)
-          )`
-        ),
+        db.prepare(CORE_CREATE_TABLE_SQL.assignment_submissions.replace("CREATE TABLE IF NOT EXISTS assignment_submissions", "CREATE TABLE assignment_submissions_v2")),
         db.prepare(
           `INSERT OR IGNORE INTO assignment_submissions_v2 (
              id, school_id, assignment_sync_id, class_id, student_id, student_user_id,
@@ -664,492 +1045,166 @@ async function upgradeLegacyAssignmentsTablesIfNeeded(db: D1Database): Promise<v
         db.prepare(`DROP TABLE assignment_submissions`),
         db.prepare(`ALTER TABLE assignment_submissions_v2 RENAME TO assignment_submissions`),
       ]);
-    }
-  } catch (err) {
-    console.error("assignment_submissions auto-upgrade failed:", err);
-  }
-}
-
-let schemaReady = false;
-let schemaInitPromise: Promise<void> | null = null;
-let lastSchemaAttemptAt = 0;
-let lastSchemaError: string | null = null;
-let cachedHealthMeta: {
-  ready: boolean;
-  missingTables: string[];
-  missingColumns: string[];
-  checkedAt: number;
-} | null = null;
-const HEALTH_SCHEMA_CACHE_MS = 60_000;
-const SCHEMA_RETRY_COOLDOWN_MS = 15_000;
-
-async function ensureCoreSchema(db: D1Database, options?: { force?: boolean }): Promise<void> {
-  if (schemaReady && !options?.force) return;
-  if (schemaInitPromise) return schemaInitPromise;
-
-  const nowMs = Date.now();
-  if (!options?.force && lastSchemaAttemptAt > 0 && nowMs - lastSchemaAttemptAt < SCHEMA_RETRY_COOLDOWN_MS) {
-    return;
-  }
-
-  schemaInitPromise = runEnsureCoreSchema(db)
-    .catch((err) => {
-      lastSchemaError = err instanceof Error ? err.message : String(err || "Unknown schema error");
-      console.error("ensureCoreSchema error:", err);
-    })
-    .finally(() => {
-      lastSchemaAttemptAt = Date.now();
-      schemaInitPromise = null;
-    });
-
-  return schemaInitPromise;
-}
-
-async function runEnsureCoreSchema(db: D1Database): Promise<void> {
-  lastSchemaError = null;
-  const createStatements = [
-    db.prepare(`CREATE TABLE IF NOT EXISTS schools (
-      id TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      motto TEXT NOT NULL DEFAULT '',
-      logo_url TEXT,
-      logo_file_key TEXT,
-      phone TEXT NOT NULL DEFAULT '',
-      email TEXT NOT NULL DEFAULT '',
-      website TEXT,
-      physical_address TEXT NOT NULL DEFAULT '',
-      level TEXT NOT NULL CHECK (level IN ('ECD', 'Primary', 'Secondary', 'Tertiary', 'Combined')),
-      ownership TEXT NOT NULL CHECK (ownership IN ('Government', 'Council', 'Mission', 'Private', 'Other')),
-      status TEXT NOT NULL DEFAULT 'Pending' CHECK (status IN ('Pending', 'Approved', 'Rejected', 'Suspended')),
-      currency_code TEXT NOT NULL DEFAULT 'USD',
-      approved_at TEXT,
-      approved_by TEXT,
-      rejection_reason TEXT,
-      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-      updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-      version INTEGER NOT NULL DEFAULT 1,
-      deleted_at TEXT
-    )`),
-    db.prepare(`CREATE TABLE IF NOT EXISTS school_settings (
-      id TEXT PRIMARY KEY,
-      school_id TEXT NOT NULL UNIQUE,
-      system_mode TEXT NOT NULL DEFAULT 'Combined' CHECK (system_mode IN ('ECD', 'Primary', 'Secondary', 'Tertiary', 'Combined')),
-      theme_color TEXT NOT NULL DEFAULT '#0056b3',
-      currency_code TEXT NOT NULL DEFAULT 'USD',
-      grading_scale_json TEXT NOT NULL DEFAULT '[]',
-      academic_year TEXT NOT NULL DEFAULT '2026',
-      current_term TEXT NOT NULL DEFAULT 'Term 1',
-      calendar_config_json TEXT NOT NULL DEFAULT '{}',
-      public_contact_address TEXT NOT NULL DEFAULT '',
-      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-      updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-      version INTEGER NOT NULL DEFAULT 1,
-      deleted_at TEXT,
-      FOREIGN KEY (school_id) REFERENCES schools(id) ON DELETE CASCADE
-    )`),
-    db.prepare(`CREATE TABLE IF NOT EXISTS users (
-      id TEXT PRIMARY KEY,
-      username TEXT NOT NULL UNIQUE,
-      full_name TEXT NOT NULL,
-      email TEXT,
-      phone TEXT,
-      password_hash TEXT NOT NULL,
-      must_change_password INTEGER NOT NULL DEFAULT 1 CHECK (must_change_password IN (0, 1)),
-      is_platform_owner INTEGER NOT NULL DEFAULT 0 CHECK (is_platform_owner IN (0, 1)),
-      linked_student_ids_json TEXT,
-      assigned_class_ids_json TEXT,
-      mfa_enabled INTEGER NOT NULL DEFAULT 0 CHECK (mfa_enabled IN (0, 1)),
-      mfa_secret_encrypted TEXT,
-      email_verified_at TEXT,
-      phone_verified_at TEXT,
-      status TEXT NOT NULL DEFAULT 'Active' CHECK (status IN ('Active', 'Locked', 'Disabled')),
-      last_login_at TEXT,
-      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-      updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-      version INTEGER NOT NULL DEFAULT 1,
-      deleted_at TEXT
-    )`),
-    db.prepare(`CREATE TABLE IF NOT EXISTS user_school_memberships (
-      id TEXT PRIMARY KEY,
-      school_id TEXT NOT NULL,
-      user_id TEXT NOT NULL,
-      role TEXT NOT NULL CHECK (role IN (
-        'TenantAdmin',
-        'HeadTeacher',
-        'Teacher',
-        'Bursar',
-        'Admissions',
-        'Student',
-        'Parent'
-      )),
-      is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
-      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-      updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-      version INTEGER NOT NULL DEFAULT 1,
-      deleted_at TEXT,
-      UNIQUE (school_id, user_id, role),
-      FOREIGN KEY (school_id) REFERENCES schools(id) ON DELETE CASCADE,
-      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    )`),
-    db.prepare(`CREATE TABLE IF NOT EXISTS user_sessions (
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      active_school_id TEXT,
-      token_hash TEXT NOT NULL UNIQUE,
-      mfa_verified INTEGER NOT NULL DEFAULT 0 CHECK (mfa_verified IN (0, 1)),
-      ip_address TEXT,
-      user_agent TEXT,
-      expires_at TEXT NOT NULL,
-      revoked_at TEXT,
-      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
-      FOREIGN KEY (active_school_id) REFERENCES schools(id) ON DELETE SET NULL
-    )`),
-    db.prepare(`CREATE TABLE IF NOT EXISTS recovery_codes (
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      code_hash TEXT NOT NULL,
-      used_at TEXT,
-      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    )`),
-    db.prepare(`CREATE TABLE IF NOT EXISTS audit_logs (
-      id TEXT PRIMARY KEY,
-      school_id TEXT,
-      actor_id TEXT,
-      actor_name TEXT NOT NULL,
-      action TEXT NOT NULL,
-      entity_type TEXT,
-      entity_id TEXT,
-      details TEXT NOT NULL DEFAULT '',
-      ip_address TEXT,
-      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-      FOREIGN KEY (school_id) REFERENCES schools(id) ON DELETE SET NULL,
-      FOREIGN KEY (actor_id) REFERENCES users(id) ON DELETE SET NULL
-    )`),
-    db.prepare(`CREATE TABLE IF NOT EXISTS assignments (
-      id TEXT PRIMARY KEY,
-      school_id TEXT NOT NULL,
-      class_id INTEGER NOT NULL,
-      subject TEXT NOT NULL,
-      title TEXT NOT NULL,
-      instructions TEXT NOT NULL DEFAULT '',
-      due_date TEXT NOT NULL,
-      max_score REAL NOT NULL DEFAULT 100,
-      teacher_id TEXT NOT NULL,
-      teacher_name TEXT NOT NULL,
-      attachments_json TEXT NOT NULL DEFAULT '[]',
-      version INTEGER NOT NULL DEFAULT 1,
-      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-      updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-      deleted_at TEXT
-    )`),
-    db.prepare(`CREATE TABLE IF NOT EXISTS assignment_submissions (
-      id TEXT PRIMARY KEY,
-      school_id TEXT NOT NULL,
-      assignment_sync_id TEXT NOT NULL,
-      class_id INTEGER NOT NULL,
-      student_id INTEGER NOT NULL,
-      student_user_id TEXT,
-      student_name TEXT NOT NULL,
-      answer_text TEXT NOT NULL DEFAULT '',
-      attachments_json TEXT NOT NULL DEFAULT '[]',
-      submitted_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-      device_time TEXT,
-      server_time TEXT,
-      is_late_offline INTEGER NOT NULL DEFAULT 0,
-      score REAL,
-      max_score REAL,
-      grade TEXT,
-      feedback TEXT,
-      graded_by TEXT,
-      graded_at TEXT,
-      version INTEGER NOT NULL DEFAULT 1,
-      updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-      deleted_at TEXT,
-      UNIQUE(school_id, assignment_sync_id, student_id)
-    )`),
-    db.prepare(`CREATE TABLE IF NOT EXISTS cloud_sync_records (
-      school_id TEXT NOT NULL,
-      table_name TEXT NOT NULL,
-      record_id TEXT NOT NULL,
-      payload TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      deleted_at TEXT,
-      updated_by TEXT,
-      version INTEGER NOT NULL DEFAULT 1,
-      device_time TEXT,
-      server_time TEXT,
-      PRIMARY KEY (school_id, table_name, record_id)
-    )`),
-    db.prepare(`CREATE TABLE IF NOT EXISTS change_log (
-      seq INTEGER PRIMARY KEY AUTOINCREMENT,
-      school_id TEXT NOT NULL,
-      entity TEXT NOT NULL,
-      record_id TEXT NOT NULL,
-      operation TEXT NOT NULL CHECK (operation IN ('upsert', 'delete')),
-      time TEXT NOT NULL,
-      updated_by TEXT
-    )`),
-    db.prepare(`CREATE TABLE IF NOT EXISTS outbox_receipts (
-      client_uuid TEXT PRIMARY KEY,
-      school_id TEXT NOT NULL,
-      user_id TEXT NOT NULL,
-      entity TEXT NOT NULL,
-      record_id TEXT,
-      status TEXT NOT NULL,
-      official_receipt_number TEXT,
-      duplicate_warning TEXT,
-      conflict_id TEXT,
-      processed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-    )`),
-    db.prepare(`CREATE TABLE IF NOT EXISTS conflicts (
-      id TEXT PRIMARY KEY,
-      school_id TEXT NOT NULL,
-      entity TEXT NOT NULL,
-      record_id TEXT NOT NULL,
-      client_uuid TEXT,
-      base_version INTEGER,
-      server_version INTEGER,
-      incoming_payload TEXT NOT NULL,
-      current_payload TEXT NOT NULL,
-      submitted_by TEXT NOT NULL,
-      submitted_by_name TEXT NOT NULL DEFAULT '',
-      status TEXT NOT NULL DEFAULT 'Open' CHECK (status IN ('Open', 'ResolvedIncoming', 'ResolvedCurrent', 'Dismissed')),
-      resolution_note TEXT,
-      resolved_by TEXT,
-      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-      resolved_at TEXT
-    )`),
-    db.prepare(`CREATE TABLE IF NOT EXISTS file_assets (
-      id TEXT PRIMARY KEY,
-      school_id TEXT NOT NULL,
-      r2_key TEXT NOT NULL UNIQUE,
-      file_name TEXT NOT NULL,
-      mime_type TEXT NOT NULL,
-      size_bytes INTEGER NOT NULL DEFAULT 0,
-      uploaded_by TEXT NOT NULL,
-      entity_type TEXT,
-      entity_id TEXT,
-      content_base64 TEXT,
-      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-    )`),
-    db.prepare(`CREATE TABLE IF NOT EXISTS payment_approvals (
-      id TEXT PRIMARY KEY,
-      school_id TEXT NOT NULL,
-      payment_id TEXT NOT NULL,
-      action TEXT NOT NULL CHECK (action IN ('Approve', 'Verify', 'Reject', 'Reverse')),
-      actor_id TEXT NOT NULL,
-      actor_name TEXT NOT NULL,
-      reason TEXT,
-      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-    )`),
-  ];
-
-  try {
-    await db.batch(createStatements);
-  } catch (batchErr) {
-    console.error("CREATE TABLE batch failed, falling back per statement:", batchErr);
-    for (const stmt of createStatements) {
-      try {
-        await stmt.run();
-      } catch (stmtErr) {
-        console.error("Individual CREATE TABLE skipped:", stmtErr);
-      }
+    } catch (err) {
+      console.error("assignment_submissions auto-upgrade skipped:", err);
     }
   }
 
-  // Upgrade incompatible legacy outbox_receipts / conflicts / file_assets layouts safely
-  try {
-    const outboxInfo = await db.prepare(`PRAGMA table_info(outbox_receipts)`).all<{ name: string }>();
-    const outboxCols = new Set((outboxInfo.results || []).map((c) => c.name.toLowerCase()));
-    if (outboxCols.size > 0 && !outboxCols.has("client_uuid")) {
-      await db.batch([
-        db.prepare(`DROP TABLE IF EXISTS outbox_receipts`),
-        db.prepare(
-          `CREATE TABLE outbox_receipts (
-            client_uuid TEXT PRIMARY KEY,
-            school_id TEXT NOT NULL,
-            user_id TEXT NOT NULL,
-            entity TEXT NOT NULL,
-            record_id TEXT,
-            status TEXT NOT NULL,
-            official_receipt_number TEXT,
-            duplicate_warning TEXT,
-            conflict_id TEXT,
-            processed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-          )`
-        ),
-      ]);
-    }
-    const conflictInfo = await db.prepare(`PRAGMA table_info(conflicts)`).all<{ name: string }>();
-    const conflictCols = new Set((conflictInfo.results || []).map((c) => c.name.toLowerCase()));
-    if (conflictCols.size > 0 && !conflictCols.has("server_version")) {
-      await db.batch([
-        db.prepare(`DROP TABLE IF EXISTS conflicts`),
-        db.prepare(
-          `CREATE TABLE conflicts (
-            id TEXT PRIMARY KEY,
-            school_id TEXT NOT NULL,
-            entity TEXT NOT NULL,
-            record_id TEXT NOT NULL,
-            client_uuid TEXT,
-            base_version INTEGER,
-            server_version INTEGER,
-            incoming_payload TEXT NOT NULL,
-            current_payload TEXT NOT NULL,
-            submitted_by TEXT NOT NULL,
-            submitted_by_name TEXT NOT NULL DEFAULT '',
-            status TEXT NOT NULL DEFAULT 'Open' CHECK (status IN ('Open', 'ResolvedIncoming', 'ResolvedCurrent', 'Dismissed')),
-            resolution_note TEXT,
-            resolved_by TEXT,
-            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-            resolved_at TEXT
-          )`
-        ),
-      ]);
-    }
-    const fileInfo = await db.prepare(`PRAGMA table_info(file_assets)`).all<{ name: string }>();
-    const fileCols = new Set((fileInfo.results || []).map((c) => c.name.toLowerCase()));
-    if (fileCols.size > 0 && !fileCols.has("r2_key")) {
-      const keyExpr = fileCols.has("object_key") ? `COALESCE(object_key, id)` : `id`;
-      const nameExpr = fileCols.has("file_name")
-        ? `COALESCE(file_name, 'file')`
-        : fileCols.has("original_name")
-          ? `COALESCE(original_name, 'file')`
-          : `'file'`;
-      const catExpr = fileCols.has("entity_type")
-        ? `entity_type`
-        : fileCols.has("category")
-          ? `category`
-          : `NULL`;
-      const uploaderExpr = fileCols.has("uploaded_by") ? `COALESCE(uploaded_by, 'system')` : `'system'`;
-      const contentExpr = fileCols.has("content_base64") ? `content_base64` : `NULL`;
-
+  if (initial.hasLegacyAssignments) {
+    try {
+      const asgCols = initial.tableCols.get("assignments") || new Set<string>();
+      const subjectExpr = asgCols.has("subject")
+        ? `COALESCE(subject, 'General')`
+        : asgCols.has("subject_id")
+          ? `COALESCE(subject_id, 'General')`
+          : `'General'`;
+      const teacherIdExpr = asgCols.has("teacher_id")
+        ? `COALESCE(teacher_id, 'teacher')`
+        : asgCols.has("created_by")
+          ? `COALESCE(created_by, 'teacher')`
+          : `'teacher'`;
+      const teacherNameExpr = asgCols.has("teacher_name")
+        ? `COALESCE(teacher_name, 'Teacher')`
+        : asgCols.has("created_by")
+          ? `COALESCE(created_by, 'Teacher')`
+          : `'Teacher'`;
+      const attExpr = asgCols.has("attachments_json") ? `COALESCE(attachments_json, '[]')` : `'[]'`;
+      const versionExpr = asgCols.has("version") ? `COALESCE(version, 1)` : `1`;
       await db.batch([
         db.prepare(`PRAGMA defer_foreign_keys = ON`),
-        db.prepare(`DROP TABLE IF EXISTS file_assets_v2`),
+        db.prepare(`DROP TABLE IF EXISTS assignments_v2`),
+        db.prepare(CORE_CREATE_TABLE_SQL.assignments.replace("CREATE TABLE IF NOT EXISTS assignments", "CREATE TABLE assignments_v2")),
         db.prepare(
-          `CREATE TABLE file_assets_v2 (
-            id TEXT PRIMARY KEY,
-            school_id TEXT NOT NULL,
-            r2_key TEXT NOT NULL UNIQUE,
-            file_name TEXT NOT NULL,
-            mime_type TEXT NOT NULL,
-            size_bytes INTEGER NOT NULL DEFAULT 0,
-            uploaded_by TEXT NOT NULL,
-            entity_type TEXT,
-            entity_id TEXT,
-            content_base64 TEXT,
-            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-          )`
-        ),
-        db.prepare(
-          `INSERT OR IGNORE INTO file_assets_v2 (
-             id, school_id, r2_key, file_name, mime_type, size_bytes, uploaded_by, entity_type, entity_id, content_base64, created_at
+          `INSERT OR IGNORE INTO assignments_v2 (
+             id, school_id, class_id, subject, title, instructions, due_date,
+             max_score, teacher_id, teacher_name, attachments_json, version, created_at, updated_at, deleted_at
            )
            SELECT
-             id,
+             COALESCE(id, lower(hex(randomblob(16)))),
              COALESCE(school_id, 'comfort-academy'),
-             ${keyExpr},
-             ${nameExpr},
-             COALESCE(mime_type, 'application/octet-stream'),
-             COALESCE(size_bytes, 0),
-             ${uploaderExpr},
-             ${catExpr},
-             NULL,
-             ${contentExpr},
-             COALESCE(created_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-           FROM file_assets`
+             COALESCE(CAST(class_id AS INTEGER), 0),
+             ${subjectExpr},
+             COALESCE(title, 'Assignment'),
+             COALESCE(instructions, ''),
+             COALESCE(due_date, ''),
+             COALESCE(max_score, 100),
+             ${teacherIdExpr},
+             ${teacherNameExpr},
+             ${attExpr},
+             ${versionExpr},
+             COALESCE(created_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+             COALESCE(updated_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+             deleted_at
+           FROM assignments`
         ),
-        db.prepare(`DROP TABLE file_assets`),
-        db.prepare(`ALTER TABLE file_assets_v2 RENAME TO file_assets`),
+        db.prepare(`DROP TABLE assignments`),
+        db.prepare(`ALTER TABLE assignments_v2 RENAME TO assignments`),
       ]);
+    } catch (err) {
+      console.error("assignments auto-upgrade skipped:", err);
     }
-  } catch (upgradeErr) {
-    console.error("Online-first table upgrade check skipped:", upgradeErr);
   }
 
-  // Upgrade legacy assignments / assignment_submissions from 0001/0002_reset cleanly
-  await upgradeLegacyAssignmentsTablesIfNeeded(db);
+  // 3. Add ONLY missing additive columns (skip tables that were just rebuilt cleanly)
+  const rebuiltTables = new Set<string>();
+  if (initial.hasLegacyOutbox) rebuiltTables.add("outbox_receipts");
+  if (initial.hasLegacyConflicts) rebuiltTables.add("conflicts");
+  if (initial.hasLegacyFileAssets) rebuiltTables.add("file_assets");
+  if (initial.hasLegacyAssignments) rebuiltTables.add("assignments");
+  if (initial.hasLegacySubmissions) rebuiltTables.add("assignment_submissions");
 
-  // Add any missing additive columns non-destructively
   const alterStatements: D1PreparedStatement[] = [];
   for (const [table, cols] of Object.entries(REQUIRED_COLUMNS)) {
+    if (rebuiltTables.has(table)) continue;
+    const existing = initial.tableCols.get(table);
+    if (!existing || existing.size === 0) continue;
+    for (const col of cols) {
+      if (!existing.has(col.name.toLowerCase())) {
+        alterStatements.push(db.prepare(`ALTER TABLE ${table} ADD COLUMN ${col.name} ${col.ddl}`));
+      }
+    }
+  }
+  if (alterStatements.length > 0) {
     try {
-      const info = await db.prepare(`PRAGMA table_info(${table})`).all<{ name: string }>();
-      const existing = new Set((info.results || []).map((c) => c.name.toLowerCase()));
-      if (existing.size === 0) continue;
-      for (const col of cols) {
-        if (!existing.has(col.name.toLowerCase())) {
-          alterStatements.push(db.prepare(`ALTER TABLE ${table} ADD COLUMN ${col.name} ${col.ddl}`));
+      await db.batch(alterStatements);
+    } catch (batchErr) {
+      console.error("ALTER TABLE batch failed, retrying individually:", batchErr);
+      for (const stmt of alterStatements) {
+        try {
+          await stmt.run();
+        } catch (alterErr) {
+          if (!isDuplicateColumnError(alterErr)) {
+            console.error("Schema column upgrade skipped:", alterErr);
+          }
         }
       }
-    } catch (infoErr) {
-      console.error(`Column check skipped for ${table}:`, infoErr);
     }
   }
 
-  for (const stmt of alterStatements) {
+  // 4. Create only missing indexes in a single batch
+  const idxStmts = REQUIRED_INDEX_DEFINITIONS.filter(
+    (idx) => !initial.existingIndexes.has(idx.name)
+  ).map((idx) => db.prepare(idx.sql));
+  if (idxStmts.length > 0) {
     try {
-      await stmt.run();
-    } catch (alterErr) {
-      if (!isDuplicateColumnError(alterErr)) {
-        console.error("Schema column upgrade skipped:", alterErr);
+      await db.batch(idxStmts);
+    } catch (batchErr) {
+      console.error("CREATE INDEX batch failed, retrying individually:", batchErr);
+      for (const stmt of idxStmts) {
+        try {
+          await stmt.run();
+        } catch (idxErr) {
+          console.error("Index check skipped:", idxErr);
+        }
       }
     }
   }
 
-  // Ensure indexes idempotently without aborting on legacy quirks
-  const indexSqlList = [
-    `CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_auto ON users(username) WHERE username IS NOT NULL`,
-    `CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_token_hash_auto ON user_sessions(token_hash) WHERE token_hash IS NOT NULL`,
-    `CREATE INDEX IF NOT EXISTS idx_assignments_school_class_updated ON assignments(school_id, class_id, updated_at)`,
-    `CREATE INDEX IF NOT EXISTS idx_assignments_school_updated ON assignments(school_id, updated_at)`,
-    `CREATE INDEX IF NOT EXISTS idx_submissions_school_class_updated ON assignment_submissions(school_id, class_id, updated_at)`,
-    `CREATE INDEX IF NOT EXISTS idx_submissions_assignment_student ON assignment_submissions(assignment_sync_id, student_id)`,
-    `CREATE INDEX IF NOT EXISTS idx_submissions_student_updated ON assignment_submissions(school_id, student_id, updated_at)`,
-    `CREATE INDEX IF NOT EXISTS idx_cloud_sync_delta ON cloud_sync_records(school_id, updated_at)`,
-    `CREATE INDEX IF NOT EXISTS idx_cloud_sync_table ON cloud_sync_records(school_id, table_name, updated_at)`,
-    `CREATE INDEX IF NOT EXISTS idx_change_log_school_seq ON change_log(school_id, seq)`,
-    `CREATE INDEX IF NOT EXISTS idx_outbox_receipts_user ON outbox_receipts(user_id, processed_at)`,
-    `CREATE INDEX IF NOT EXISTS idx_conflicts_school_status ON conflicts(school_id, status, created_at)`,
-    `CREATE INDEX IF NOT EXISTS idx_file_assets_school ON file_assets(school_id, created_at)`,
-    `CREATE INDEX IF NOT EXISTS idx_payment_approvals_payment ON payment_approvals(school_id, payment_id, created_at)`,
-    `CREATE INDEX IF NOT EXISTS idx_audit_logs_school_time ON audit_logs(school_id, created_at DESC)`,
-    `CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action, created_at DESC)`,
-  ];
-  for (const idxSql of indexSqlList) {
-    try {
-      await db.prepare(idxSql).run();
-    } catch (idxErr) {
-      console.error("Index check skipped:", idxSql, idxErr);
-    }
-  }
+  // 5. Final 2-call verification
+  const after = await inspectSchemaState(db);
+  schemaReady =
+    after.missingTables.length === 0 &&
+    after.missingColumns.length === 0 &&
+    !after.hasLegacyOutbox &&
+    !after.hasLegacyConflicts &&
+    !after.hasLegacyFileAssets &&
+    !after.hasLegacyAssignments &&
+    !after.hasLegacySubmissions;
 
-  let missingTables: string[] = [];
-  let remainingMissing: string[] = [];
-  try {
-    const { results } = await db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all<{ name: string }>();
-    const existingTables = new Set((results || []).map((t) => t.name));
-    missingTables = CORE_AUTH_TABLES.filter((t) => !existingTables.has(t));
-    remainingMissing = await getMissingColumns(db);
-  } catch (verifyErr) {
-    console.error("Schema verification query failed:", verifyErr);
-    lastSchemaError = verifyErr instanceof Error ? verifyErr.message : String(verifyErr || "Verification failed");
-  }
-
-  schemaReady = missingTables.length === 0 && remainingMissing.length === 0 && !lastSchemaError;
   cachedHealthMeta = {
     ready: schemaReady,
-    missingTables,
-    missingColumns: remainingMissing,
+    missingTables: after.missingTables,
+    missingColumns: after.missingColumns,
     checkedAt: Date.now(),
   };
 }
 
 function classifyServerError(err: unknown): { status: number; error: string; code: string } {
   const msg = err instanceof Error ? err.message : String(err || "");
+
+  if (/Too many API requests|too many subrequests|single Worker invocation/i.test(msg)) {
+    return {
+      status: 503,
+      code: "DB_SUBREQUEST_LIMIT",
+      error: "Sync request was too large for a single Worker call. The app will automatically retry in smaller batches.",
+    };
+  }
+
+  if (/Too many SQL variables/i.test(msg)) {
+    return {
+      status: 500,
+      code: "DB_TOO_MANY_VARS",
+      error: "A database query exceeded the safe parameter limit. Please retry with a smaller batch.",
+    };
+  }
+
+  if (/row too large|statement too long|SQLITE_TOOBIG|body too large/i.test(msg)) {
+    return {
+      status: 413,
+      code: "DB_PAYLOAD_TOO_LARGE",
+      error: "Record or attachment is too large for Cloudflare D1 (keep files under 750 KB).",
+    };
+  }
 
   if (/no such table:\s*([a-zA-Z0-9_]+)/i.test(msg)) {
     schemaReady = false;
@@ -1208,11 +1263,27 @@ function classifyServerError(err: unknown): { status: number; error: string; cod
     };
   }
 
-  if (/SQLITE_BUSY|database is locked|temporarily overloaded/i.test(msg)) {
+  if (/SQLITE_BUSY|database is locked|temporarily overloaded|D1 DB is overloaded/i.test(msg)) {
     return {
       status: 503,
       code: "DB_BUSY",
       error: "Cloudflare D1 is briefly busy with another write. Please retry in a moment.",
+    };
+  }
+
+  if (/SQLITE_READONLY|read-?only/i.test(msg)) {
+    return {
+      status: 503,
+      code: "DB_READONLY",
+      error: "Cloudflare D1 is currently read-only. Check your Cloudflare D1 status and bindings.",
+    };
+  }
+
+  if (/SQLITE_CORRUPT|malformed/i.test(msg)) {
+    return {
+      status: 503,
+      code: "DB_CORRUPT",
+      error: "Cloudflare D1 reported a database integrity error. Check your Cloudflare D1 console.",
     };
   }
 
@@ -1232,13 +1303,29 @@ function classifyServerError(err: unknown): { status: number; error: string; cod
     };
   }
 
+  if (/SQLITE_CONSTRAINT/i.test(msg)) {
+    return {
+      status: 409,
+      code: "DB_CONSTRAINT",
+      error: "The database rejected this save due to a conflicting record constraint.",
+    };
+  }
+
+  if (/SQLITE_ERROR/i.test(msg)) {
+    return {
+      status: 503,
+      code: "DB_SQL_ERROR",
+      error: "Cloudflare D1 could not run a database query. Run migrations/0009_repair_and_sync_schema.sql and redeploy.",
+    };
+  }
+
   if (/D1_ERROR|SQLITE/i.test(msg)) {
-    schemaReady = false;
-    cachedHealthMeta = null;
+    const codeMatch = msg.match(/\b(SQLITE_[A-Z_]+|D1_[A-Z_]+)\b/);
+    const safeTag = codeMatch ? ` (${codeMatch[1]})` : "";
     return {
       status: 503,
       code: "DB_ERROR",
-      error: "Database temporarily unavailable. Please verify your D1 schema and try again.",
+      error: `Cloudflare D1 returned a temporary error${safeTag}. Please retry in a moment.`,
     };
   }
 
@@ -2394,33 +2481,40 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         );
       }
 
-      // Ensure core multi-school auth tables exist if D1 was not yet initialized
-      await ensureCoreSchema(env.DB);
-
       // -------------------------------------------------------------
-      // HEALTH CHECK
+      // HEALTH CHECK (fast path: verifies D1 directly before heavy routes)
       // -------------------------------------------------------------
       if (url.pathname === "/api/health" && request.method === "GET") {
         const row = await env.DB.prepare("SELECT 1 AS ok").first();
+        await ensureCoreSchema(env.DB);
         const nowMs = Date.now();
         if (!cachedHealthMeta || !schemaReady || nowMs - cachedHealthMeta.checkedAt > HEALTH_SCHEMA_CACHE_MS) {
           let missingTables: string[] = [];
           let missingColumns: string[] = [];
+          let issue: string | undefined;
+          let issueCode: string | undefined;
           try {
-            const { results } = await env.DB.prepare(
-              `SELECT name FROM sqlite_master WHERE type = 'table'`
-            ).all<{ name: string }>();
-            const existing = new Set((results || []).map((t) => t.name));
-            missingTables = CORE_AUTH_TABLES.filter((t) => !existing.has(t));
-            missingColumns = await getMissingColumns(env.DB);
+            const inspected = await inspectSchemaState(env.DB);
+            missingTables = inspected.missingTables;
+            missingColumns = inspected.missingColumns;
+            if (lastSchemaError) {
+              const classified = classifyServerError(new Error(lastSchemaError));
+              issue = classified.error;
+              issueCode = classified.code;
+            }
           } catch (healthErr) {
             console.error("Health schema inspection error:", healthErr);
+            const classified = classifyServerError(healthErr);
+            issue = classified.error;
+            issueCode = classified.code;
           }
-          const ready = missingTables.length === 0 && missingColumns.length === 0;
+          const ready = missingTables.length === 0 && missingColumns.length === 0 && !issueCode;
           cachedHealthMeta = {
             ready,
             missingTables,
             missingColumns,
+            issue,
+            issueCode,
             checkedAt: nowMs,
           };
         }
@@ -2431,8 +2525,13 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           schemaReady: cachedHealthMeta.ready,
           missingTables: cachedHealthMeta.missingTables,
           missingColumns: cachedHealthMeta.missingColumns,
+          issue: cachedHealthMeta.issue,
+          issueCode: cachedHealthMeta.issueCode,
         });
       }
+
+      // Ensure core multi-school auth tables exist (2 D1 calls on healthy DB, single-flight)
+      await ensureCoreSchema(env.DB);
 
       // -------------------------------------------------------------
       // REGISTER SCHOOL (+ initial TenantAdmin or bootstrap SuperAdmin)
@@ -5568,7 +5667,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         }
 
         if (stmts.length > 0) {
-          await env.DB.batch(stmts);
+          await executeBatchChunked(env.DB, stmts, 40);
         }
 
         return noStoreJson({
@@ -6072,24 +6171,106 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           data: Record<string, unknown> | null;
         }> = [];
 
-        for (const entry of latestByKey.values()) {
+        // Batch-load all referenced records in <=4 D1 calls (eliminates N+1 subrequest storm)
+        const entries = Array.from(latestByKey.values());
+        const asgIds = Array.from(new Set(entries.filter((e) => e.entity === "assignments").map((e) => e.record_id)));
+        const subIds = Array.from(new Set(entries.filter((e) => e.entity === "assignmentSubmissions").map((e) => e.record_id)));
+        const schoolIds = Array.from(new Set(entries.filter((e) => e.entity === "school").map((e) => e.record_id)));
+        const csrEntries = entries.filter(
+          (e) => e.entity !== "assignments" && e.entity !== "assignmentSubmissions" && e.entity !== "school"
+        );
+        const csrIds = Array.from(new Set(csrEntries.map((e) => e.record_id)));
+
+        const asgMap = new Map<string, Record<string, unknown>>();
+        for (let i = 0; i < asgIds.length; i += 80) {
+          const chunk = asgIds.slice(i, i + 80);
+          const { results } = await env.DB.prepare(
+            `SELECT id, school_id, class_id, subject, title, instructions, due_date,
+                    max_score, teacher_id, teacher_name, attachments_json, version,
+                    created_at, updated_at, deleted_at
+             FROM assignments
+             WHERE LOWER(school_id) = LOWER(?) AND id IN (${chunk.map(() => "?").join(",")})`
+          )
+            .bind(schoolId, ...chunk)
+            .all<Record<string, unknown>>();
+          for (const r of results || []) asgMap.set(String(r.id), r);
+        }
+
+        const subMap = new Map<string, Record<string, unknown>>();
+        for (let i = 0; i < subIds.length; i += 80) {
+          const chunk = subIds.slice(i, i + 80);
+          const { results } = await env.DB.prepare(
+            `SELECT id, school_id, assignment_sync_id, class_id, student_id, student_user_id,
+                    student_name, answer_text, attachments_json, submitted_at,
+                    device_time, server_time, is_late_offline, version,
+                    score, max_score, grade, feedback, graded_by, graded_at, updated_at, deleted_at
+             FROM assignment_submissions
+             WHERE LOWER(school_id) = LOWER(?) AND id IN (${chunk.map(() => "?").join(",")})`
+          )
+            .bind(schoolId, ...chunk)
+            .all<Record<string, unknown>>();
+          for (const r of results || []) subMap.set(String(r.id), r);
+        }
+
+        const schoolMap = new Map<string, Record<string, unknown>>();
+        for (let i = 0; i < schoolIds.length; i += 80) {
+          const chunk = schoolIds.slice(i, i + 80);
+          const { results } = await env.DB.prepare(
+            `SELECT * FROM schools WHERE id IN (${chunk.map(() => "?").join(",")})`
+          )
+            .bind(...chunk)
+            .all<Record<string, unknown>>();
+          for (const r of results || []) schoolMap.set(String(r.id), r);
+        }
+
+        const csrMap = new Map<
+          string,
+          {
+            payload: string;
+            version: number | null;
+            updated_at: string;
+            deleted_at: string | null;
+            updated_by: string | null;
+          }
+        >();
+        for (let i = 0; i < csrIds.length; i += 80) {
+          const chunk = csrIds.slice(i, i + 80);
+          const { results } = await env.DB.prepare(
+            `SELECT table_name, record_id, payload, version, updated_at, deleted_at, updated_by
+             FROM cloud_sync_records
+             WHERE LOWER(school_id) = LOWER(?) AND record_id IN (${chunk.map(() => "?").join(",")})`
+          )
+            .bind(schoolId, ...chunk)
+            .all<{
+              table_name: string;
+              record_id: string;
+              payload: string;
+              version: number | null;
+              updated_at: string;
+              deleted_at: string | null;
+              updated_by: string | null;
+            }>();
+          for (const r of results || []) {
+            csrMap.set(`${r.table_name}:${r.record_id}`, r);
+          }
+        }
+
+        let cachedStudentParentClassIds: Set<number> | null = null;
+        for (const entry of entries) {
           if (entry.entity === "assignments") {
-            const asg = await env.DB.prepare(
-              `SELECT id, school_id, class_id, subject, title, instructions, due_date,
-                      max_score, teacher_id, teacher_name, attachments_json, version,
-                      created_at, updated_at, deleted_at
-               FROM assignments WHERE id = ? AND LOWER(school_id) = LOWER(?) LIMIT 1`
-            )
-              .bind(entry.record_id, schoolId)
-              .first<Record<string, unknown>>();
+            const asg = asgMap.get(entry.record_id);
             if (!asg) continue;
             if (!asg.deleted_at) {
               if (session.role === "Bursar" || session.role === "Admissions") continue;
               if (session.role === "Teacher" && rlsCtx.teacherClassIds && !rlsCtx.teacherClassIds.has(Number(asg.class_id))) continue;
-              if ((session.role === "Student" || session.role === "Parent")) {
-                const idt = session.role === "Student" ? rlsCtx.studentIdentity : rlsCtx.parentIdentity;
-                const cids = idt ? await resolveEnrolledClassIds(schoolId, idt.studentIds, idt.recordIds) : new Set<number>();
-                if (!cids.has(Number(asg.class_id))) continue;
+              if (session.role === "Student" || session.role === "Parent") {
+                if (!cachedStudentParentClassIds) {
+                  const idt = session.role === "Student" ? rlsCtx.studentIdentity : rlsCtx.parentIdentity;
+                  cachedStudentParentClassIds = idt
+                    ? await resolveEnrolledClassIds(schoolId, idt.studentIds, idt.recordIds)
+                    : new Set<number>();
+                }
+                if (!cachedStudentParentClassIds.has(Number(asg.class_id))) continue;
               }
             }
             changes.push({
@@ -6122,15 +6303,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           }
 
           if (entry.entity === "assignmentSubmissions") {
-            const sub = await env.DB.prepare(
-              `SELECT id, school_id, assignment_sync_id, class_id, student_id, student_user_id,
-                      student_name, answer_text, attachments_json, submitted_at,
-                      device_time, server_time, is_late_offline, version,
-                      score, max_score, grade, feedback, graded_by, graded_at, updated_at, deleted_at
-               FROM assignment_submissions WHERE id = ? AND LOWER(school_id) = LOWER(?) LIMIT 1`
-            )
-              .bind(entry.record_id, schoolId)
-              .first<Record<string, unknown>>();
+            const sub = subMap.get(entry.record_id);
             if (!sub) continue;
             if (!sub.deleted_at) {
               if (session.role === "Bursar" || session.role === "Admissions") continue;
@@ -6182,9 +6355,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           }
 
           if (entry.entity === "school") {
-            const sRow = await env.DB.prepare(`SELECT * FROM schools WHERE id = ? LIMIT 1`)
-              .bind(entry.record_id)
-              .first<Record<string, unknown>>();
+            const sRow = schoolMap.get(entry.record_id);
             if (sRow) {
               changes.push({
                 seq: Number(entry.seq),
@@ -6202,20 +6373,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           }
 
           // Standard cloud_sync_records entity
-          const csr = await env.DB.prepare(
-            `SELECT payload, version, updated_at, deleted_at, updated_by
-             FROM cloud_sync_records
-             WHERE LOWER(school_id) = LOWER(?) AND table_name = ? AND record_id = ? LIMIT 1`
-          )
-            .bind(schoolId, entry.entity, entry.record_id)
-            .first<{
-              payload: string;
-              version: number | null;
-              updated_at: string;
-              deleted_at: string | null;
-              updated_by: string | null;
-            }>();
-
+          const csr = csrMap.get(`${entry.entity}:${entry.record_id}`);
           let data: Record<string, unknown> | null = null;
           if (csr?.payload) {
             try {
@@ -6378,6 +6536,85 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
 
         const serverTime = nowIso();
 
+        // Pre-fetch all outbox receipts & existing cloud_sync_records in batched queries to avoid D1 subrequest storms
+        const allUuids = Array.from(new Set(sortedItems.map((it) => String(it.uuid || "").trim()).filter(Boolean)));
+        const receiptMap = new Map<
+          string,
+          {
+            client_uuid: string;
+            entity: string;
+            record_id: string;
+            status: string;
+            official_receipt_number: string | null;
+            duplicate_warning: string | null;
+            conflict_id: string | null;
+          }
+        >();
+        for (let i = 0; i < allUuids.length; i += 80) {
+          const chunk = allUuids.slice(i, i + 80);
+          const { results: receiptRows } = await env.DB.prepare(
+            `SELECT client_uuid, entity, record_id, status, official_receipt_number, duplicate_warning, conflict_id
+             FROM outbox_receipts
+             WHERE client_uuid IN (${chunk.map(() => "?").join(",")})`
+          )
+            .bind(...chunk)
+            .all<{
+              client_uuid: string;
+              entity: string;
+              record_id: string;
+              status: string;
+              official_receipt_number: string | null;
+              duplicate_warning: string | null;
+              conflict_id: string | null;
+            }>();
+          for (const rr of receiptRows || []) receiptMap.set(rr.client_uuid, rr);
+        }
+
+        const stdRecordIds = Array.from(
+          new Set(
+            sortedItems
+              .filter((it) => {
+                const ent = String(it.entity || it.table || "").trim();
+                return ent && ent !== "assignments" && ent !== "assignmentSubmissions";
+              })
+              .map((it) => String(it.recordId || "").trim())
+              .filter(Boolean)
+          )
+        );
+        const existingCsrMap = new Map<
+          string,
+          {
+            payload: string;
+            version: number | null;
+            deleted_at: string | null;
+            updated_by: string | null;
+            updated_at: string;
+          }
+        >();
+        for (let i = 0; i < stdRecordIds.length; i += 80) {
+          const chunk = stdRecordIds.slice(i, i + 80);
+          const { results: csrRows } = await env.DB.prepare(
+            `SELECT table_name, record_id, payload, version, deleted_at, updated_by, updated_at
+             FROM cloud_sync_records
+             WHERE LOWER(school_id) = LOWER(?) AND record_id IN (${chunk.map(() => "?").join(",")})`
+          )
+            .bind(schoolId, ...chunk)
+            .all<{
+              table_name: string;
+              record_id: string;
+              payload: string;
+              version: number | null;
+              deleted_at: string | null;
+              updated_by: string | null;
+              updated_at: string;
+            }>();
+          for (const cr of csrRows || []) {
+            existingCsrMap.set(`${cr.table_name}:${cr.record_id}`, cr);
+          }
+        }
+
+        const pendingStdWriteStmts: D1PreparedStatement[] = [];
+
         for (const item of sortedItems) {
           const uuid = String(item.uuid || "").trim();
           const entity = String(item.entity || item.table || "").trim();
@@ -6402,21 +6639,8 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
             continue;
           }
 
-          // 1. UUID Idempotency check
-          const existingReceipt = await env.DB.prepare(
-            `SELECT client_uuid, entity, record_id, status, official_receipt_number, duplicate_warning, conflict_id
-             FROM outbox_receipts WHERE client_uuid = ? LIMIT 1`
-          )
-            .bind(uuid)
-            .first<{
-              client_uuid: string;
-              entity: string;
-              record_id: string;
-              status: string;
-              official_receipt_number: string | null;
-              duplicate_warning: string | null;
-              conflict_id: string | null;
-            }>();
+          // 1. UUID Idempotency check (from pre-fetched map)
+          const existingReceipt = receiptMap.get(uuid);
 
           if (existingReceipt) {
             results.push({
@@ -6680,20 +6904,8 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
             continue;
           }
 
-          // 4. Standard cloud_sync_records with conflict detection & append-only payment rules
-          const existingRow = await env.DB.prepare(
-            `SELECT payload, version, deleted_at, updated_by, updated_at
-             FROM cloud_sync_records
-             WHERE LOWER(school_id) = LOWER(?) AND table_name = ? AND record_id = ? LIMIT 1`
-          )
-            .bind(schoolId, entity, recordId)
-            .first<{
-              payload: string;
-              version: number | null;
-              deleted_at: string | null;
-              updated_by: string | null;
-              updated_at: string;
-            }>();
+          // 4. Standard cloud_sync_records with conflict detection & append-only payment rules (from pre-fetched map)
+          const existingRow = existingCsrMap.get(`${entity}:${recordId}`) || null;
 
           const currentVersion = Number(existingRow?.version || 1);
           const baseVersion = item.baseVersion !== undefined ? Number(item.baseVersion) : undefined;
@@ -6853,7 +7065,23 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
             );
           }
 
-          await env.DB.batch(batchStmts);
+          pendingStdWriteStmts.push(...batchStmts);
+          receiptMap.set(uuid, {
+            client_uuid: uuid,
+            entity,
+            record_id: recordId,
+            status: "Synced",
+            official_receipt_number: officialReceiptNumber || null,
+            duplicate_warning: duplicateWarning || null,
+            conflict_id: null,
+          });
+          existingCsrMap.set(`${entity}:${recordId}`, {
+            payload: payloadJson,
+            version: nextVersion,
+            deleted_at: deletedAt,
+            updated_by: session.user_id,
+            updated_at: serverTime,
+          });
           results.push({
             uuid,
             entity,
@@ -6863,6 +7091,10 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
             officialReceiptNumber,
             duplicateWarning,
           });
+        }
+
+        if (pendingStdWriteStmts.length > 0) {
+          await executeBatchChunked(env.DB, pendingStdWriteStmts, 40);
         }
 
         return noStoreJson({ ok: true, serverTime, schoolId, results });

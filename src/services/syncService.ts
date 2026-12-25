@@ -559,12 +559,13 @@ export async function syncPendingQueue(options?: { skipHealthCheck?: boolean }):
         }
       }
 
-      // Send in chunks of up to 100 wire items
-      for (let i = 0; i < wireItems.length; i += 100) {
-        const chunk = wireItems.slice(i, i + 100);
+      // Send in compact chunks (15 wire items) with adaptive split-retry so Cloudflare D1 limits are never hit
+      const sendOutboxChunk = async (chunk: OutboxWireItem[]): Promise<void> => {
+        if (chunk.length === 0) return;
         const res = await apiFetch<{
           ok: boolean;
           serverTime: string;
+          code?: string;
           results: Array<{
             uuid: string;
             entity: string;
@@ -584,26 +585,22 @@ export async function syncPendingQueue(options?: { skipHealthCheck?: boolean }):
 
         if (res.offline) {
           const conn = getEffectiveConnectionState();
-          return {
-            synced,
-            failed,
-            offline: conn === 'offline' || !!res.noBackend,
-            noServer: conn === 'no-server',
-            noBackend: !!res.noBackend,
-            lastError: null,
-          };
+          throw { __offline: true, noBackend: !!res.noBackend, conn };
         }
         if (res.authFailure) {
-          emit({
-            state: 'online',
-            source: 'local',
-            authRequired: true,
-            lastError: res.error || 'Authentication failed during sync.',
-          });
-          return { synced, failed, offline: false, authRequired: true, lastError: res.error || null };
+          throw { __auth: true, error: res.error || 'Authentication failed during sync.' };
         }
         if (!res.ok || !res.data?.results) {
           const err = res.error || `Sync failed (${res.status})`;
+          const shouldSplit =
+            chunk.length > 1 &&
+            (res.status === 503 || res.status === 413 || /batch|subrequest|too large|Worker invocation/i.test(err));
+          if (shouldSplit) {
+            const mid = Math.ceil(chunk.length / 2);
+            await sendOutboxChunk(chunk.slice(0, mid));
+            await sendOutboxChunk(chunk.slice(mid));
+            return;
+          }
           if (!firstError) firstError = err;
           for (const w of chunk) {
             const q = wireToQueueMap.get(w.uuid);
@@ -616,7 +613,7 @@ export async function syncPendingQueue(options?: { skipHealthCheck?: boolean }):
             }
           }
           failed += chunk.length;
-          continue;
+          return;
         }
 
         // Apply per-item results back to outbox & local Dexie caches
@@ -696,6 +693,35 @@ export async function syncPendingQueue(options?: { skipHealthCheck?: boolean }):
 
         if (anyConflict) {
           await refreshConflictsFromServer(schoolId);
+        }
+      };
+
+      for (let i = 0; i < wireItems.length; i += 15) {
+        const chunk = wireItems.slice(i, i + 15);
+        try {
+          await sendOutboxChunk(chunk);
+        } catch (ctrl: unknown) {
+          const c = ctrl as { __offline?: boolean; noBackend?: boolean; conn?: string; __auth?: boolean; error?: string };
+          if (c?.__offline) {
+            return {
+              synced,
+              failed,
+              offline: c.conn === 'offline' || !!c.noBackend,
+              noServer: c.conn === 'no-server',
+              noBackend: !!c.noBackend,
+              lastError: null,
+            };
+          }
+          if (c?.__auth) {
+            emit({
+              state: 'online',
+              source: 'local',
+              authRequired: true,
+              lastError: c.error || 'Authentication failed during sync.',
+            });
+            return { synced, failed, offline: false, authRequired: true, lastError: c.error || null };
+          }
+          throw ctrl;
         }
       }
     }
