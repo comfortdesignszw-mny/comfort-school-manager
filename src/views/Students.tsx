@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db, autoLinkStudentAccounts, getCurrentSession, getSettings } from '../db';
 import { compressImageToDataUrl } from '../utils/imageCompression';
@@ -31,6 +31,7 @@ import {
   BookOpen,
   GraduationCap,
   AlertCircle,
+  ArrowDown,
 } from 'lucide-react';
 import type { Student, Guardian, UserAccount, UserRole } from '../types';
 import { downloadPDF, downloadElementAsPDF, downloadElementAsImage } from '../utils/pdf';
@@ -85,6 +86,29 @@ function suggestStudentUsername(fullName: string, existingUsers: UserAccount[]):
   let counter = 2;
   while (taken.has(`${base}${counter}`)) counter += 1;
   return `${base}${counter}`;
+}
+
+function computeNextStudentId(students: Student[], schoolId: string): string {
+  const normalizedSchool = schoolId.trim().toLowerCase();
+  let maxId = 0;
+  const taken = new Set<string>();
+  for (const s of students) {
+    if (s.schoolId && s.schoolId.trim().toLowerCase() !== normalizedSchool) continue;
+    const code = (s.nationalId || '').trim();
+    if (!code) continue;
+    taken.add(code.toLowerCase());
+    const match = code.match(/^STU-(\d+)$/i);
+    if (match) {
+      const num = parseInt(match[1], 10);
+      if (Number.isFinite(num) && num > maxId) maxId = num;
+    }
+  }
+  let candidate = '';
+  do {
+    maxId += 1;
+    candidate = `STU-${String(maxId).padStart(5, '0')}`;
+  } while (taken.has(candidate.toLowerCase()));
+  return candidate;
 }
 
 interface IssuedStudentCreds {
@@ -346,7 +370,13 @@ async function saveStudentOnlineFirst(
         : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
     const res = await apiFetch<{
       ok?: boolean;
-      results?: Array<{ status: string; error?: string; conflictId?: string }>;
+      results?: Array<{
+        status: string;
+        error?: string;
+        conflictId?: string;
+        version?: number;
+        studentCode?: string;
+      }>;
       error?: string;
     }>('/api/sync/outbox', {
       method: 'POST',
@@ -372,8 +402,14 @@ async function saveStudentOnlineFirst(
     if (res.ok && itemRes?.status === 'Synced') {
       const confirmed: Student = {
         ...savedRecord,
+        nationalId: itemRes.studentCode || savedRecord.nationalId,
         syncStatus: 'Synced',
-        version: typeof studentData.version === 'number' ? studentData.version + 1 : 1,
+        version:
+          typeof itemRes.version === 'number'
+            ? itemRes.version
+            : typeof studentData.version === 'number'
+              ? studentData.version + 1
+              : 1,
       };
       await runWithoutCloudSyncEcho(async () => {
         if (localId !== undefined) {
@@ -1348,7 +1384,11 @@ function StudentModal({
   const activeSchoolId = initialData?.schoolId || session?.schoolId || 'comfort-academy';
   const settings = getSettings(activeSchoolId);
   const canManageLogins = !!session?.role && ALLOWED_ADMIN_ROLES.has(session.role);
+  const canEditStudentId = canManageLogins;
   const isEditing = Boolean(initialData?.id);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const bottomActionsRef = useRef<HTMLDivElement | null>(null);
+  const [showScrollToBottom, setShowScrollToBottom] = useState(false);
 
   const [fullName, setFullName] = useState(initialData?.fullName || '');
   const [dob, setDob] = useState(initialData?.dob || '');
@@ -1403,22 +1443,65 @@ function StudentModal({
     );
   }, [initialData?.id, initialData?.userId, allSchoolUsers]);
 
-  React.useEffect(() => {
-    if (!initialData?.nationalId) {
-      db.students.toArray().then(students => {
-        let maxId = 0;
-        students.forEach(s => {
-          const match = s.nationalId?.match(/^STU-(\d+)$/i);
-          if (match) {
-            const num = parseInt(match[1], 10);
-            if (num > maxId) maxId = num;
-          }
-        });
-        const nextId = `STU-${String(maxId + 1).padStart(5, '0')}`;
-        setNationalId(nextId);
+  useEffect(() => {
+    if (!initialData?.nationalId?.trim()) {
+      db.students.toArray().then((students) => {
+        setNationalId((prev) => prev.trim() ? prev : computeNextStudentId(students, activeSchoolId));
       });
     }
-  }, [initialData]);
+  }, [initialData?.id, initialData?.nationalId, activeSchoolId]);
+
+  const duplicateStudentIdOwner = useMemo(() => {
+    const trimmed = nationalId.trim().toLowerCase();
+    if (!trimmed) return undefined;
+    return allSchoolStudents.find(
+      (s) => s.id !== initialData?.id && (s.nationalId || '').trim().toLowerCase() === trimmed
+    );
+  }, [nationalId, allSchoolStudents, initialData?.id]);
+
+  const updateScrollIndicator = useCallback(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const remaining = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setShowScrollToBottom(remaining > 28);
+  }, []);
+
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    updateScrollIndicator();
+    const onScroll = () => updateScrollIndicator();
+    el.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('resize', updateScrollIndicator);
+    let ro: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(updateScrollIndicator);
+      ro.observe(el);
+      const firstChild = el.firstElementChild;
+      if (firstChild) ro.observe(firstChild);
+    }
+    return () => {
+      el.removeEventListener('scroll', onScroll);
+      window.removeEventListener('resize', updateScrollIndicator);
+      ro?.disconnect();
+    };
+  }, [updateScrollIndicator]);
+
+  const scrollToSaveActions = () => {
+    if (bottomActionsRef.current) {
+      bottomActionsRef.current.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    } else if (scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTo({
+        top: scrollContainerRef.current.scrollHeight,
+        behavior: 'smooth',
+      });
+    }
+  };
+
+  const handleRegenerateStudentId = async () => {
+    const all = await db.students.toArray();
+    setNationalId(computeNextStudentId(all, activeSchoolId));
+  };
 
   const [guardians, setGuardians] = useState<Guardian[]>(
     initialData?.guardianData?.length
@@ -1597,10 +1680,23 @@ function StudentModal({
 
     if (!fullName.trim()) {
       setSaveError('Student full name is required.');
+      scrollContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
       return;
     }
-    if (!nationalId.trim()) {
-      setSaveError('Student ID is required.');
+
+    let finalStudentId = nationalId.trim();
+    if (!finalStudentId) {
+      const all = await db.students.toArray();
+      finalStudentId = computeNextStudentId(all, activeSchoolId);
+      setNationalId(finalStudentId);
+    }
+
+    const dupOwner = allSchoolStudents.find(
+      (s) => s.id !== initialData?.id && (s.nationalId || '').trim().toLowerCase() === finalStudentId.toLowerCase()
+    );
+    if (dupOwner) {
+      setSaveError(`Student ID "${finalStudentId}" is already assigned to ${dupOwner.fullName}. Please customise it or click Auto.`);
+      scrollContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
       return;
     }
 
@@ -1630,7 +1726,7 @@ function StudentModal({
         fullName: fullName.trim(),
         dob,
         gender,
-        nationalId: nationalId.trim(),
+        nationalId: finalStudentId,
         physicalAddress: physicalAddress.trim(),
         profilePhoto,
         guardianData: validGuardians,
@@ -1648,8 +1744,14 @@ function StudentModal({
       const saveResult = await saveStudentOnlineFirst(studentData, initialData?.id);
       if (saveResult.status === 'error') {
         setSaveError(saveResult.error || 'Could not save student to the database. Please try again.');
+        scrollContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
         setSaving(false);
         return;
+      }
+
+      const confirmedIdLabel = saveResult.data?.nationalId || finalStudentId;
+      if (confirmedIdLabel !== nationalId) {
+        setNationalId(confirmedIdLabel);
       }
 
       const savedStudentId = saveResult.id;
@@ -1720,17 +1822,17 @@ function StudentModal({
 
   return (
     <div
-      className="fixed inset-0 bg-black/60 z-[70] flex items-center justify-center p-2 sm:p-4 overflow-hidden backdrop-blur-xs"
+      className="fixed inset-0 bg-black/60 z-[70] flex items-end sm:items-center justify-center p-0 sm:p-4 overflow-hidden backdrop-blur-xs"
       onClick={onClose}
     >
       <div
-        className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-cyan-900/30 rounded-2xl shadow-2xl w-full max-w-3xl overflow-hidden flex flex-col max-h-[calc(100dvh-1.5rem)] sm:max-h-[calc(100dvh-2rem)]"
+        className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-cyan-900/30 rounded-t-2xl sm:rounded-2xl shadow-2xl w-full max-w-3xl overflow-hidden flex flex-col max-h-[96dvh] sm:max-h-[calc(100dvh-2rem)]"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Sticky Header */}
-        <div className="shrink-0 flex items-center justify-between gap-3 p-4 sm:p-5 border-b border-slate-200 dark:border-cyan-900/40 bg-slate-50 dark:bg-slate-950/70">
+        <div className="shrink-0 flex items-center justify-between gap-2.5 px-4 py-3.5 sm:p-5 border-b border-slate-200 dark:border-cyan-900/40 bg-slate-50 dark:bg-slate-950/70">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-11 h-11 rounded-full bg-primary/10 dark:bg-cyan-500/15 border border-primary/20 overflow-hidden flex items-center justify-center shrink-0">
+            <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-primary/10 dark:bg-cyan-500/15 border border-primary/20 overflow-hidden flex items-center justify-center shrink-0">
               {profilePhoto ? (
                 <img src={profilePhoto} alt="" className="w-full h-full object-cover" />
               ) : (
@@ -1738,28 +1840,45 @@ function StudentModal({
               )}
             </div>
             <div className="min-w-0">
-              <h3 className="font-black text-lg sm:text-xl text-[#111111] dark:text-white truncate">
+              <h3 className="font-black text-base sm:text-xl text-[#111111] dark:text-white truncate">
                 {isEditing ? `Edit Student: ${initialData?.fullName || ''}` : 'Add New Student'}
               </h3>
-              <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+              <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 truncate">
                 {isEditing
-                  ? `${nationalId || 'Student Record'} · Update details, class, subjects, photo & login credentials`
-                  : 'Register student, assign classroom & subjects, compress photo, and issue portal login'}
+                  ? `${nationalId || 'Auto-assigned'} · Scroll down to review & update student`
+                  : `${nationalId || 'Auto-assigning ID...'} · Scroll down to review & save`}
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors cursor-pointer shrink-0"
-            aria-label="Close"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {showScrollToBottom && (
+              <button
+                type="button"
+                onClick={scrollToSaveActions}
+                className="inline-flex items-center gap-1 px-2.5 sm:px-3 py-2 rounded-xl bg-primary/10 hover:bg-primary/20 text-primary dark:text-cyan-300 border border-primary/25 text-xs font-extrabold transition-colors cursor-pointer whitespace-nowrap"
+                title="Smoothly scroll to the bottom Save / Update Student button"
+              >
+                <ArrowDown className="w-3.5 h-3.5" />
+                <span>{isEditing ? 'Update' : 'Save'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors cursor-pointer shrink-0"
+              aria-label="Close"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
         </div>
 
-        {/* Scrollable Body */}
-        <div className="flex-1 min-h-0 p-4 sm:p-6 overflow-y-auto bg-slate-50/40 dark:bg-slate-900">
+        {/* Smooth-Scrollable Form Body */}
+        <div
+          ref={scrollContainerRef}
+          style={{ WebkitOverflowScrolling: 'touch' }}
+          className="flex-1 min-h-0 p-4 sm:p-6 overflow-y-auto overscroll-contain scroll-smooth bg-slate-50/40 dark:bg-slate-900"
+        >
           <form id="student-form" onSubmit={handleSave} className="space-y-5">
             {saveError && (
               <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 flex items-start gap-2.5 text-sm font-bold text-rose-700 dark:text-rose-300">
@@ -1849,17 +1968,47 @@ function StudentModal({
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-bold text-slate-700 dark:text-cyan-100/80 mb-1">
-                      Student ID <span className="text-rose-500">*</span>
-                    </label>
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label className="block text-xs font-bold text-slate-700 dark:text-cyan-100/80">
+                        Student ID <span className="text-rose-500">*</span>
+                      </label>
+                      {canEditStudentId ? (
+                        <button
+                          type="button"
+                          onClick={() => void handleRegenerateStudentId()}
+                          className="text-[11px] font-bold text-primary dark:text-cyan-400 hover:underline cursor-pointer"
+                          title="Auto-assign next available Student ID"
+                        >
+                          Auto-generate
+                        </button>
+                      ) : (
+                        <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+                          Auto-assigned
+                        </span>
+                      )}
+                    </div>
                     <input
                       required
                       type="text"
+                      readOnly={!canEditStudentId}
                       value={nationalId}
                       onChange={(e) => setNationalId(e.target.value)}
-                      placeholder="e.g. STU-00001"
-                      className="input-field font-mono"
+                      placeholder="Auto-assigned e.g. STU-00001"
+                      className={`input-field font-mono ${
+                        !canEditStudentId ? 'bg-slate-100 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 cursor-not-allowed' : ''
+                      } ${duplicateStudentIdOwner ? 'border-rose-500 focus:border-rose-500 focus:ring-rose-500/30' : ''}`}
                     />
+                    {duplicateStudentIdOwner ? (
+                      <p className="mt-1 text-[11px] font-bold text-rose-600 dark:text-rose-400">
+                        Already used by {duplicateStudentIdOwner.fullName}.
+                      </p>
+                    ) : (
+                      <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                        {canEditStudentId
+                          ? 'Automatically assigned; Admins can edit or customise.'
+                          : 'Assigned automatically by the system (Admins can customise).'}
+                      </p>
+                    )}
                   </div>
                   <div>
                     <label className="block text-xs font-bold text-slate-700 dark:text-cyan-100/80 mb-1">
@@ -2333,42 +2482,49 @@ function StudentModal({
                 )}
               </section>
             )}
+            {/* End-of-Form Action Card (always cleanly visible when scrolled to bottom) */}
+            <div
+              ref={bottomActionsRef}
+              className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-950/60 border border-slate-200 dark:border-cyan-900/40 shadow-xs space-y-3"
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                <p className="text-xs text-slate-600 dark:text-slate-400">
+                  {isEditing
+                    ? 'Saves updated student details directly to D1 when online, or queues in IndexedDB when offline.'
+                    : 'Saves this new student directly to D1 when online, or queues in IndexedDB when offline.'}
+                </p>
+                <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center gap-2.5 shrink-0">
+                  <button
+                    onClick={onClose}
+                    type="button"
+                    className="w-full sm:w-auto px-4 py-3 sm:py-2.5 text-sm text-slate-700 dark:text-slate-200 font-bold border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl transition-colors cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={saving || compressingPhoto || Boolean(duplicateStudentIdOwner)}
+                    className="w-full sm:w-auto px-6 py-3 sm:py-2.5 bg-primary text-white text-sm font-extrabold rounded-xl hover:bg-primary/90 transition-colors shadow-sm disabled:opacity-60 cursor-pointer inline-flex items-center justify-center gap-2"
+                  >
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    {saving
+                      ? isEditing
+                        ? 'Updating...'
+                        : 'Saving...'
+                      : loginMode === 'create'
+                        ? isEditing
+                          ? 'Update Student & Issue Login'
+                          : 'Save & Issue Login'
+                        : isEditing
+                          ? 'Update Student'
+                          : 'Save'}
+                  </button>
+                </div>
+              </div>
+            </div>
+            {/* Extra safe-area breathing room so nothing is ever cut off on mobile */}
+            <div className="h-[calc(1rem+env(safe-area-inset-bottom,0px))]" aria-hidden="true" />
           </form>
-        </div>
-
-        {/* Sticky Footer */}
-        <div className="p-4 border-t border-slate-200 dark:border-cyan-900/30 bg-slate-50 dark:bg-slate-950/70 flex flex-wrap items-center justify-between gap-3 shrink-0">
-          <span className="text-xs text-slate-500 dark:text-slate-400">
-            Saves directly to Cloudflare D1 when online.
-          </span>
-          <div className="flex items-center gap-2.5">
-            <button
-              onClick={onClose}
-              type="button"
-              className="px-4 py-2.5 text-sm text-slate-700 dark:text-slate-200 font-bold hover:bg-slate-200 dark:hover:bg-slate-800 rounded-xl transition-colors cursor-pointer"
-            >
-              Cancel
-            </button>
-            <button
-              form="student-form"
-              type="submit"
-              disabled={saving || compressingPhoto}
-              className="px-5 py-2.5 bg-primary text-white text-sm font-extrabold rounded-xl hover:bg-primary/90 transition-colors shadow-sm disabled:opacity-60 cursor-pointer inline-flex items-center gap-2"
-            >
-              <CheckCircle2 className="w-4 h-4" />
-              {saving
-                ? isEditing
-                  ? 'Updating...'
-                  : 'Saving...'
-                : loginMode === 'create'
-                  ? isEditing
-                    ? 'Update Student & Issue Login'
-                    : 'Save Student & Issue Login'
-                  : isEditing
-                    ? 'Update Student'
-                    : 'Save Student'}
-            </button>
-          </div>
         </div>
       </div>
     </div>

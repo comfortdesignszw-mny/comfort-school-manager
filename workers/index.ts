@@ -8654,6 +8654,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           classNumId?: number;
           syncId?: string;
           classRecord?: ReturnType<typeof mapClassRowToClient>;
+          studentCode?: string;
           officialReceiptNumber?: string;
           duplicateWarning?: string;
           conflictId?: string;
@@ -8741,6 +8742,36 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         }
 
         const pendingStdWriteStmts: D1PreparedStatement[] = [];
+        let studentIdRegistry: { maxNum: number; codeToRecordId: Map<string, string> } | null = null;
+        const loadStudentIdRegistry = async () => {
+          if (studentIdRegistry) return studentIdRegistry;
+          let maxNum = 0;
+          const codeToRecordId = new Map<string, string>();
+          const { results: stuRows } = await env.DB.prepare(
+            `SELECT record_id, payload FROM cloud_sync_records
+             WHERE LOWER(school_id) = LOWER(?) AND table_name = 'students' AND deleted_at IS NULL`
+          )
+            .bind(schoolId)
+            .all<{ record_id: string; payload: string }>();
+          for (const sr of stuRows || []) {
+            try {
+              const p = JSON.parse(sr.payload) as Record<string, unknown>;
+              const code = String(p.nationalId || "").trim();
+              if (code) {
+                codeToRecordId.set(code.toLowerCase(), sr.record_id);
+                const m = code.match(/^STU-(\d+)$/i);
+                if (m) {
+                  const n = parseInt(m[1], 10);
+                  if (Number.isFinite(n) && n > maxNum) maxNum = n;
+                }
+              }
+            } catch {
+              // ignore malformed payload
+            }
+          }
+          studentIdRegistry = { maxNum, codeToRecordId };
+          return studentIdRegistry;
+        };
 
         for (const item of sortedItems) {
           const uuid = String(item.uuid || "").trim();
@@ -9392,6 +9423,62 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
             }
           }
 
+          let assignedStudentCode: string | undefined;
+          if (entity === "students" && operation === "upsert") {
+            const registry = await loadStudentIdRegistry();
+            let prevCode = "";
+            if (existingRow && !existingRow.deleted_at) {
+              try {
+                const prevParsed = JSON.parse(existingRow.payload) as Record<string, unknown>;
+                prevCode = String(prevParsed.nationalId || "").trim();
+              } catch {
+                prevCode = "";
+              }
+            }
+
+            let requestedCode = String(incomingData.nationalId || "").trim();
+            // Only Admins can customise an already-assigned Student ID
+            if (prevCode && !isAdminRole && requestedCode.toLowerCase() !== prevCode.toLowerCase()) {
+              requestedCode = prevCode;
+            }
+
+            if (!requestedCode) {
+              let candidate = "";
+              do {
+                registry.maxNum += 1;
+                candidate = `STU-${String(registry.maxNum).padStart(5, "0")}`;
+              } while (registry.codeToRecordId.has(candidate.toLowerCase()));
+              requestedCode = candidate;
+            } else {
+              const ownerRecordId = registry.codeToRecordId.get(requestedCode.toLowerCase());
+              if (ownerRecordId && ownerRecordId !== recordId) {
+                results.push({
+                  uuid,
+                  entity,
+                  recordId,
+                  status: "Failed",
+                  error: `Student ID "${requestedCode}" is already assigned to another student in this school.`,
+                });
+                continue;
+              }
+            }
+
+            // Update in-batch registry so concurrent batch rows stay unique
+            if (prevCode && prevCode.toLowerCase() !== requestedCode.toLowerCase()) {
+              if (registry.codeToRecordId.get(prevCode.toLowerCase()) === recordId) {
+                registry.codeToRecordId.delete(prevCode.toLowerCase());
+              }
+            }
+            registry.codeToRecordId.set(requestedCode.toLowerCase(), recordId);
+            const codeMatch = requestedCode.match(/^STU-(\d+)$/i);
+            if (codeMatch) {
+              const n = parseInt(codeMatch[1], 10);
+              if (Number.isFinite(n) && n > registry.maxNum) registry.maxNum = n;
+            }
+            incomingData.nationalId = requestedCode;
+            assignedStudentCode = requestedCode;
+          }
+
           const nextVersion = existingRow ? currentVersion + 1 : 1;
           incomingData.version = nextVersion;
           incomingData.syncStatus = "Synced";
@@ -9466,6 +9553,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
             recordId,
             status: "Synced",
             version: nextVersion,
+            studentCode: assignedStudentCode,
             officialReceiptNumber,
             duplicateWarning,
           });
