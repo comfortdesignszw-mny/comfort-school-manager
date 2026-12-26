@@ -165,6 +165,7 @@ export interface ApiResult<T = Record<string, unknown>> {
   serverError?: boolean;
   noBackend?: boolean;
   status: number;
+  code?: string;
   data?: T;
   error?: string;
 }
@@ -267,6 +268,7 @@ export async function apiFetch<T = Record<string, unknown>>(
         offline: false,
         serverError: response.status >= 500,
         status: response.status,
+        code: typeof payload.code === 'string' ? payload.code : undefined,
         error:
           payload.error ||
           (response.status === 429

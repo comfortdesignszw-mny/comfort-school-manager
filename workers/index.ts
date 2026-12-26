@@ -851,6 +851,7 @@ interface SchemaInspection {
   missingColumns: string[];
   missingIndexes: string[];
   missingStatusCheckTables: Array<"schools" | "users" | "conflicts">;
+  missingSubmissionUniqueIndex: boolean;
   hasLegacyOutbox: boolean;
   hasLegacyConflicts: boolean;
   hasLegacyFileAssets: boolean;
@@ -944,6 +945,15 @@ async function inspectSchemaState(db: D1Database): Promise<SchemaInspection> {
     return hasStatusCheckEnforcement(spec.table, tableSqlMap.get(spec.table) || "", existingTriggers) === null;
   }).map((spec) => spec.table);
 
+  // Guard ON CONFLICT(school_id, assignment_sync_id, student_id) on assignment_submissions
+  const subDdl = tableSqlMap.get("assignment_submissions") || "";
+  const hasSubUniqueDdl = /UNIQUE\s*\(\s*["`\[]?school_id["`\]]?\s*,\s*["`\[]?assignment_sync_id["`\]]?\s*,\s*["`\[]?student_id["`\]]?\s*\)/i.test(subDdl);
+  const missingSubmissionUniqueIndex =
+    existingTables.has("assignment_submissions") &&
+    !hasLegacySubmissions &&
+    !hasSubUniqueDdl &&
+    !existingIndexes.has("idx_submissions_unique_triplet");
+
   return {
     existingTables,
     existingIndexes,
@@ -953,6 +963,7 @@ async function inspectSchemaState(db: D1Database): Promise<SchemaInspection> {
     missingColumns,
     missingIndexes,
     missingStatusCheckTables,
+    missingSubmissionUniqueIndex,
     hasLegacyOutbox,
     hasLegacyConflicts,
     hasLegacyFileAssets,
@@ -1667,6 +1678,7 @@ async function runEnsureCoreSchema(db: D1Database): Promise<void> {
     initial.missingColumns.length > 0 ||
     initial.missingIndexes.length > 0 ||
     initial.missingStatusCheckTables.length > 0 ||
+    initial.missingSubmissionUniqueIndex ||
     initial.hasLegacyOutbox ||
     initial.hasLegacyConflicts ||
     initial.hasLegacyFileAssets ||
@@ -1948,8 +1960,40 @@ async function runEnsureCoreSchema(db: D1Database): Promise<void> {
     }
   }
 
+  // 4a. Ensure UNIQUE index exists for ON CONFLICT(school_id, assignment_sync_id, student_id)
+  if (initial.missingSubmissionUniqueIndex) {
+    try {
+      await db
+        .prepare(
+          `CREATE UNIQUE INDEX IF NOT EXISTS idx_submissions_unique_triplet
+           ON assignment_submissions(school_id, assignment_sync_id, student_id)`
+        )
+        .run();
+    } catch (uniqErr) {
+      console.error("idx_submissions_unique_triplet creation skipped:", uniqErr);
+    }
+  }
+
   // 4b. Safely enforce missing status CHECK constraints without risking ON DELETE CASCADE drops on parent tables
   if (initial.missingStatusCheckTables.length > 0) {
+    const runStatusTriggersIndividually = async (spec: StatusCheckSpec) => {
+      try {
+        await db.prepare(spec.normalizeSql).run();
+      } catch (normErr) {
+        console.error(`${spec.table} status normalize skipped:`, normErr);
+      }
+      try {
+        await db.prepare(spec.insertTriggerSql).run();
+      } catch (insErr) {
+        console.error(`${spec.table} status insert trigger skipped:`, insErr);
+      }
+      try {
+        await db.prepare(spec.updateTriggerSql).run();
+      } catch (updErr) {
+        console.error(`${spec.table} status update trigger skipped:`, updErr);
+      }
+    };
+
     for (const tbl of initial.missingStatusCheckTables) {
       const spec = STATUS_CHECK_SPECS.find((s) => s.table === tbl);
       if (!spec) continue;
@@ -1985,28 +2029,12 @@ async function runEnsureCoreSchema(db: D1Database): Promise<void> {
           ]);
         } catch (err) {
           console.error("conflicts status CHECK rebuild skipped, installing trigger fallback:", err);
-          try {
-            await db.batch([
-              db.prepare(spec.normalizeSql),
-              db.prepare(spec.insertTriggerSql),
-              db.prepare(spec.updateTriggerSql),
-            ]);
-          } catch (trgErr) {
-            console.error("conflicts status CHECK trigger fallback skipped:", trgErr);
-          }
+          await runStatusTriggersIndividually(spec);
         }
       } else {
-        // Parent tables (schools, users) have ON DELETE CASCADE children — never drop them in db.batch();
-        // normalize legacy values and install database-level BEFORE INSERT / BEFORE UPDATE triggers instead.
-        try {
-          await db.batch([
-            db.prepare(spec.normalizeSql),
-            db.prepare(spec.insertTriggerSql),
-            db.prepare(spec.updateTriggerSql),
-          ]);
-        } catch (trgErr) {
-          console.error(`${tbl} status CHECK trigger repair skipped:`, trgErr);
-        }
+        // Parent tables (schools, users) have ON DELETE CASCADE children — never drop them;
+        // run normalize + BEFORE INSERT / BEFORE UPDATE triggers individually for maximum D1 compatibility.
+        await runStatusTriggersIndividually(spec);
       }
     }
   }
@@ -2017,6 +2045,7 @@ async function runEnsureCoreSchema(db: D1Database): Promise<void> {
     after.missingTables.length === 0 &&
     after.missingColumns.length === 0 &&
     after.missingStatusCheckTables.length === 0 &&
+    !after.missingSubmissionUniqueIndex &&
     !after.hasLegacyOutbox &&
     !after.hasLegacyConflicts &&
     !after.hasLegacyFileAssets &&
@@ -2031,14 +2060,44 @@ async function runEnsureCoreSchema(db: D1Database): Promise<void> {
   };
 }
 
-function classifyServerError(err: unknown): { status: number; error: string; code: string } {
+function sanitizeDiagnosticRoute(context?: { method?: string; path?: string }): string {
+  if (!context?.path) return "";
+  const rawMethod = (context.method || "").toUpperCase();
+  const safeMethod = /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/.test(rawMethod) ? rawMethod : "";
+  const cleanPath = context.path.split("?")[0].slice(0, 80);
+  if (!cleanPath.startsWith("/api/")) return "";
+  // Collapse dynamic IDs/UUIDs so no user identifiers appear in error text
+  const normalizedSegments = cleanPath
+    .split("/")
+    .filter(Boolean)
+    .slice(0, 6)
+    .map((seg) => {
+      if (
+        /^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(seg) ||
+        /^\d+$/.test(seg) ||
+        seg.length > 28 ||
+        !/^[a-zA-Z0-9_-]+$/.test(seg)
+      ) {
+        return ":id";
+      }
+      return seg;
+    });
+  const safePath = `/${normalizedSegments.join("/")}`;
+  return safeMethod ? ` on ${safeMethod} ${safePath}` : ` on ${safePath}`;
+}
+
+function classifyServerError(
+  err: unknown,
+  context?: { method?: string; path?: string }
+): { status: number; error: string; code: string; detailCode?: string } {
   const msg = err instanceof Error ? err.message : String(err || "");
+  const routeSuffix = sanitizeDiagnosticRoute(context);
 
   if (/Too many API requests|too many subrequests|single Worker invocation/i.test(msg)) {
     return {
       status: 503,
       code: "DB_SUBREQUEST_LIMIT",
-      error: "Sync request was too large for a single Worker call. The app will automatically retry in smaller batches.",
+      error: `Sync request was too large for a single Worker call${routeSuffix}. The app will automatically retry in smaller batches.`,
     };
   }
 
@@ -2046,7 +2105,8 @@ function classifyServerError(err: unknown): { status: number; error: string; cod
     return {
       status: 500,
       code: "DB_TOO_MANY_VARS",
-      error: "A database query exceeded the safe parameter limit. Please retry with a smaller batch.",
+      detailCode: "too-many-vars",
+      error: `A database query exceeded the safe parameter limit${routeSuffix}. Please retry with a smaller batch.`,
     };
   }
 
@@ -2164,10 +2224,30 @@ function classifyServerError(err: unknown): { status: number; error: string; cod
   }
 
   if (/SQLITE_ERROR/i.test(msg)) {
+    if (/ON CONFLICT clause does not match/i.test(msg)) {
+      schemaReady = false;
+      cachedHealthMeta = null;
+      return {
+        status: 503,
+        code: "DB_CONFLICT_TARGET",
+        detailCode: "on-conflict-target",
+        error: `Cloudflare D1 is missing a required UNIQUE index or primary key${routeSuffix} (DB_CONFLICT_TARGET). Redeploy the Worker, run Auto-Repair in Sync Centre, or run migrations/0009_repair_and_sync_schema.sql.`,
+      };
+    }
+
+    let detailCode = "sql-error";
+    if (/no such index/i.test(msg)) detailCode = "no-such-index";
+    else if (/no such trigger/i.test(msg)) detailCode = "no-such-trigger";
+    else if (/ambiguous column name/i.test(msg)) detailCode = "ambiguous-column";
+    else if (/wrong number of arguments|too many terms/i.test(msg)) detailCode = "wrong-args";
+    else if (/syntax error|near "/i.test(msg)) detailCode = "syntax";
+    else if (/cannot start a transaction|within a transaction/i.test(msg)) detailCode = "transaction";
+
     return {
       status: 503,
       code: "DB_SQL_ERROR",
-      error: "Cloudflare D1 could not run a database query. Run migrations/0009_repair_and_sync_schema.sql and redeploy.",
+      detailCode,
+      error: `Cloudflare D1 could not run a database query${routeSuffix} (SQLITE_ERROR: ${detailCode}). Run migrations/0009_repair_and_sync_schema.sql and redeploy.`,
     };
   }
 
@@ -2177,7 +2257,8 @@ function classifyServerError(err: unknown): { status: number; error: string; cod
     return {
       status: 503,
       code: "DB_ERROR",
-      error: `Cloudflare D1 returned a temporary error${safeTag}. Please retry in a moment.`,
+      detailCode: codeMatch ? codeMatch[1] : undefined,
+      error: `Cloudflare D1 returned a temporary error${routeSuffix}${safeTag}. Please retry in a moment.`,
     };
   }
 
@@ -3270,28 +3351,65 @@ async function computeSchoolSyncVersion(db: D1Database, schoolId: string): Promi
   if (cached && Date.now() - cached.at < SCHOOL_VERSION_CACHE_MS) {
     return cached.version;
   }
-  const row = await db
-    .prepare(
-      `SELECT MAX(u) AS version FROM (
-         SELECT MAX(updated_at) AS u FROM cloud_sync_records WHERE LOWER(school_id) = LOWER(?)
-         UNION ALL
-         SELECT MAX(updated_at) AS u FROM assignments WHERE LOWER(school_id) = LOWER(?)
-         UNION ALL
-         SELECT MAX(updated_at) AS u FROM assignment_submissions WHERE LOWER(school_id) = LOWER(?)
-         UNION ALL
-         SELECT MAX(updated_at) AS u FROM schools WHERE LOWER(id) = LOWER(?)
-         UNION ALL
-         SELECT MAX(updated_at) AS u FROM user_school_memberships WHERE LOWER(school_id) = LOWER(?)
-         UNION ALL
-         SELECT MAX(u.updated_at) AS u
-         FROM users u
-         INNER JOIN user_school_memberships m ON m.user_id = u.id
-         WHERE LOWER(m.school_id) = LOWER(?)
-       )`
-    )
-    .bind(schoolId, schoolId, schoolId, schoolId, schoolId, schoolId)
-    .first<{ version: string | null }>();
-  const version = row?.version || "0";
+  let version = "0";
+  try {
+    const row = await db
+      .prepare(
+        `SELECT MAX(u) AS version FROM (
+           SELECT MAX(updated_at) AS u FROM cloud_sync_records WHERE LOWER(school_id) = LOWER(?)
+           UNION ALL
+           SELECT MAX(updated_at) AS u FROM assignments WHERE LOWER(school_id) = LOWER(?)
+           UNION ALL
+           SELECT MAX(updated_at) AS u FROM assignment_submissions WHERE LOWER(school_id) = LOWER(?)
+           UNION ALL
+           SELECT MAX(updated_at) AS u FROM schools WHERE LOWER(id) = LOWER(?)
+           UNION ALL
+           SELECT MAX(updated_at) AS u FROM user_school_memberships WHERE LOWER(school_id) = LOWER(?)
+           UNION ALL
+           SELECT MAX(u.updated_at) AS u
+           FROM users u
+           INNER JOIN user_school_memberships m ON m.user_id = u.id
+           WHERE LOWER(m.school_id) = LOWER(?)
+         )`
+      )
+      .bind(schoolId, schoolId, schoolId, schoolId, schoolId, schoolId)
+      .first<{ version: string | null }>();
+    version = row?.version || "0";
+  } catch (unionErr) {
+    // Fallback for legacy/partially migrated schemas where one table may lack updated_at
+    console.error("computeSchoolSyncVersion UNION fallback:", unionErr);
+    schemaReady = false;
+    cachedHealthMeta = null;
+    const queries = [
+      db.prepare(`SELECT MAX(updated_at) AS u FROM cloud_sync_records WHERE LOWER(school_id) = LOWER(?)`).bind(schoolId),
+      db.prepare(`SELECT MAX(updated_at) AS u FROM assignments WHERE LOWER(school_id) = LOWER(?)`).bind(schoolId),
+      db.prepare(`SELECT MAX(updated_at) AS u FROM assignment_submissions WHERE LOWER(school_id) = LOWER(?)`).bind(schoolId),
+      db.prepare(`SELECT MAX(updated_at) AS u FROM schools WHERE LOWER(id) = LOWER(?)`).bind(schoolId),
+      db.prepare(`SELECT MAX(updated_at) AS u FROM user_school_memberships WHERE LOWER(school_id) = LOWER(?)`).bind(schoolId),
+      db
+        .prepare(
+          `SELECT MAX(u.updated_at) AS u
+           FROM users u
+           INNER JOIN user_school_memberships m ON m.user_id = u.id
+           WHERE LOWER(m.school_id) = LOWER(?)`
+        )
+        .bind(schoolId),
+    ];
+    const settled = await Promise.allSettled(queries.map((q) => q.first<{ u: string | null }>()));
+    let maxVal = "";
+    let anySucceeded = false;
+    for (const s of settled) {
+      if (s.status === "fulfilled") {
+        anySucceeded = true;
+        const candidate = s.value?.u || "";
+        if (candidate && candidate > maxVal) maxVal = candidate;
+      }
+    }
+    if (!anySucceeded) {
+      throw unionErr;
+    }
+    version = maxVal || "0";
+  }
   schoolVersionCache.set(key, { version, at: Date.now() });
   return version;
 }
@@ -3337,7 +3455,27 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
       // HEALTH CHECK (fast path: verifies D1 directly before heavy routes)
       // -------------------------------------------------------------
       if (url.pathname === "/api/health" && request.method === "GET") {
-        const row = await env.DB.prepare("SELECT 1 AS ok").first();
+        let row: { ok?: number } | null = null;
+        try {
+          row = await env.DB.prepare("SELECT 1 AS ok").first<{ ok?: number }>();
+        } catch (pingErr) {
+          console.error("Health D1 SELECT 1 error:", pingErr);
+          const classified = classifyServerError(pingErr, { method: request.method, path: url.pathname });
+          return noStoreJson(
+            {
+              status: "degraded",
+              workerReachable: true,
+              dbReachable: false,
+              schemaReady: false,
+              error: classified.error,
+              code: classified.code,
+              detailCode: classified.detailCode,
+              issue: classified.error,
+              issueCode: classified.code,
+            },
+            503
+          );
+        }
         await ensureCoreSchema(env.DB);
         const nowMs = Date.now();
         if (!cachedHealthMeta || !schemaReady || nowMs - cachedHealthMeta.checkedAt > HEALTH_SCHEMA_CACHE_MS) {
@@ -3350,13 +3488,19 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
             missingTables = inspected.missingTables;
             missingColumns = inspected.missingColumns;
             if (lastSchemaError) {
-              const classified = classifyServerError(new Error(lastSchemaError));
+              const classified = classifyServerError(new Error(lastSchemaError), {
+                method: request.method,
+                path: url.pathname,
+              });
               issue = classified.error;
               issueCode = classified.code;
             }
           } catch (healthErr) {
             console.error("Health schema inspection error:", healthErr);
-            const classified = classifyServerError(healthErr);
+            const classified = classifyServerError(healthErr, {
+              method: request.method,
+              path: url.pathname,
+            });
             issue = classified.error;
             issueCode = classified.code;
           }
@@ -3372,6 +3516,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         }
         return noStoreJson({
           status: cachedHealthMeta.ready ? "ok" : "degraded",
+          workerReachable: true,
           db: row,
           dbReachable: !!row,
           schemaReady: cachedHealthMeta.ready,
@@ -5710,14 +5855,17 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
             )
           );
           if (uniqueAsgIds.length > 0) {
-            const { results: asgRows } = await env.DB.prepare(
-              `SELECT id, subject FROM assignments
-               WHERE LOWER(school_id) = LOWER(?) AND id IN (${uniqueAsgIds.map(() => "?").join(",")})`
-            )
-              .bind(schoolId, ...uniqueAsgIds)
-              .all<{ id: string; subject: string }>();
-            for (const row of asgRows || []) {
-              assignmentSubjectMap.set(String(row.id), String(row.subject || "").trim().toLowerCase());
+            for (let i = 0; i < uniqueAsgIds.length; i += 80) {
+              const chunk = uniqueAsgIds.slice(i, i + 80);
+              const { results: asgRows } = await env.DB.prepare(
+                `SELECT id, subject FROM assignments
+                 WHERE LOWER(school_id) = LOWER(?) AND id IN (${chunk.map(() => "?").join(",")})`
+              )
+                .bind(schoolId, ...chunk)
+                .all<{ id: string; subject: string }>();
+              for (const row of asgRows || []) {
+                assignmentSubjectMap.set(String(row.id), String(row.subject || "").trim().toLowerCase());
+              }
             }
           }
         }
@@ -8326,9 +8474,13 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
       return Response.json({ error: "Not found" }, { status: 404 });
     } catch (err) {
       console.error("Worker API error:", request.method, url.pathname, err);
-      const classified = classifyServerError(err);
+      const classified = classifyServerError(err, { method: request.method, path: url.pathname });
       return Response.json(
-        { error: classified.error, code: classified.code },
+        {
+          error: classified.error,
+          code: classified.code,
+          ...(classified.detailCode ? { detailCode: classified.detailCode } : {}),
+        },
         { status: classified.status }
       );
     }
