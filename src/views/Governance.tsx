@@ -19,6 +19,7 @@ import { db, getCurrentSession } from '../db';
 import type { CdpaChecklistItem, ConsentRecord, RetentionRule } from '../types';
 import { apiFetch, canCallCloudApi } from '../services/apiClient';
 import { getSyncStatus, subscribeSyncStatus, type SyncStatusState } from '../services/syncService';
+import { saveSyncedLocalRecord } from '../services/localRecordSyncService';
 import OnboardingChecklist from '../components/OnboardingChecklist';
 import type { ViewType } from '../components/Sidebar';
 
@@ -202,7 +203,50 @@ export default function Governance({ onNavigate }: GovernanceProps) {
     return DEFAULT_RETENTION_RULES;
   });
 
+  const [govSyncMsg, setGovSyncMsg] = useState<{ kind: 'saved' | 'pending' | 'error'; text: string } | null>(null);
+
   useEffect(() => subscribeSyncStatus(setSyncStatus), []);
+
+  useEffect(() => {
+    const onSynced = (e: Event) => {
+      const detail = (e as CustomEvent<{ entity?: string; recordId?: string }>).detail;
+      if (detail?.entity !== 'governanceRecords') return;
+      if (detail.recordId && detail.recordId !== schoolId) return;
+      try {
+        const rawCdpa = localStorage.getItem(cdpaKey);
+        if (rawCdpa) setCdpaItems(JSON.parse(rawCdpa) as CdpaChecklistItem[]);
+        const rawConsents = localStorage.getItem(consentKey);
+        if (rawConsents) setConsents(JSON.parse(rawConsents) as ConsentRecord[]);
+        const rawRet = localStorage.getItem(retentionKey);
+        if (rawRet) setRetentionRules(JSON.parse(rawRet) as RetentionRule[]);
+      } catch {
+        // ignore storage errors
+      }
+    };
+    window.addEventListener('comfort:synced-record-updated', onSynced);
+    return () => window.removeEventListener('comfort:synced-record-updated', onSynced);
+  }, [schoolId, cdpaKey, consentKey, retentionKey]);
+
+  const syncGovernanceToCloud = (
+    checklist: CdpaChecklistItem[],
+    nextConsents: ConsentRecord[],
+    retention: RetentionRule[]
+  ) => {
+    void saveSyncedLocalRecord(
+      'governanceRecords',
+      schoolId,
+      { checklist, consents: nextConsents, retention },
+      schoolId
+    ).then((res) => {
+      if (res.status === 'saved') {
+        setGovSyncMsg({ kind: 'saved', text: 'Saved to D1.' });
+      } else if (res.status === 'pending') {
+        setGovSyncMsg({ kind: 'pending', text: 'Pending offline sync.' });
+      } else {
+        setGovSyncMsg({ kind: 'error', text: res.error || 'Could not save governance record to D1.' });
+      }
+    });
+  };
 
   const loadLocalAuditLogs = useCallback(async () => {
     const localRows = await db.auditLogs.toArray();
@@ -276,6 +320,7 @@ export default function Governance({ onNavigate }: GovernanceProps) {
     } catch {
       // ignore storage errors
     }
+    syncGovernanceToCloud(next, consents, retentionRules);
   };
 
   const toggleCdpaItem = (id: string) => {
@@ -303,6 +348,7 @@ export default function Governance({ onNavigate }: GovernanceProps) {
     } catch {
       // ignore storage errors
     }
+    syncGovernanceToCloud(cdpaItems, next, retentionRules);
   };
 
   const handleAddConsent = (e: React.FormEvent) => {
@@ -338,6 +384,7 @@ export default function Governance({ onNavigate }: GovernanceProps) {
     } catch {
       // ignore storage errors
     }
+    syncGovernanceToCloud(cdpaItems, consents, next);
   };
 
   const cdpaDone = cdpaItems.filter((i) => i.completed).length;
@@ -380,9 +427,24 @@ export default function Governance({ onNavigate }: GovernanceProps) {
             Audit trail, Zimbabwe CDPA [Ch 12:07] checklist, consent register, retention rules, and branch readiness.
           </p>
         </div>
-        <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-sm font-bold text-slate-700 dark:text-slate-200 shrink-0">
-          <Building2 className="w-4 h-4 text-primary" />
-          <span>Active Campus: Main</span>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {govSyncMsg && (
+            <span
+              className={`px-3 py-1.5 rounded-xl text-xs font-extrabold ${
+                govSyncMsg.kind === 'error'
+                  ? 'bg-rose-50 text-rose-700 border border-rose-200 dark:bg-rose-950/30 dark:text-rose-300 dark:border-rose-800'
+                  : govSyncMsg.kind === 'pending'
+                    ? 'bg-amber-50 text-amber-800 border border-amber-200 dark:bg-amber-950/30 dark:text-amber-300 dark:border-amber-800'
+                    : 'bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/30 dark:text-emerald-300 dark:border-emerald-800'
+              }`}
+            >
+              {govSyncMsg.text}
+            </span>
+          )}
+          <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-sm font-bold text-slate-700 dark:text-slate-200">
+            <Building2 className="w-4 h-4 text-primary" />
+            <span>Active Campus: Main</span>
+          </div>
         </div>
       </div>
 

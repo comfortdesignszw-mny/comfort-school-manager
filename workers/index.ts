@@ -60,6 +60,22 @@ const USER_MANAGER_ROLES = new Set([
   "PlatformOwner",
 ]);
 
+const CLASS_WRITE_ROLES = new Set([
+  "PlatformOwner",
+  "TenantAdmin",
+  "HeadTeacher",
+  "Teacher",
+  "Admissions",
+]);
+
+const EXTRA_SYNCED_ENTITIES = new Set([
+  "feeDiscountSettings",
+  "parentTeacherBookings",
+  "academicTerms",
+  "governanceRecords",
+  "onboardingState",
+]);
+
 const ASSIGNABLE_ROLES = new Set([
   "TenantAdmin",
   "HeadTeacher",
@@ -246,6 +262,7 @@ const CORE_AUTH_TABLES = [
   "user_sessions",
   "recovery_codes",
   "audit_logs",
+  "classes",
   "assignments",
   "assignment_submissions",
   "cloud_sync_records",
@@ -351,6 +368,34 @@ const REQUIRED_COLUMNS: Record<string, Array<{ name: string; ddl: string }>> = {
     { name: "details", ddl: "TEXT NOT NULL DEFAULT ''" },
     { name: "ip_address", ddl: "TEXT" },
     { name: "created_at", ddl: "TEXT NOT NULL DEFAULT ''" },
+  ],
+  classes: [
+    { name: "school_id", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "class_num_id", ddl: "INTEGER" },
+    { name: "name", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "level", ddl: "TEXT" },
+    { name: "academic_year", ddl: "TEXT NOT NULL DEFAULT '2026'" },
+    { name: "class_teacher_id", ddl: "TEXT" },
+    { name: "legacy_teacher_num_id", ddl: "INTEGER" },
+    { name: "assigned_teacher_name", ddl: "TEXT" },
+    { name: "subject_teachers_json", ddl: "TEXT NOT NULL DEFAULT '[]'" },
+    { name: "courses_json", ddl: "TEXT NOT NULL DEFAULT '[]'" },
+    { name: "timetable_json", ddl: "TEXT NOT NULL DEFAULT '[]'" },
+    { name: "fee_amount", ddl: "REAL" },
+    { name: "lms_url", ddl: "TEXT" },
+    { name: "class_performance_note", ddl: "TEXT" },
+    { name: "class_performance_updated_at", ddl: "TEXT" },
+    { name: "class_performance_updated_by", ddl: "TEXT" },
+    { name: "campus_id", ddl: "TEXT NOT NULL DEFAULT 'main'" },
+    { name: "status", ddl: "TEXT NOT NULL DEFAULT 'Active'" },
+    { name: "version", ddl: "INTEGER NOT NULL DEFAULT 1" },
+    { name: "created_by", ddl: "TEXT" },
+    { name: "updated_by", ddl: "TEXT" },
+    { name: "archived_at", ddl: "TEXT" },
+    { name: "archived_by", ddl: "TEXT" },
+    { name: "created_at", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "updated_at", ddl: "TEXT NOT NULL DEFAULT ''" },
+    { name: "deleted_at", ddl: "TEXT" },
   ],
   assignments: [
     { name: "school_id", ddl: "TEXT NOT NULL DEFAULT ''" },
@@ -482,6 +527,9 @@ const REQUIRED_INDEX_DEFINITIONS: Array<{ name: string; sql: string }> = [
   { name: "idx_payment_approvals_payment", sql: `CREATE INDEX IF NOT EXISTS idx_payment_approvals_payment ON payment_approvals(school_id, payment_id, created_at)` },
   { name: "idx_audit_logs_school_time", sql: `CREATE INDEX IF NOT EXISTS idx_audit_logs_school_time ON audit_logs(school_id, created_at DESC)` },
   { name: "idx_audit_logs_action", sql: `CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action, created_at DESC)` },
+  { name: "idx_classes_school_status", sql: `CREATE INDEX IF NOT EXISTS idx_classes_school_status ON classes(school_id, status, updated_at)` },
+  { name: "idx_classes_school_num_id", sql: `CREATE INDEX IF NOT EXISTS idx_classes_school_num_id ON classes(school_id, class_num_id)` },
+  { name: "idx_classes_school_name", sql: `CREATE INDEX IF NOT EXISTS idx_classes_school_name ON classes(school_id, name)` },
 ];
 
 const CORE_CREATE_TABLE_SQL: Record<string, string> = {
@@ -721,6 +769,35 @@ const CORE_CREATE_TABLE_SQL: Record<string, string> = {
     reason TEXT,
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
   )`,
+  classes: `CREATE TABLE IF NOT EXISTS classes (
+    id TEXT PRIMARY KEY,
+    school_id TEXT NOT NULL,
+    class_num_id INTEGER,
+    name TEXT NOT NULL,
+    level TEXT,
+    academic_year TEXT NOT NULL DEFAULT '2026',
+    class_teacher_id TEXT,
+    legacy_teacher_num_id INTEGER,
+    assigned_teacher_name TEXT,
+    subject_teachers_json TEXT NOT NULL DEFAULT '[]',
+    courses_json TEXT NOT NULL DEFAULT '[]',
+    timetable_json TEXT NOT NULL DEFAULT '[]',
+    fee_amount REAL,
+    lms_url TEXT,
+    class_performance_note TEXT,
+    class_performance_updated_at TEXT,
+    class_performance_updated_by TEXT,
+    campus_id TEXT NOT NULL DEFAULT 'main',
+    status TEXT NOT NULL DEFAULT 'Active' CHECK (status IN ('Active', 'Archived')),
+    version INTEGER NOT NULL DEFAULT 1,
+    created_by TEXT,
+    updated_by TEXT,
+    archived_at TEXT,
+    archived_by TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    deleted_at TEXT
+  )`,
 };
 
 async function executeBatchChunked(
@@ -735,7 +812,7 @@ async function executeBatchChunked(
 }
 
 interface StatusCheckSpec {
-  table: "schools" | "users" | "conflicts";
+  table: "schools" | "users" | "conflicts" | "classes";
   allowedValues: string[];
   insertTrigger: string;
   updateTrigger: string;
@@ -826,6 +903,31 @@ const STATUS_CHECK_SPECS: StatusCheckSpec[] = [
         SELECT RAISE(ABORT, 'CHECK constraint failed: conflicts.status');
       END`,
   },
+  {
+    table: "classes",
+    allowedValues: ["Active", "Archived"],
+    insertTrigger: "trg_classes_status_check_insert",
+    updateTrigger: "trg_classes_status_check_update",
+    ddlPattern: /CHECK\s*\(+\s*["`\[]?status["`\]]?\s+IN\s*\(/i,
+    normalizeSql: `UPDATE classes SET status = CASE
+      WHEN deleted_at IS NOT NULL OR LOWER(COALESCE(status, '')) = 'archived' THEN 'Archived'
+      ELSE 'Active'
+    END WHERE status IS NULL OR status NOT IN ('Active', 'Archived')`,
+    insertTriggerSql: `CREATE TRIGGER IF NOT EXISTS trg_classes_status_check_insert
+      BEFORE INSERT ON classes
+      FOR EACH ROW
+      WHEN NEW.status IS NULL OR NEW.status NOT IN ('Active', 'Archived')
+      BEGIN
+        SELECT RAISE(ABORT, 'CHECK constraint failed: classes.status');
+      END`,
+    updateTriggerSql: `CREATE TRIGGER IF NOT EXISTS trg_classes_status_check_update
+      BEFORE UPDATE OF status ON classes
+      FOR EACH ROW
+      WHEN NEW.status IS NULL OR NEW.status NOT IN ('Active', 'Archived')
+      BEGIN
+        SELECT RAISE(ABORT, 'CHECK constraint failed: classes.status');
+      END`,
+  },
 ];
 
 function hasStatusCheckEnforcement(
@@ -850,7 +952,7 @@ interface SchemaInspection {
   missingTables: string[];
   missingColumns: string[];
   missingIndexes: string[];
-  missingStatusCheckTables: Array<"schools" | "users" | "conflicts">;
+  missingStatusCheckTables: Array<"schools" | "users" | "conflicts" | "classes">;
   missingSubmissionUniqueIndex: boolean;
   hasLegacyOutbox: boolean;
   hasLegacyConflicts: boolean;
@@ -1014,6 +1116,9 @@ const EXPECTED_INDEX_SPECS: Array<{
   { name: "idx_payment_approvals_payment", table: "payment_approvals", unique: false, columns: ["school_id", "payment_id", "created_at"] },
   { name: "idx_audit_logs_school_time", table: "audit_logs", unique: false, columns: ["school_id", "created_at"] },
   { name: "idx_audit_logs_action", table: "audit_logs", unique: false, columns: ["action", "created_at"] },
+  { name: "idx_classes_school_status", table: "classes", unique: false, columns: ["school_id", "status", "updated_at"] },
+  { name: "idx_classes_school_num_id", table: "classes", unique: false, columns: ["school_id", "class_num_id"] },
+  { name: "idx_classes_school_name", table: "classes", unique: false, columns: ["school_id", "name"] },
 ];
 
 const EXPECTED_MODEL_SPECS: Record<string, ExpectedTableModelSpec> = {
@@ -1082,6 +1187,14 @@ const EXPECTED_MODEL_SPECS: Record<string, ExpectedTableModelSpec> = {
       { from: "actor_id", refTable: "users", refColumn: "id" },
     ],
     expectedConstraints: [],
+  },
+  classes: {
+    pkColumns: ["id"],
+    requiredColumns: ["id", "school_id", "class_num_id", "name", "status", "version", "updated_at"],
+    expectedForeignKeys: [],
+    expectedConstraints: [
+      { kind: "check", label: "status CHECK", pattern: /CHECK\s*\(+\s*["`\[]?status["`\]]?\s+IN\s*\(/i },
+    ],
   },
   assignments: {
     pkColumns: ["id"],
@@ -1601,7 +1714,7 @@ async function runDeepSchemaDiagnostics(db: D1Database) {
   }
   if (recommendations.length === 0) {
     recommendations.push(
-      "All 15 core tables, columns, primary/unique/check constraints, foreign keys, and indexes match the expected D1 models."
+      `All ${CORE_AUTH_TABLES.length} core tables, columns, primary/unique/check constraints, foreign keys, and indexes match the expected D1 models.`
     );
   }
 
@@ -2036,6 +2149,65 @@ async function runEnsureCoreSchema(db: D1Database): Promise<void> {
         // run normalize + BEFORE INSERT / BEFORE UPDATE triggers individually for maximum D1 compatibility.
         await runStatusTriggersIndividually(spec);
       }
+    }
+  }
+
+  // 4c. Idempotent backfill of legacy cloud_sync_records ('classes') into dedicated classes table
+  if (initial.missingTables.includes("classes") || initial.missingColumns.some((c) => c.startsWith("classes."))) {
+    try {
+      await db
+        .prepare(
+          `INSERT OR IGNORE INTO classes (
+             id, school_id, class_num_id, name, level, academic_year,
+             legacy_teacher_num_id, assigned_teacher_name, subject_teachers_json,
+             courses_json, timetable_json, fee_amount, lms_url,
+             class_performance_note, class_performance_updated_at, class_performance_updated_by,
+             campus_id, status, version, created_by, updated_by, archived_at, archived_by,
+             created_at, updated_at, deleted_at
+           )
+           SELECT
+             COALESCE(NULLIF(TRIM(json_extract(payload, '$.syncId')), ''), school_id || ':cls:' || record_id),
+             school_id,
+             CASE
+               WHEN json_extract(payload, '$.id') IS NOT NULL AND CAST(json_extract(payload, '$.id') AS INTEGER) > 0
+                 THEN CAST(json_extract(payload, '$.id') AS INTEGER)
+               WHEN CAST(record_id AS INTEGER) > 0
+                 THEN CAST(record_id AS INTEGER)
+               ELSE NULL
+             END,
+             COALESCE(NULLIF(TRIM(json_extract(payload, '$.name')), ''), 'Class ' || record_id),
+             json_extract(payload, '$.level'),
+             COALESCE(NULLIF(TRIM(json_extract(payload, '$.academicYear')), ''), '2026'),
+             CASE
+               WHEN json_extract(payload, '$.teacherId') IS NOT NULL AND CAST(json_extract(payload, '$.teacherId') AS INTEGER) > 0
+                 THEN CAST(json_extract(payload, '$.teacherId') AS INTEGER)
+               ELSE NULL
+             END,
+             json_extract(payload, '$.assignedTeacherName'),
+             COALESCE(NULLIF(json_extract(payload, '$.subjectTeachers'), ''), '[]'),
+             COALESCE(NULLIF(json_extract(payload, '$.courses'), ''), '[]'),
+             COALESCE(NULLIF(json_extract(payload, '$.timetable'), ''), '[]'),
+             CASE WHEN json_extract(payload, '$.feeAmount') IS NOT NULL THEN CAST(json_extract(payload, '$.feeAmount') AS REAL) ELSE NULL END,
+             json_extract(payload, '$.lmsUrl'),
+             json_extract(payload, '$.classPerformanceNote'),
+             json_extract(payload, '$.classPerformanceUpdatedAt'),
+             json_extract(payload, '$.classPerformanceUpdatedBy'),
+             COALESCE(NULLIF(TRIM(json_extract(payload, '$.campusId')), ''), 'main'),
+             CASE WHEN deleted_at IS NOT NULL OR LOWER(COALESCE(json_extract(payload, '$.status'), '')) = 'archived' THEN 'Archived' ELSE 'Active' END,
+             COALESCE(NULLIF(version, 0), 1),
+             updated_by,
+             updated_by,
+             CASE WHEN deleted_at IS NOT NULL THEN deleted_at ELSE json_extract(payload, '$.archivedAt') END,
+             CASE WHEN deleted_at IS NOT NULL THEN updated_by ELSE json_extract(payload, '$.archivedBy') END,
+             COALESCE(NULLIF(json_extract(payload, '$.createdAt'), ''), updated_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+             COALESCE(updated_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+             deleted_at
+           FROM cloud_sync_records
+           WHERE table_name = 'classes' AND json_valid(payload) = 1`
+        )
+        .run();
+    } catch (backfillErr) {
+      console.error("classes backfill skipped:", backfillErr);
     }
   }
 
@@ -2513,11 +2685,11 @@ async function resolveStudentIdentityFromCloud(
       .all<{ record_id: string; payload: string }>(),
     db
       .prepare(
-        `SELECT record_id, payload FROM cloud_sync_records
-         WHERE LOWER(school_id) = LOWER(?) AND table_name = 'classes' AND deleted_at IS NULL`
+        `SELECT id, class_num_id, name FROM classes
+         WHERE LOWER(school_id) = LOWER(?) AND deleted_at IS NULL AND status != 'Archived'`
       )
       .bind(schoolId)
-      .all<{ record_id: string; payload: string }>(),
+      .all<{ id: string; class_num_id: number | null; name: string }>(),
   ]);
 
   const parsedStudents: Array<{ recordId: string; data: Record<string, unknown> }> = [];
@@ -2584,13 +2756,11 @@ async function resolveStudentIdentityFromCloud(
     } else if (unlinked.length > 0) {
       const upperSixClassIds = new Set<string>();
       for (const row of classRows.results || []) {
-        try {
-          const data = JSON.parse(row.payload) as Record<string, unknown>;
-          if (isUpperSixLabel(data?.name)) {
-            upperSixClassIds.add(String(data.id ?? row.record_id));
+        if (isUpperSixLabel(row.name)) {
+          if (row.class_num_id !== null && row.class_num_id !== undefined) {
+            upperSixClassIds.add(String(row.class_num_id));
           }
-        } catch {
-          // ignore
+          upperSixClassIds.add(String(row.id));
         }
       }
       const upperSixCandidates = unlinked.filter((s) => {
@@ -3161,27 +3331,33 @@ async function resolveTeacherAccessFromCloud(
 
   const classRows = await db
     .prepare(
-      `SELECT record_id, payload FROM cloud_sync_records
-       WHERE LOWER(school_id) = LOWER(?) AND table_name = 'classes' AND deleted_at IS NULL`
+      `SELECT id, class_num_id, name, legacy_teacher_num_id, assigned_teacher_name,
+              subject_teachers_json, courses_json
+       FROM classes
+       WHERE LOWER(school_id) = LOWER(?) AND deleted_at IS NULL AND status != 'Archived'`
     )
     .bind(schoolId)
-    .all<{ record_id: string; payload: string }>();
+    .all<{
+      id: string;
+      class_num_id: number | null;
+      name: string;
+      legacy_teacher_num_id: number | null;
+      assigned_teacher_name: string | null;
+      subject_teachers_json: string | null;
+      courses_json: string | null;
+    }>();
 
   for (const row of classRows.results || []) {
     try {
-      const data = JSON.parse(row.payload) as Record<string, unknown>;
-      if (!data || typeof data !== "object") continue;
-      const cid = Number(data.id ?? row.record_id);
+      const cid = Number(row.class_num_id ?? row.id);
       if (!Number.isFinite(cid) || cid <= 0) continue;
 
-      if (teacherMatches({ teacherId: data.teacherId, teacherName: data.assignedTeacherName })) {
+      if (teacherMatches({ teacherId: row.legacy_teacher_num_id, teacherName: row.assigned_teacher_name })) {
         classIds.add(cid);
         homeroomClassIds.add(cid);
       }
 
-      const subjectTeachers = Array.isArray(data.subjectTeachers)
-        ? (data.subjectTeachers as Array<Record<string, unknown>>)
-        : [];
+      const subjectTeachers = safeParseJsonArray(row.subject_teachers_json);
       for (const st of subjectTeachers) {
         if (
           teacherMatches({
@@ -3199,9 +3375,7 @@ async function resolveTeacherAccessFromCloud(
         }
       }
 
-      const courses = Array.isArray(data.courses)
-        ? (data.courses as Array<Record<string, unknown>>)
-        : [];
+      const courses = safeParseJsonArray(row.courses_json);
       for (const co of courses) {
         if (teacherMatches({ teacherId: co.lecturerId, teacherName: co.lecturer })) {
           classIds.add(cid);
@@ -3227,6 +3401,172 @@ async function resolveTeacherClassIdsFromCloud(
 ): Promise<Set<number>> {
   const access = await resolveTeacherAccessFromCloud(db, schoolId, session);
   return access.classIds;
+}
+
+function safeParseJsonArray(raw: unknown): Array<Record<string, unknown>> {
+  if (Array.isArray(raw)) {
+    return raw.filter((item): item is Record<string, unknown> => !!item && typeof item === "object");
+  }
+  if (typeof raw !== "string" || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is Record<string, unknown> => !!item && typeof item === "object");
+  } catch {
+    return [];
+  }
+}
+
+function resolveStrictSchoolId(
+  session: SessionRow,
+  requestedSchoolId?: string | null
+): { schoolId: string | null; forbidden?: boolean } {
+  const isOwner = session.is_platform_owner === 1 || session.role === "PlatformOwner";
+  const requested = requestedSchoolId?.trim();
+  if (requested && !isOwner) {
+    if (!session.active_school_id || requested.toLowerCase() !== session.active_school_id.toLowerCase()) {
+      return { schoolId: null, forbidden: true };
+    }
+  }
+  if (isOwner && requested) return { schoolId: requested };
+  return { schoolId: session.active_school_id || (isOwner ? "comfort-academy" : null) };
+}
+
+interface ClassDbRow {
+  id: string;
+  school_id: string;
+  class_num_id: number | null;
+  name: string;
+  level: string | null;
+  academic_year: string | null;
+  class_teacher_id: string | null;
+  legacy_teacher_num_id: number | null;
+  assigned_teacher_name: string | null;
+  subject_teachers_json: string | null;
+  courses_json: string | null;
+  timetable_json: string | null;
+  fee_amount: number | null;
+  lms_url: string | null;
+  class_performance_note: string | null;
+  class_performance_updated_at: string | null;
+  class_performance_updated_by: string | null;
+  campus_id: string | null;
+  status: string | null;
+  version: number | null;
+  created_by: string | null;
+  updated_by: string | null;
+  archived_at: string | null;
+  archived_by: string | null;
+  created_at: string;
+  updated_at: string;
+  deleted_at: string | null;
+}
+
+function mapClassRowToClient(row: ClassDbRow) {
+  const numId =
+    row.class_num_id !== null && row.class_num_id !== undefined && Number(row.class_num_id) > 0
+      ? Number(row.class_num_id)
+      : undefined;
+  const isArchived = row.status === "Archived" || !!row.deleted_at;
+  return {
+    id: numId,
+    syncId: String(row.id),
+    schoolId: String(row.school_id),
+    campusId: row.campus_id || "main",
+    name: String(row.name || ""),
+    level: row.level || undefined,
+    academicYear: row.academic_year || "2026",
+    teacherId:
+      row.legacy_teacher_num_id !== null && row.legacy_teacher_num_id !== undefined
+        ? Number(row.legacy_teacher_num_id)
+        : undefined,
+    classTeacherId: row.class_teacher_id || undefined,
+    assignedTeacherName: row.assigned_teacher_name || undefined,
+    subjectTeachers: safeParseJsonArray(row.subject_teachers_json),
+    courses: safeParseJsonArray(row.courses_json),
+    timetable: safeParseJsonArray(row.timetable_json),
+    feeAmount:
+      row.fee_amount !== null && row.fee_amount !== undefined && Number.isFinite(Number(row.fee_amount))
+        ? Number(row.fee_amount)
+        : undefined,
+    lmsUrl: row.lms_url || undefined,
+    classPerformanceNote: row.class_performance_note || undefined,
+    classPerformanceUpdatedAt: row.class_performance_updated_at || undefined,
+    classPerformanceUpdatedBy: row.class_performance_updated_by || undefined,
+    status: (isArchived ? "Archived" : "Active") as "Active" | "Archived",
+    version: Number(row.version || 1),
+    syncStatus: "Synced" as const,
+    createdBy: row.created_by || undefined,
+    updatedBy: row.updated_by || undefined,
+    archivedAt: row.archived_at || row.deleted_at || undefined,
+    archivedBy: row.archived_by || undefined,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+async function nextClassNumIdForSchool(db: D1Database, schoolId: string): Promise<number> {
+  const row = await db
+    .prepare(
+      `SELECT COALESCE(MAX(class_num_id), 0) AS maxNum FROM classes WHERE LOWER(school_id) = LOWER(?)`
+    )
+    .bind(schoolId)
+    .first<{ maxNum: number }>();
+  return Math.max(0, Number(row?.maxNum || 0)) + 1;
+}
+
+async function findClassRowInSchool(
+  db: D1Database,
+  schoolId: string,
+  identifier: string
+): Promise<ClassDbRow | null> {
+  const clean = identifier.trim();
+  if (!clean) return null;
+  const numericCandidate = /^\d+$/.test(clean) ? Number(clean) : null;
+  if (numericCandidate !== null && Number.isFinite(numericCandidate)) {
+    return db
+      .prepare(
+        `SELECT * FROM classes
+         WHERE LOWER(school_id) = LOWER(?) AND (id = ? OR class_num_id = ?)
+         ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END
+         LIMIT 1`
+      )
+      .bind(schoolId, clean, numericCandidate, clean)
+      .first<ClassDbRow>();
+  }
+  return db
+    .prepare(
+      `SELECT * FROM classes WHERE LOWER(school_id) = LOWER(?) AND id = ? LIMIT 1`
+    )
+    .bind(schoolId, clean)
+    .first<ClassDbRow>();
+}
+
+function summarizeClassChanges(prev: ClassDbRow, next: Record<string, unknown>): string {
+  const changed: string[] = [];
+  if (next.name !== undefined && String(next.name).trim() !== String(prev.name || "")) changed.push("name");
+  if (next.assignedTeacherName !== undefined && String(next.assignedTeacherName || "") !== String(prev.assigned_teacher_name || "")) {
+    changed.push("teacher");
+  }
+  if (next.subjectTeachers !== undefined && JSON.stringify(safeParseJsonArray(next.subjectTeachers)) !== String(prev.subject_teachers_json || "[]")) {
+    changed.push("subjectTeachers");
+  }
+  if (next.courses !== undefined && JSON.stringify(safeParseJsonArray(next.courses)) !== String(prev.courses_json || "[]")) {
+    changed.push("courses");
+  }
+  if (next.timetable !== undefined && JSON.stringify(safeParseJsonArray(next.timetable)) !== String(prev.timetable_json || "[]")) {
+    changed.push("timetable");
+  }
+  if (next.feeAmount !== undefined && Number(next.feeAmount || 0) !== Number(prev.fee_amount || 0)) {
+    changed.push("feeAmount");
+  }
+  if (next.lmsUrl !== undefined && String(next.lmsUrl || "") !== String(prev.lms_url || "")) {
+    changed.push("lmsUrl");
+  }
+  if (next.classPerformanceNote !== undefined && String(next.classPerformanceNote || "") !== String(prev.class_performance_note || "")) {
+    changed.push("classPerformanceNote");
+  }
+  return changed.length > 0 ? changed.join(", ") : "metadata";
 }
 
 function noticeVisibleToUser(
@@ -3358,6 +3698,8 @@ async function computeSchoolSyncVersion(db: D1Database, schoolId: string): Promi
         `SELECT MAX(u) AS version FROM (
            SELECT MAX(updated_at) AS u FROM cloud_sync_records WHERE LOWER(school_id) = LOWER(?)
            UNION ALL
+           SELECT MAX(updated_at) AS u FROM classes WHERE LOWER(school_id) = LOWER(?)
+           UNION ALL
            SELECT MAX(updated_at) AS u FROM assignments WHERE LOWER(school_id) = LOWER(?)
            UNION ALL
            SELECT MAX(updated_at) AS u FROM assignment_submissions WHERE LOWER(school_id) = LOWER(?)
@@ -3372,7 +3714,7 @@ async function computeSchoolSyncVersion(db: D1Database, schoolId: string): Promi
            WHERE LOWER(m.school_id) = LOWER(?)
          )`
       )
-      .bind(schoolId, schoolId, schoolId, schoolId, schoolId, schoolId)
+      .bind(schoolId, schoolId, schoolId, schoolId, schoolId, schoolId, schoolId)
       .first<{ version: string | null }>();
     version = row?.version || "0";
   } catch (unionErr) {
@@ -3382,6 +3724,7 @@ async function computeSchoolSyncVersion(db: D1Database, schoolId: string): Promi
     cachedHealthMeta = null;
     const queries = [
       db.prepare(`SELECT MAX(updated_at) AS u FROM cloud_sync_records WHERE LOWER(school_id) = LOWER(?)`).bind(schoolId),
+      db.prepare(`SELECT MAX(updated_at) AS u FROM classes WHERE LOWER(school_id) = LOWER(?)`).bind(schoolId),
       db.prepare(`SELECT MAX(updated_at) AS u FROM assignments WHERE LOWER(school_id) = LOWER(?)`).bind(schoolId),
       db.prepare(`SELECT MAX(updated_at) AS u FROM assignment_submissions WHERE LOWER(school_id) = LOWER(?)`).bind(schoolId),
       db.prepare(`SELECT MAX(updated_at) AS u FROM schools WHERE LOWER(id) = LOWER(?)`).bind(schoolId),
@@ -4216,7 +4559,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           return noStoreJson({ error: "Forbidden" }, 403);
         }
 
-        const [schoolsRes, usersRes, syncRowsRes] = await Promise.all([
+        const [schoolsRes, usersRes, syncRowsRes, classCountsRes] = await Promise.all([
           env.DB.prepare(`SELECT id, status FROM schools WHERE deleted_at IS NULL`).all<{ id: string; status: string }>(),
           env.DB.prepare(
             `SELECT u.id, u.username, u.full_name, u.email, u.linked_student_ids_json, m.school_id, m.role
@@ -4235,8 +4578,11 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           env.DB.prepare(
             `SELECT school_id, table_name, record_id, payload
              FROM cloud_sync_records
-             WHERE deleted_at IS NULL AND table_name IN ('students', 'classes', 'staff', 'fees', 'paymentProofs')`
+             WHERE deleted_at IS NULL AND table_name IN ('students', 'staff', 'fees', 'paymentProofs')`
           ).all<{ school_id: string; table_name: string; record_id: string; payload: string }>(),
+          env.DB.prepare(
+            `SELECT school_id, COUNT(*) AS cnt FROM classes WHERE deleted_at IS NULL AND status != 'Archived' GROUP BY school_id`
+          ).all<{ school_id: string; cnt: number }>(),
         ]);
 
         const bySchool: Record<
@@ -4253,6 +4599,14 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
 
         for (const s of schoolsRes.results || []) {
           ensureSchoolBucket(s.id);
+        }
+
+        let totalClassesFromTable = 0;
+        for (const cc of classCountsRes.results || []) {
+          const bucket = ensureSchoolBucket(cc.school_id);
+          const countVal = Number(cc.cnt || 0);
+          bucket.classes += countVal;
+          totalClassesFromTable += countVal;
         }
 
         let totalUsers = 0;
@@ -4297,7 +4651,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           }
         }
 
-        let totalClasses = 0;
+        let totalClasses = totalClassesFromTable;
         let totalFeesCollected = 0;
         let totalPendingProofs = 0;
         const seenStudentKeysBySchool = new Map<string, Array<{ id: string; userId: string; username: string; nationalId: string; fullName: string }>>();
@@ -4346,9 +4700,6 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
             } catch {
               // ignore invalid JSON
             }
-          } else if (r.table_name === "classes") {
-            bucket.classes += 1;
-            totalClasses += 1;
           } else if (r.table_name === "staff") {
             try {
               const st = JSON.parse(r.payload) as Record<string, unknown>;
@@ -4656,6 +5007,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           "STUDENT_STATUS_CHANGED",
           "STUDENT_DOCUMENT_ADDED",
           "STUDENT_BULK_IMPORTED",
+          "TEACHER_ASSIGNED_TO_CLASS",
         ]);
         const HEALTH_AUDIT_ACTIONS = new Set(["HEALTH_NOTE_VIEWED", "HEALTH_NOTE_UPDATED"]);
         const STAFF_AUDIT_ROLES = new Set(["PlatformOwner", "TenantAdmin", "HeadTeacher", "Teacher"]);
@@ -4668,6 +5020,10 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         if (HEALTH_AUDIT_ACTIONS.has(action)) {
           if (!USER_MANAGER_ROLES.has(session.role)) {
             return noStoreJson({ error: "Forbidden: health note access is restricted." }, 403);
+          }
+        } else if (action === "TEACHER_ASSIGNED_TO_CLASS") {
+          if (!CLASS_WRITE_ROLES.has(session.role)) {
+            return noStoreJson({ error: "Forbidden" }, 403);
           }
         } else if (!STAFF_AUDIT_ROLES.has(session.role)) {
           return noStoreJson({ error: "Forbidden" }, 403);
@@ -5314,11 +5670,11 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
             .bind(schoolId)
             .all<{ record_id: string; payload: string }>(),
           env.DB.prepare(
-            `SELECT record_id, payload FROM cloud_sync_records
-             WHERE LOWER(school_id) = LOWER(?) AND table_name = 'classes' AND deleted_at IS NULL`
+            `SELECT id, class_num_id, name FROM classes
+             WHERE LOWER(school_id) = LOWER(?) AND deleted_at IS NULL AND status != 'Archived'`
           )
             .bind(schoolId)
-            .all<{ record_id: string; payload: string }>(),
+            .all<{ id: string; class_num_id: number | null; name: string }>(),
           env.DB.prepare(
             `SELECT record_id, payload FROM cloud_sync_records
              WHERE LOWER(school_id) = LOWER(?) AND table_name = 'fees' AND deleted_at IS NULL`
@@ -5329,13 +5685,8 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
 
         const classNameMap = new Map<number, string>();
         for (const r of classesRes.results || []) {
-          try {
-            const c = JSON.parse(r.payload) as Record<string, unknown>;
-            const cid = Number(c.id ?? r.record_id);
-            if (Number.isFinite(cid) && c.name) classNameMap.set(cid, String(c.name));
-          } catch {
-            // ignore
-          }
+          const cid = Number(r.class_num_id ?? r.id);
+          if (Number.isFinite(cid) && r.name) classNameMap.set(cid, String(r.name));
         }
 
         const studentsParsed: Array<Record<string, unknown>> = [];
@@ -6334,10 +6685,19 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         }
 
         const isRestrictedRole = session.role === "Student" || session.role === "Parent";
-        const publicTables = new Set(["classes", "notices", "calendarEvents", "settings"]);
-        const bursarTables = new Set(["classes", "students", "fees", "paymentProofs", "notices", "calendarEvents", "settings"]);
-        const admissionsTables = new Set(["classes", "students", "notices", "calendarEvents", "settings"]);
-        const teacherTables = new Set(["classes", "students", "staff", "attendance", "notices", "calendarEvents", "settings"]);
+        const publicTables = new Set(["classes", "notices", "calendarEvents", "settings", "academicTerms", "parentTeacherBookings"]);
+        const bursarTables = new Set([
+          "classes", "students", "fees", "paymentProofs", "notices", "calendarEvents", "settings",
+          "feeDiscountSettings", "academicTerms", "onboardingState",
+        ]);
+        const admissionsTables = new Set([
+          "classes", "students", "notices", "calendarEvents", "settings",
+          "academicTerms", "onboardingState",
+        ]);
+        const teacherTables = new Set([
+          "classes", "students", "staff", "attendance", "notices", "calendarEvents", "settings",
+          "academicTerms", "parentTeacherBookings", "onboardingState",
+        ]);
 
         const isVisible = (rec: {
           table: string;
@@ -6345,6 +6705,22 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           data: Record<string, unknown> | null;
           deletedAt?: string | null;
         }): boolean => {
+          if (rec.table === "onboardingState") {
+            const ownerId = String(rec.data?.userId || rec.recordId || "");
+            return !ownerId || ownerId === session.user_id || session.role === "PlatformOwner" || session.role === "TenantAdmin";
+          }
+          if (rec.table === "parentTeacherBookings" && !rec.deletedAt && rec.data) {
+            if (session.role === "Parent") {
+              const bookedBy = String(rec.data.parentUserId || "");
+              const sid = Number(rec.data.studentId);
+              return (
+                (!!bookedBy && bookedBy === session.user_id) ||
+                (Number.isFinite(sid) && !!parentIdentity?.studentIds.has(sid))
+              );
+            }
+            if (session.role === "Student") return false;
+            return true;
+          }
           if (rec.table === "notices" && !rec.deletedAt && rec.data) {
             const ids = studentIdentity?.studentIds || parentIdentity?.studentIds;
             if (!noticeVisibleToUser(rec.data, session.role, ids)) return false;
@@ -6356,10 +6732,8 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
               if (!teacherTables.has(rec.table)) return false;
               if (rec.deletedAt) return true;
               if (!rec.data) return false;
-              if (rec.table === "classes" && teacherClassIds) {
-                const cid = Number(rec.data.id ?? rec.recordId);
-                return teacherClassIds.has(cid);
-              }
+              // All Teachers in the same school can read all classes (approved Step 2 policy)
+              if (rec.table === "classes") return true;
               if (rec.table === "students" && teacherClassIds) {
                 const sd = rec.data.schoolData as Record<string, unknown> | undefined;
                 const cid = Number(sd?.classId ?? rec.data.classId);
@@ -6421,6 +6795,485 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         return { isVisible, studentIdentity, parentIdentity, teacherClassIds, teacherStudentIds };
       };
 
+      // -------------------------------------------------------------
+      // DEDICATED CLASSES REST API (Online-first, Soft-Archive, Optimistic Locking)
+      // Write roles: PlatformOwner, TenantAdmin, HeadTeacher, Teacher, Admissions
+      // Read roles: All authenticated same-school users
+      // Hard delete disabled (405 Method Not Allowed)
+      // -------------------------------------------------------------
+      if (url.pathname === "/api/classes" && request.method === "GET") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session) return noStoreJson({ error: "Authentication required." }, 401);
+
+        const scope = resolveStrictSchoolId(session, url.searchParams.get("schoolId"));
+        if (scope.forbidden) {
+          return noStoreJson({ error: "Forbidden: cannot access another school's classes." }, 403);
+        }
+        const schoolId = scope.schoolId;
+        if (!schoolId) {
+          return noStoreJson({ error: "No active school bound to this session." }, 400);
+        }
+
+        const includeArchived =
+          url.searchParams.get("includeArchived") === "1" &&
+          (CLASS_WRITE_ROLES.has(session.role) || session.role === "Bursar");
+
+        const { results } = await env.DB.prepare(
+          includeArchived
+            ? `SELECT * FROM classes WHERE LOWER(school_id) = LOWER(?) ORDER BY COALESCE(class_num_id, 999999) ASC, name ASC`
+            : `SELECT * FROM classes WHERE LOWER(school_id) = LOWER(?) AND deleted_at IS NULL AND status != 'Archived' ORDER BY COALESCE(class_num_id, 999999) ASC, name ASC`
+        )
+          .bind(schoolId)
+          .all<ClassDbRow>();
+
+        return noStoreJson({
+          schoolId,
+          serverTime: nowIso(),
+          classes: (results || []).map(mapClassRowToClient),
+        });
+      }
+
+      if (url.pathname === "/api/classes" && request.method === "POST") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session) return noStoreJson({ error: "Authentication required." }, 401);
+        if (!CLASS_WRITE_ROLES.has(session.role)) {
+          return noStoreJson(
+            { error: "Forbidden: your role cannot create or modify classes.", code: "FORBIDDEN_CLASS_WRITE" },
+            403
+          );
+        }
+
+        const body = await readJson<Record<string, unknown>>(request);
+        const scope = resolveStrictSchoolId(session, typeof body?.schoolId === "string" ? body.schoolId : undefined);
+        if (scope.forbidden) {
+          return noStoreJson({ error: "Forbidden: cannot create classes in another school." }, 403);
+        }
+        const schoolId = scope.schoolId;
+        if (!schoolId) {
+          return noStoreJson({ error: "No active school bound to this session." }, 400);
+        }
+
+        const name = String(body?.name || "").trim();
+        if (!name || name.length > 120) {
+          return noStoreJson({ error: "Class name is required (max 120 characters)." }, 400);
+        }
+
+        const ts = nowIso();
+        const requestedSyncId =
+          typeof body?.syncId === "string" && body.syncId.trim() && body.syncId.trim().length <= 120
+            ? body.syncId.trim()
+            : "";
+        const classId = requestedSyncId || `cls-${crypto.randomUUID()}`;
+
+        // Prevent cross-school overwrite if caller supplied an existing ID
+        const existingGlobal = await env.DB.prepare(`SELECT id, school_id FROM classes WHERE id = ? LIMIT 1`)
+          .bind(classId)
+          .first<{ id: string; school_id: string }>();
+        if (existingGlobal && existingGlobal.school_id.toLowerCase() !== schoolId.toLowerCase()) {
+          return noStoreJson({ error: "Forbidden: class identifier belongs to another school." }, 403);
+        }
+        if (existingGlobal) {
+          const existingRow = await env.DB.prepare(`SELECT * FROM classes WHERE id = ? LIMIT 1`)
+            .bind(classId)
+            .first<ClassDbRow>();
+          return noStoreJson(
+            {
+              ok: true,
+              class: existingRow ? mapClassRowToClient(existingRow) : null,
+              idempotentDuplicate: true,
+            },
+            200
+          );
+        }
+
+        const classNumId = await nextClassNumIdForSchool(env.DB, schoolId);
+        const legacyTeacherNumId =
+          body?.teacherId !== undefined && Number.isFinite(Number(body.teacherId)) && Number(body.teacherId) > 0
+            ? Number(body.teacherId)
+            : null;
+        const feeAmount =
+          body?.feeAmount !== undefined && body?.feeAmount !== null && body?.feeAmount !== "" && Number.isFinite(Number(body.feeAmount))
+            ? Number(body.feeAmount)
+            : null;
+        const subjectTeachersJson = JSON.stringify(safeParseJsonArray(body?.subjectTeachers));
+        const coursesJson = JSON.stringify(safeParseJsonArray(body?.courses));
+        const timetableJson = JSON.stringify(safeParseJsonArray(body?.timetable));
+        const campusId = String(body?.campusId || "main").trim() || "main";
+        const academicYear = String(body?.academicYear || new Date().getUTCFullYear()).trim() || "2026";
+        const level = body?.level ? String(body.level).trim() : null;
+        const assignedTeacherName = body?.assignedTeacherName ? String(body.assignedTeacherName).trim() : null;
+        const lmsUrl = body?.lmsUrl ? String(body.lmsUrl).trim() : null;
+        const classPerformanceNote = body?.classPerformanceNote ? String(body.classPerformanceNote).trim() : null;
+
+        await env.DB.batch([
+          env.DB.prepare(
+            `INSERT INTO classes (
+               id, school_id, class_num_id, name, level, academic_year,
+               legacy_teacher_num_id, assigned_teacher_name, subject_teachers_json,
+               courses_json, timetable_json, fee_amount, lms_url,
+               class_performance_note, class_performance_updated_at, class_performance_updated_by,
+               campus_id, status, version, created_by, updated_by, created_at, updated_at, deleted_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Active', 1, ?, ?, ?, ?, NULL)`
+          ).bind(
+            classId,
+            schoolId,
+            classNumId,
+            name,
+            level,
+            academicYear,
+            legacyTeacherNumId,
+            assignedTeacherName,
+            subjectTeachersJson,
+            coursesJson,
+            timetableJson,
+            feeAmount,
+            lmsUrl,
+            classPerformanceNote,
+            classPerformanceNote ? ts : null,
+            classPerformanceNote ? session.full_name || session.user_id : null,
+            campusId,
+            session.user_id,
+            session.user_id,
+            ts,
+            ts
+          ),
+          appendChangeLogStmt(env.DB, {
+            schoolId,
+            entity: "classes",
+            recordId: classId,
+            operation: "upsert",
+            time: ts,
+            updatedBy: session.user_id,
+          }),
+          writeAuditStmt(env.DB, {
+            schoolId,
+            actorId: session.user_id,
+            actorName: session.full_name,
+            action: "CLASS_CREATED",
+            entityType: "classes",
+            entityId: classId,
+            details: `Created class "${name}" (#${classNumId}) [v1]`,
+            request,
+            time: ts,
+          }),
+        ]);
+
+        const created = await env.DB.prepare(`SELECT * FROM classes WHERE id = ? LIMIT 1`)
+          .bind(classId)
+          .first<ClassDbRow>();
+
+        return noStoreJson(
+          {
+            ok: true,
+            serverTime: ts,
+            class: created ? mapClassRowToClient(created) : null,
+          },
+          201
+        );
+      }
+
+      const classArchiveMatch = url.pathname.match(/^\/api\/classes\/([^/]+)\/(archive|restore)$/);
+      if (classArchiveMatch && request.method === "POST") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session) return noStoreJson({ error: "Authentication required." }, 401);
+        if (!CLASS_WRITE_ROLES.has(session.role)) {
+          return noStoreJson(
+            { error: "Forbidden: your role cannot archive or restore classes.", code: "FORBIDDEN_CLASS_WRITE" },
+            403
+          );
+        }
+
+        const classIdentifier = decodeURIComponent(classArchiveMatch[1]);
+        const action = classArchiveMatch[2];
+        const body = await readJson<{ schoolId?: string; baseVersion?: number }>(request);
+        const scope = resolveStrictSchoolId(session, body?.schoolId || url.searchParams.get("schoolId"));
+        if (scope.forbidden) {
+          return noStoreJson({ error: "Forbidden: cannot modify another school's class." }, 403);
+        }
+        const schoolId = scope.schoolId;
+        if (!schoolId) return noStoreJson({ error: "No active school bound to this session." }, 400);
+
+        const existing = await findClassRowInSchool(env.DB, schoolId, classIdentifier);
+        if (!existing) {
+          return noStoreJson({ error: "Class not found in this school." }, 404);
+        }
+
+        const currentVersion = Number(existing.version || 1);
+        if (body?.baseVersion !== undefined && Number.isFinite(Number(body.baseVersion)) && Number(body.baseVersion) !== currentVersion) {
+          return noStoreJson(
+            {
+              error: `This class was updated by another user (server v${currentVersion}, your copy v${body.baseVersion}). Reload before saving.`,
+              code: "VERSION_CONFLICT",
+              serverVersion: currentVersion,
+              updatedBy: existing.updated_by,
+              updatedAt: existing.updated_at,
+              current: mapClassRowToClient(existing),
+            },
+            409
+          );
+        }
+
+        const ts = nowIso();
+        const isArchive = action === "archive";
+        const nextStatus = isArchive ? "Archived" : "Active";
+        const nextVersion = currentVersion + 1;
+
+        await env.DB.batch([
+          env.DB.prepare(
+            `UPDATE classes
+             SET status = ?,
+                 archived_at = ?,
+                 archived_by = ?,
+                 deleted_at = ?,
+                 updated_at = ?,
+                 updated_by = ?,
+                 version = ?
+             WHERE id = ? AND LOWER(school_id) = LOWER(?)`
+          ).bind(
+            nextStatus,
+            isArchive ? ts : null,
+            isArchive ? session.user_id : null,
+            isArchive ? ts : null,
+            ts,
+            session.user_id,
+            nextVersion,
+            existing.id,
+            schoolId
+          ),
+          appendChangeLogStmt(env.DB, {
+            schoolId,
+            entity: "classes",
+            recordId: existing.id,
+            operation: isArchive ? "delete" : "upsert",
+            time: ts,
+            updatedBy: session.user_id,
+          }),
+          writeAuditStmt(env.DB, {
+            schoolId,
+            actorId: session.user_id,
+            actorName: session.full_name,
+            action: isArchive ? "CLASS_ARCHIVED" : "CLASS_RESTORED",
+            entityType: "classes",
+            entityId: existing.id,
+            details: `${isArchive ? "Archived" : "Restored"} class "${existing.name}" (#${existing.class_num_id ?? existing.id}) [v${nextVersion}]`,
+            request,
+            time: ts,
+          }),
+        ]);
+
+        const updated = await env.DB.prepare(`SELECT * FROM classes WHERE id = ? LIMIT 1`)
+          .bind(existing.id)
+          .first<ClassDbRow>();
+
+        return noStoreJson({
+          ok: true,
+          serverTime: ts,
+          class: updated ? mapClassRowToClient(updated) : null,
+        });
+      }
+
+      const classIdMatch = url.pathname.match(/^\/api\/classes\/([^/]+)$/);
+      if (classIdMatch && request.method === "GET") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session) return noStoreJson({ error: "Authentication required." }, 401);
+        const scope = resolveStrictSchoolId(session, url.searchParams.get("schoolId"));
+        if (scope.forbidden) {
+          return noStoreJson({ error: "Forbidden: cannot access another school's class." }, 403);
+        }
+        if (!scope.schoolId) return noStoreJson({ error: "No active school bound to this session." }, 400);
+
+        const existing = await findClassRowInSchool(env.DB, scope.schoolId, decodeURIComponent(classIdMatch[1]));
+        if (!existing) return noStoreJson({ error: "Class not found in this school." }, 404);
+        return noStoreJson({ ok: true, class: mapClassRowToClient(existing) });
+      }
+
+      if (classIdMatch && request.method === "PATCH") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session) return noStoreJson({ error: "Authentication required." }, 401);
+        if (!CLASS_WRITE_ROLES.has(session.role)) {
+          return noStoreJson(
+            { error: "Forbidden: your role cannot create or modify classes.", code: "FORBIDDEN_CLASS_WRITE" },
+            403
+          );
+        }
+
+        const body = await readJson<Record<string, unknown>>(request);
+        const scope = resolveStrictSchoolId(session, typeof body?.schoolId === "string" ? body.schoolId : url.searchParams.get("schoolId"));
+        if (scope.forbidden) {
+          return noStoreJson({ error: "Forbidden: cannot modify another school's class." }, 403);
+        }
+        const schoolId = scope.schoolId;
+        if (!schoolId) return noStoreJson({ error: "No active school bound to this session." }, 400);
+
+        const classIdentifier = decodeURIComponent(classIdMatch[1]);
+        const existing = await findClassRowInSchool(env.DB, schoolId, classIdentifier);
+        if (!existing) return noStoreJson({ error: "Class not found in this school." }, 404);
+
+        const currentVersion = Number(existing.version || 1);
+        const baseVersion =
+          body?.baseVersion !== undefined && Number.isFinite(Number(body.baseVersion))
+            ? Number(body.baseVersion)
+            : undefined;
+        const forceOverwrite = body?.force === true;
+
+        if (!forceOverwrite && baseVersion !== undefined && baseVersion !== currentVersion) {
+          return noStoreJson(
+            {
+              error: `Another user edited "${existing.name}" first (server v${currentVersion}, your copy v${baseVersion}). Review the latest version before saving.`,
+              code: "VERSION_CONFLICT",
+              serverVersion: currentVersion,
+              updatedBy: existing.updated_by,
+              updatedAt: existing.updated_at,
+              current: mapClassRowToClient(existing),
+            },
+            409
+          );
+        }
+
+        const nextName =
+          body?.name !== undefined ? String(body.name).trim() : existing.name;
+        if (!nextName || nextName.length > 120) {
+          return noStoreJson({ error: "Class name is required (max 120 characters)." }, 400);
+        }
+
+        const ts = nowIso();
+        const nextVersion = currentVersion + 1;
+        const nextLevel = body?.level !== undefined ? (body.level ? String(body.level).trim() : null) : existing.level;
+        const nextAcademicYear =
+          body?.academicYear !== undefined ? String(body.academicYear || "2026").trim() || "2026" : existing.academic_year || "2026";
+        const nextTeacherId =
+          body?.teacherId !== undefined
+            ? Number.isFinite(Number(body.teacherId)) && Number(body.teacherId) > 0
+              ? Number(body.teacherId)
+              : null
+            : existing.legacy_teacher_num_id;
+        const nextTeacherName =
+          body?.assignedTeacherName !== undefined
+            ? body.assignedTeacherName
+              ? String(body.assignedTeacherName).trim()
+              : null
+            : existing.assigned_teacher_name;
+        const nextSubjectTeachers =
+          body?.subjectTeachers !== undefined
+            ? JSON.stringify(safeParseJsonArray(body.subjectTeachers))
+            : existing.subject_teachers_json || "[]";
+        const nextCourses =
+          body?.courses !== undefined
+            ? JSON.stringify(safeParseJsonArray(body.courses))
+            : existing.courses_json || "[]";
+        const nextTimetable =
+          body?.timetable !== undefined
+            ? JSON.stringify(safeParseJsonArray(body.timetable))
+            : existing.timetable_json || "[]";
+        const nextFeeAmount =
+          body?.feeAmount !== undefined
+            ? body.feeAmount === null || body.feeAmount === "" || !Number.isFinite(Number(body.feeAmount))
+              ? null
+              : Number(body.feeAmount)
+            : existing.fee_amount;
+        const nextLmsUrl =
+          body?.lmsUrl !== undefined ? (body.lmsUrl ? String(body.lmsUrl).trim() : null) : existing.lms_url;
+        const perfProvided = body?.classPerformanceNote !== undefined;
+        const nextPerfNote = perfProvided
+          ? body?.classPerformanceNote
+            ? String(body.classPerformanceNote).trim()
+            : null
+          : existing.class_performance_note;
+        const nextPerfAt = perfProvided ? ts : existing.class_performance_updated_at;
+        const nextPerfBy = perfProvided ? session.full_name || session.user_id : existing.class_performance_updated_by;
+        const nextCampusId =
+          body?.campusId !== undefined ? String(body.campusId || "main").trim() || "main" : existing.campus_id || "main";
+        const changedFields = summarizeClassChanges(existing, body || {});
+
+        await env.DB.batch([
+          env.DB.prepare(
+            `UPDATE classes
+             SET name = ?,
+                 level = ?,
+                 academic_year = ?,
+                 legacy_teacher_num_id = ?,
+                 assigned_teacher_name = ?,
+                 subject_teachers_json = ?,
+                 courses_json = ?,
+                 timetable_json = ?,
+                 fee_amount = ?,
+                 lms_url = ?,
+                 class_performance_note = ?,
+                 class_performance_updated_at = ?,
+                 class_performance_updated_by = ?,
+                 campus_id = ?,
+                 version = ?,
+                 updated_by = ?,
+                 updated_at = ?
+             WHERE id = ? AND LOWER(school_id) = LOWER(?)`
+          ).bind(
+            nextName,
+            nextLevel,
+            nextAcademicYear,
+            nextTeacherId,
+            nextTeacherName,
+            nextSubjectTeachers,
+            nextCourses,
+            nextTimetable,
+            nextFeeAmount,
+            nextLmsUrl,
+            nextPerfNote,
+            nextPerfAt,
+            nextPerfBy,
+            nextCampusId,
+            nextVersion,
+            session.user_id,
+            ts,
+            existing.id,
+            schoolId
+          ),
+          appendChangeLogStmt(env.DB, {
+            schoolId,
+            entity: "classes",
+            recordId: existing.id,
+            operation: "upsert",
+            time: ts,
+            updatedBy: session.user_id,
+          }),
+          writeAuditStmt(env.DB, {
+            schoolId,
+            actorId: session.user_id,
+            actorName: session.full_name,
+            action: forceOverwrite ? "CLASS_UPDATED_OVERWRITE" : "CLASS_UPDATED",
+            entityType: "classes",
+            entityId: existing.id,
+            details: `Updated class "${nextName}" (#${existing.class_num_id ?? existing.id}) [v${currentVersion} -> v${nextVersion}]. Changed: ${changedFields}.`,
+            request,
+            time: ts,
+          }),
+        ]);
+
+        const updated = await env.DB.prepare(`SELECT * FROM classes WHERE id = ? LIMIT 1`)
+          .bind(existing.id)
+          .first<ClassDbRow>();
+
+        return noStoreJson({
+          ok: true,
+          serverTime: ts,
+          class: updated ? mapClassRowToClient(updated) : null,
+        });
+      }
+
+      if (classIdMatch && request.method === "DELETE") {
+        const session = await getAuthenticatedSession(request, env);
+        if (!session) return noStoreJson({ error: "Authentication required." }, 401);
+        if (!CLASS_WRITE_ROLES.has(session.role)) {
+          return noStoreJson(
+            { error: "Forbidden: your role cannot modify classes.", code: "FORBIDDEN_CLASS_WRITE" },
+            403
+          );
+        }
+        return noStoreJson(
+          { error: "Hard delete is disabled for classes. Use POST /api/classes/:id/archive instead.", code: "HARD_DELETE_DISABLED" },
+          405
+        );
+      }
+
       // GET /api/sync/pull?since=<ISO>&schoolId=<optional for PlatformOwner>
       if (url.pathname === "/api/sync/pull" && request.method === "GET") {
         const session = await getAuthenticatedSession(request, env);
@@ -6437,7 +7290,6 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         const serverTime = nowIso();
 
         const ALLOWED_PULL_TABLES = new Set([
-          "classes",
           "students",
           "staff",
           "fees",
@@ -6446,6 +7298,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           "attendance",
           "calendarEvents",
           "settings",
+          ...Array.from(EXTRA_SYNCED_ENTITIES),
         ]);
 
         const sql = sinceWithOverlap
@@ -6460,7 +7313,11 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
              ORDER BY updated_at ASC
              LIMIT 5000`;
 
-        const [rows, version, rlsCtx] = await Promise.all([
+        const classesSql = sinceWithOverlap
+          ? `SELECT * FROM classes WHERE LOWER(school_id) = LOWER(?) AND updated_at > ? ORDER BY updated_at ASC LIMIT 1000`
+          : `SELECT * FROM classes WHERE LOWER(school_id) = LOWER(?) ORDER BY updated_at ASC LIMIT 1000`;
+
+        const [rows, classRows, version, rlsCtx] = await Promise.all([
           sinceWithOverlap
             ? env.DB.prepare(sql).bind(schoolId, sinceWithOverlap).all<{
                 table_name: string;
@@ -6480,11 +7337,14 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
                 updated_by: string | null;
                 version: number | null;
               }>(),
+          sinceWithOverlap
+            ? env.DB.prepare(classesSql).bind(schoolId, sinceWithOverlap).all<ClassDbRow>()
+            : env.DB.prepare(classesSql).bind(schoolId).all<ClassDbRow>(),
           computeSchoolSyncVersion(env.DB, schoolId),
           buildCloudSyncRlsContext(schoolId, session),
         ]);
 
-        const records = (rows.results || [])
+        const csrRecords = (rows.results || [])
           .filter((row) => ALLOWED_PULL_TABLES.has(row.table_name))
           .map((row) => {
             let data: Record<string, unknown> | null = null;
@@ -6504,6 +7364,21 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
             };
           })
           .filter((rec) => rlsCtx.isVisible(rec));
+
+        const classRecords = (classRows.results || []).map((row) => {
+          const mapped = mapClassRowToClient(row);
+          return {
+            table: "classes",
+            recordId: String(row.id),
+            data: mapped as unknown as Record<string, unknown>,
+            version: Number(row.version || 1),
+            updatedAt: row.updated_at,
+            deletedAt: row.deleted_at || (row.status === "Archived" ? row.archived_at || row.updated_at : null),
+            updatedBy: row.updated_by,
+          };
+        });
+
+        const records = [...classRecords, ...csrRecords];
 
         return noStoreJson({
           serverTime,
@@ -6552,16 +7427,19 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
 
         const allowedByRole = new Set<string>(
           isAdminRole
-            ? ["classes", "students", "staff", "fees", "paymentProofs", "notices", "attendance", "calendarEvents", "settings"]
+            ? [
+                "classes", "students", "staff", "fees", "paymentProofs", "notices", "attendance",
+                "calendarEvents", "settings", ...Array.from(EXTRA_SYNCED_ENTITIES),
+              ]
             : session.role === "Bursar"
-              ? ["fees", "paymentProofs"]
+              ? ["fees", "paymentProofs", "feeDiscountSettings", "onboardingState"]
               : session.role === "Teacher"
-                ? ["classes", "students", "attendance", "notices", "calendarEvents"]
+                ? ["classes", "students", "attendance", "notices", "calendarEvents", "parentTeacherBookings", "onboardingState"]
                 : session.role === "Admissions"
-                  ? ["students", "classes", "notices"]
+                  ? ["students", "classes", "notices", "onboardingState"]
                   : session.role === "Parent"
-                    ? ["paymentProofs"]
-                    : []
+                    ? ["paymentProofs", "parentTeacherBookings", "onboardingState"]
+                    : ["onboardingState"]
         );
 
         const teacherClassIds =
@@ -6583,12 +7461,142 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
 
           const dataObj = m.data && typeof m.data === "object" ? { ...m.data } : {};
 
+          if (table === "onboardingState") {
+            const ownerId = String(dataObj.userId || recordId).trim();
+            if (ownerId !== session.user_id && !isAdminRole) continue;
+            dataObj.userId = ownerId || session.user_id;
+          }
+
+          // Enforce dedicated classes table writes (no hard delete — archive instead; all CLASS_WRITE_ROLES can write school classes)
+          if (table === "classes") {
+            if (!CLASS_WRITE_ROLES.has(session.role)) continue;
+            const syncIdCandidate =
+              typeof dataObj.syncId === "string" && dataObj.syncId.trim()
+                ? dataObj.syncId.trim()
+                : recordId;
+            const existingCls = await findClassRowInSchool(env.DB, schoolId, syncIdCandidate);
+            const isArchive = !!m.deleted || dataObj.status === "Archived";
+            if (existingCls) {
+              const nextVersion = Number(existingCls.version || 1) + 1;
+              stmts.push(
+                env.DB.prepare(
+                  `UPDATE classes
+                   SET name = ?, level = ?, academic_year = ?, legacy_teacher_num_id = ?,
+                       assigned_teacher_name = ?, subject_teachers_json = ?, courses_json = ?,
+                       timetable_json = ?, fee_amount = ?, lms_url = ?, class_performance_note = ?,
+                       class_performance_updated_at = ?, class_performance_updated_by = ?,
+                       campus_id = ?, status = ?, archived_at = ?, archived_by = ?, deleted_at = ?,
+                       version = ?, updated_by = ?, updated_at = ?
+                   WHERE id = ? AND LOWER(school_id) = LOWER(?)`
+                ).bind(
+                  dataObj.name !== undefined ? String(dataObj.name).trim() || existingCls.name : existingCls.name,
+                  dataObj.level !== undefined ? (dataObj.level ? String(dataObj.level).trim() : null) : existingCls.level,
+                  dataObj.academicYear !== undefined ? String(dataObj.academicYear || "2026").trim() : existingCls.academic_year || "2026",
+                  dataObj.teacherId !== undefined && Number.isFinite(Number(dataObj.teacherId)) && Number(dataObj.teacherId) > 0 ? Number(dataObj.teacherId) : existingCls.legacy_teacher_num_id,
+                  dataObj.assignedTeacherName !== undefined ? (dataObj.assignedTeacherName ? String(dataObj.assignedTeacherName).trim() : null) : existingCls.assigned_teacher_name,
+                  dataObj.subjectTeachers !== undefined ? JSON.stringify(safeParseJsonArray(dataObj.subjectTeachers)) : existingCls.subject_teachers_json || "[]",
+                  dataObj.courses !== undefined ? JSON.stringify(safeParseJsonArray(dataObj.courses)) : existingCls.courses_json || "[]",
+                  dataObj.timetable !== undefined ? JSON.stringify(safeParseJsonArray(dataObj.timetable)) : existingCls.timetable_json || "[]",
+                  dataObj.feeAmount !== undefined && Number.isFinite(Number(dataObj.feeAmount)) ? Number(dataObj.feeAmount) : existingCls.fee_amount,
+                  dataObj.lmsUrl !== undefined ? (dataObj.lmsUrl ? String(dataObj.lmsUrl).trim() : null) : existingCls.lms_url,
+                  dataObj.classPerformanceNote !== undefined ? (dataObj.classPerformanceNote ? String(dataObj.classPerformanceNote).trim() : null) : existingCls.class_performance_note,
+                  dataObj.classPerformanceNote !== undefined ? serverTime : existingCls.class_performance_updated_at,
+                  dataObj.classPerformanceNote !== undefined ? session.full_name || session.user_id : existingCls.class_performance_updated_by,
+                  dataObj.campusId !== undefined ? String(dataObj.campusId || "main").trim() : existingCls.campus_id || "main",
+                  isArchive ? "Archived" : "Active",
+                  isArchive ? serverTime : null,
+                  isArchive ? session.user_id : null,
+                  isArchive ? serverTime : null,
+                  nextVersion,
+                  session.user_id,
+                  serverTime,
+                  existingCls.id,
+                  schoolId
+                )
+              );
+              stmts.push(
+                appendChangeLogStmt(env.DB, {
+                  schoolId,
+                  entity: "classes",
+                  recordId: existingCls.id,
+                  operation: isArchive ? "delete" : "upsert",
+                  time: serverTime,
+                  updatedBy: session.user_id,
+                }),
+                writeAuditStmt(env.DB, {
+                  schoolId,
+                  actorId: session.user_id,
+                  actorName: session.full_name,
+                  action: isArchive ? "SYNC_ARCHIVE_CLASS" : "SYNC_UPDATE_CLASS",
+                  entityType: "classes",
+                  entityId: existingCls.id,
+                  details: `${isArchive ? "Archived" : "Updated"} class "${existingCls.name}" via sync [v${nextVersion}].`,
+                  request,
+                  time: serverTime,
+                })
+              );
+              applied += 1;
+              continue;
+            }
+            if (isArchive) continue;
+            const newId = syncIdCandidate.startsWith("cls-") ? syncIdCandidate : `cls-${crypto.randomUUID()}`;
+            const numId = await nextClassNumIdForSchool(env.DB, schoolId);
+            const clsName = String(dataObj.name || "Untitled Class").trim();
+            stmts.push(
+              env.DB.prepare(
+                `INSERT INTO classes (
+                   id, school_id, class_num_id, name, level, academic_year,
+                   legacy_teacher_num_id, assigned_teacher_name, subject_teachers_json,
+                   courses_json, timetable_json, fee_amount, lms_url,
+                   class_performance_note, campus_id, status, version, created_by, updated_by, created_at, updated_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Active', 1, ?, ?, ?, ?)`
+              ).bind(
+                newId,
+                schoolId,
+                numId,
+                clsName,
+                dataObj.level ? String(dataObj.level).trim() : null,
+                String(dataObj.academicYear || new Date().getUTCFullYear()).trim(),
+                Number.isFinite(Number(dataObj.teacherId)) && Number(dataObj.teacherId) > 0 ? Number(dataObj.teacherId) : null,
+                dataObj.assignedTeacherName ? String(dataObj.assignedTeacherName).trim() : null,
+                JSON.stringify(safeParseJsonArray(dataObj.subjectTeachers)),
+                JSON.stringify(safeParseJsonArray(dataObj.courses)),
+                JSON.stringify(safeParseJsonArray(dataObj.timetable)),
+                Number.isFinite(Number(dataObj.feeAmount)) ? Number(dataObj.feeAmount) : null,
+                dataObj.lmsUrl ? String(dataObj.lmsUrl).trim() : null,
+                dataObj.classPerformanceNote ? String(dataObj.classPerformanceNote).trim() : null,
+                String(dataObj.campusId || "main").trim() || "main",
+                session.user_id,
+                session.user_id,
+                serverTime,
+                serverTime
+              ),
+              appendChangeLogStmt(env.DB, {
+                schoolId,
+                entity: "classes",
+                recordId: newId,
+                operation: "upsert",
+                time: serverTime,
+                updatedBy: session.user_id,
+              }),
+              writeAuditStmt(env.DB, {
+                schoolId,
+                actorId: session.user_id,
+                actorName: session.full_name,
+                action: "SYNC_CREATE_CLASS",
+                entityType: "classes",
+                entityId: newId,
+                details: `Created class "${clsName}" (#${numId}) via sync [v1].`,
+                request,
+                time: serverTime,
+              })
+            );
+            applied += 1;
+            continue;
+          }
+
           // Enforce row-level write authorization
           if (session.role === "Teacher" && teacherClassIds && !m.deleted) {
-            if (table === "classes") {
-              const cid = Number(dataObj.id ?? recordId);
-              if (Number.isFinite(cid) && teacherClassIds.size > 0 && !teacherClassIds.has(cid)) continue;
-            }
             if (table === "students") {
               const sd = dataObj.schoolData as Record<string, unknown> | undefined;
               const cid = Number(sd?.classId ?? dataObj.classId);
@@ -6598,6 +7606,9 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
               const cid = Number(dataObj.classId);
               if (Number.isFinite(cid) && !teacherClassIds.has(cid)) continue;
             }
+          }
+          if (session.role === "Parent" && parentIdentity && table === "parentTeacherBookings") {
+            dataObj.parentUserId = session.user_id;
           }
           if (session.role === "Parent" && parentIdentity && table === "paymentProofs") {
             const sid = Number(dataObj.studentId);
@@ -7118,27 +8129,49 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
 
         const latestSeq = Number(latestRow?.latestSeq || 0);
 
-        // If cursor is 0, return initial cursor + changes fetched from /api/sync/pull snapshot
+        // If cursor is 0, return initial cursor + changes from dedicated classes table + cloud_sync_records snapshot
         if (sinceCursor === 0) {
-          const allRows = await env.DB.prepare(
-            `SELECT table_name, record_id, payload, updated_at, deleted_at, updated_by, version
-             FROM cloud_sync_records
-             WHERE LOWER(school_id) = LOWER(?)
-             ORDER BY updated_at ASC
-             LIMIT 5000`
-          )
-            .bind(schoolId)
-            .all<{
-              table_name: string;
-              record_id: string;
-              payload: string;
-              updated_at: string;
-              deleted_at: string | null;
-              updated_by: string | null;
-              version: number | null;
-            }>();
+          const [allRows, allClassRows] = await Promise.all([
+            env.DB.prepare(
+              `SELECT table_name, record_id, payload, updated_at, deleted_at, updated_by, version
+               FROM cloud_sync_records
+               WHERE LOWER(school_id) = LOWER(?) AND table_name != 'classes'
+               ORDER BY updated_at ASC
+               LIMIT 5000`
+            )
+              .bind(schoolId)
+              .all<{
+                table_name: string;
+                record_id: string;
+                payload: string;
+                updated_at: string;
+                deleted_at: string | null;
+                updated_by: string | null;
+                version: number | null;
+              }>(),
+            env.DB.prepare(
+              `SELECT * FROM classes WHERE LOWER(school_id) = LOWER(?) ORDER BY COALESCE(class_num_id, 999999) ASC, updated_at ASC LIMIT 1000`
+            )
+              .bind(schoolId)
+              .all<ClassDbRow>(),
+          ]);
 
-          const changes = (allRows.results || [])
+          const classChanges = (allClassRows.results || []).map((row) => {
+            const isArchived = row.status === "Archived" || !!row.deleted_at;
+            return {
+              seq: latestSeq,
+              entity: "classes",
+              recordId: String(row.id),
+              operation: isArchived ? ("delete" as const) : ("upsert" as const),
+              time: row.updated_at,
+              version: Number(row.version || 1),
+              deletedAt: isArchived ? row.deleted_at || row.archived_at || row.updated_at : null,
+              updatedBy: row.updated_by,
+              data: mapClassRowToClient(row) as unknown as Record<string, unknown>,
+            };
+          });
+
+          const csrChanges = (allRows.results || [])
             .map((row) => {
               let data: Record<string, unknown> | null = null;
               try {
@@ -7166,6 +8199,8 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
                 deletedAt: item.deletedAt,
               })
             );
+
+          const changes = [...classChanges, ...csrChanges];
 
           return noStoreJson({
             serverTime,
@@ -7219,15 +8254,31 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           data: Record<string, unknown> | null;
         }> = [];
 
-        // Batch-load all referenced records in <=4 D1 calls (eliminates N+1 subrequest storm)
+        // Batch-load all referenced records in <=5 D1 calls (eliminates N+1 subrequest storm)
         const entries = Array.from(latestByKey.values());
+        const classIds = Array.from(new Set(entries.filter((e) => e.entity === "classes").map((e) => e.record_id)));
         const asgIds = Array.from(new Set(entries.filter((e) => e.entity === "assignments").map((e) => e.record_id)));
         const subIds = Array.from(new Set(entries.filter((e) => e.entity === "assignmentSubmissions").map((e) => e.record_id)));
         const schoolIds = Array.from(new Set(entries.filter((e) => e.entity === "school").map((e) => e.record_id)));
         const csrEntries = entries.filter(
-          (e) => e.entity !== "assignments" && e.entity !== "assignmentSubmissions" && e.entity !== "school"
+          (e) =>
+            e.entity !== "classes" &&
+            e.entity !== "assignments" &&
+            e.entity !== "assignmentSubmissions" &&
+            e.entity !== "school"
         );
         const csrIds = Array.from(new Set(csrEntries.map((e) => e.record_id)));
+
+        const classMap = new Map<string, ClassDbRow>();
+        for (let i = 0; i < classIds.length; i += 80) {
+          const chunk = classIds.slice(i, i + 80);
+          const { results } = await env.DB.prepare(
+            `SELECT * FROM classes WHERE LOWER(school_id) = LOWER(?) AND id IN (${chunk.map(() => "?").join(",")})`
+          )
+            .bind(schoolId, ...chunk)
+            .all<ClassDbRow>();
+          for (const r of results || []) classMap.set(String(r.id), r);
+        }
 
         const asgMap = new Map<string, Record<string, unknown>>();
         for (let i = 0; i < asgIds.length; i += 80) {
@@ -7305,6 +8356,24 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
 
         let cachedStudentParentClassIds: Set<number> | null = null;
         for (const entry of entries) {
+          if (entry.entity === "classes") {
+            const cls = classMap.get(entry.record_id);
+            if (!cls) continue;
+            const isArchived = cls.status === "Archived" || !!cls.deleted_at;
+            changes.push({
+              seq: Number(entry.seq),
+              entity: "classes",
+              recordId: entry.record_id,
+              operation: isArchived ? "delete" : "upsert",
+              time: entry.time,
+              version: Number(cls.version || 1),
+              deletedAt: isArchived ? cls.deleted_at || cls.archived_at || entry.time : null,
+              updatedBy: cls.updated_by || entry.updated_by,
+              data: mapClassRowToClient(cls) as unknown as Record<string, unknown>,
+            });
+            continue;
+          }
+
           if (entry.entity === "assignments") {
             const asg = asgMap.get(entry.record_id);
             if (!asg) continue;
@@ -7549,17 +8618,24 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           isOwner || session.role === "TenantAdmin" || session.role === "HeadTeacher";
         const allowedWriteTables = new Set<string>(
           isAdminRole
-            ? ["classes", "students", "staff", "fees", "paymentProofs", "notices", "attendance", "calendarEvents", "settings", "assignments", "assignmentSubmissions"]
+            ? [
+                "classes", "students", "staff", "fees", "paymentProofs", "notices", "attendance",
+                "calendarEvents", "settings", "assignments", "assignmentSubmissions",
+                ...Array.from(EXTRA_SYNCED_ENTITIES),
+              ]
             : session.role === "Bursar"
-              ? ["fees", "paymentProofs"]
+              ? ["fees", "paymentProofs", "feeDiscountSettings", "onboardingState"]
               : session.role === "Teacher"
-                ? ["classes", "students", "attendance", "notices", "calendarEvents", "assignments", "assignmentSubmissions"]
+                ? [
+                    "classes", "students", "attendance", "notices", "calendarEvents",
+                    "assignments", "assignmentSubmissions", "parentTeacherBookings", "onboardingState",
+                  ]
                 : session.role === "Admissions"
-                  ? ["students", "classes", "notices"]
+                  ? ["students", "classes", "notices", "onboardingState"]
                   : session.role === "Parent"
-                    ? ["paymentProofs"]
+                    ? ["paymentProofs", "parentTeacherBookings", "onboardingState"]
                     : session.role === "Student"
-                      ? ["assignmentSubmissions"]
+                      ? ["assignmentSubmissions", "onboardingState"]
                       : []
         );
 
@@ -7575,6 +8651,9 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           recordId: string;
           status: "Synced" | "Failed" | "Conflict";
           version?: number;
+          classNumId?: number;
+          syncId?: string;
+          classRecord?: ReturnType<typeof mapClassRowToClient>;
           officialReceiptNumber?: string;
           duplicateWarning?: string;
           conflictId?: string;
@@ -7732,12 +8811,21 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
                 rlsError = "Student's class is not assigned to this teacher.";
               }
             }
-          } else if (session.role === "Parent" && parentIdentity) {
+          } else if (entity === "onboardingState") {
+            const ownerId = String(incomingData.userId || recordId).trim();
+            if (ownerId && ownerId !== session.user_id && !isAdminRole) {
+              rlsError = "You can only update your own onboarding checklist.";
+            } else {
+              incomingData.userId = ownerId || session.user_id;
+            }
+          } else if (session.role === "Parent" && entity === "parentTeacherBookings") {
+            incomingData.parentUserId = session.user_id;
+          } else if (session.role === "Parent" && entity === "paymentProofs" && parentIdentity) {
             const sid = Number(incomingData.studentId);
             if (!Number.isFinite(sid) || !parentIdentity.studentIds.has(sid)) {
               rlsError = "Parent can only submit payment proofs for linked children.";
             }
-          } else if (session.role === "Student" && studentIdentity) {
+          } else if (session.role === "Student" && entity === "assignmentSubmissions" && studentIdentity) {
             const sid = Number(incomingData.studentId);
             if (studentIdentity.studentIds.size > 0 && (!Number.isFinite(sid) || !studentIdentity.studentIds.has(sid))) {
               rlsError = "Student can only submit their own assignment work.";
@@ -7949,6 +9037,248 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
               ).bind(uuid, schoolId, session.user_id, recordId, serverTime),
             ]);
             results.push({ uuid, entity, recordId, status: "Synced", version: nextVer });
+            continue;
+          }
+
+          if (entity === "classes") {
+            if (!CLASS_WRITE_ROLES.has(session.role)) {
+              results.push({
+                uuid,
+                entity,
+                recordId,
+                status: "Failed",
+                error: `Permission denied: role ${session.role} cannot write classes.`,
+              });
+              continue;
+            }
+            const syncIdCandidate =
+              typeof incomingData.syncId === "string" && incomingData.syncId.trim()
+                ? incomingData.syncId.trim()
+                : recordId;
+            const existingCls = await findClassRowInSchool(env.DB, schoolId, syncIdCandidate);
+            const isArchive = operation === "delete" || incomingData.status === "Archived";
+            const baseVersion = item.baseVersion !== undefined && Number.isFinite(Number(item.baseVersion))
+              ? Number(item.baseVersion)
+              : undefined;
+
+            if (existingCls && baseVersion !== undefined && Number(existingCls.version || 1) > baseVersion) {
+              const conflictId = `cnf-${crypto.randomUUID()}`;
+              const currentMapped = mapClassRowToClient(existingCls);
+              await env.DB.batch([
+                env.DB.prepare(
+                  `INSERT INTO conflicts (id, school_id, entity, record_id, client_uuid, base_version, server_version, incoming_payload, current_payload, submitted_by, submitted_by_name, status, created_at)
+                   VALUES (?, ?, 'classes', ?, ?, ?, ?, ?, ?, ?, ?, 'Open', ?)`
+                ).bind(
+                  conflictId,
+                  schoolId,
+                  existingCls.id,
+                  uuid,
+                  baseVersion,
+                  Number(existingCls.version || 1),
+                  JSON.stringify(incomingData),
+                  JSON.stringify(currentMapped),
+                  session.user_id,
+                  session.full_name,
+                  serverTime
+                ),
+                env.DB.prepare(
+                  `INSERT INTO outbox_receipts (client_uuid, school_id, user_id, entity, record_id, status, conflict_id, processed_at)
+                   VALUES (?, ?, ?, 'classes', ?, 'Conflict', ?, ?)`
+                ).bind(uuid, schoolId, session.user_id, existingCls.id, conflictId, serverTime),
+              ]);
+              results.push({
+                uuid,
+                entity,
+                recordId: existingCls.id,
+                syncId: existingCls.id,
+                classNumId: existingCls.class_num_id ?? undefined,
+                status: "Conflict",
+                conflictId,
+                version: Number(existingCls.version || 1),
+                error: `Conflict on class "${existingCls.name}": server v${existingCls.version || 1} is ahead of offline v${baseVersion}.`,
+              });
+              continue;
+            }
+
+            if (existingCls) {
+              const nextVer = Number(existingCls.version || 1) + 1;
+              const nextName =
+                incomingData.name !== undefined ? String(incomingData.name).trim() || existingCls.name : existingCls.name;
+              await env.DB.batch([
+                env.DB.prepare(
+                  `UPDATE classes
+                   SET name = ?, level = ?, academic_year = ?, legacy_teacher_num_id = ?,
+                       assigned_teacher_name = ?, subject_teachers_json = ?, courses_json = ?,
+                       timetable_json = ?, fee_amount = ?, lms_url = ?, class_performance_note = ?,
+                       class_performance_updated_at = ?, class_performance_updated_by = ?,
+                       campus_id = ?, status = ?, archived_at = ?, archived_by = ?, deleted_at = ?,
+                       version = ?, updated_by = ?, updated_at = ?
+                   WHERE id = ? AND LOWER(school_id) = LOWER(?)`
+                ).bind(
+                  nextName,
+                  incomingData.level !== undefined ? (incomingData.level ? String(incomingData.level).trim() : null) : existingCls.level,
+                  incomingData.academicYear !== undefined ? String(incomingData.academicYear || "2026").trim() : existingCls.academic_year || "2026",
+                  incomingData.teacherId !== undefined && Number.isFinite(Number(incomingData.teacherId)) && Number(incomingData.teacherId) > 0
+                    ? Number(incomingData.teacherId)
+                    : existingCls.legacy_teacher_num_id,
+                  incomingData.assignedTeacherName !== undefined
+                    ? incomingData.assignedTeacherName
+                      ? String(incomingData.assignedTeacherName).trim()
+                      : null
+                    : existingCls.assigned_teacher_name,
+                  incomingData.subjectTeachers !== undefined
+                    ? JSON.stringify(safeParseJsonArray(incomingData.subjectTeachers))
+                    : existingCls.subject_teachers_json || "[]",
+                  incomingData.courses !== undefined
+                    ? JSON.stringify(safeParseJsonArray(incomingData.courses))
+                    : existingCls.courses_json || "[]",
+                  incomingData.timetable !== undefined
+                    ? JSON.stringify(safeParseJsonArray(incomingData.timetable))
+                    : existingCls.timetable_json || "[]",
+                  incomingData.feeAmount !== undefined && Number.isFinite(Number(incomingData.feeAmount))
+                    ? Number(incomingData.feeAmount)
+                    : existingCls.fee_amount,
+                  incomingData.lmsUrl !== undefined
+                    ? incomingData.lmsUrl
+                      ? String(incomingData.lmsUrl).trim()
+                      : null
+                    : existingCls.lms_url,
+                  incomingData.classPerformanceNote !== undefined
+                    ? incomingData.classPerformanceNote
+                      ? String(incomingData.classPerformanceNote).trim()
+                      : null
+                    : existingCls.class_performance_note,
+                  incomingData.classPerformanceNote !== undefined ? serverTime : existingCls.class_performance_updated_at,
+                  incomingData.classPerformanceNote !== undefined ? session.full_name || session.user_id : existingCls.class_performance_updated_by,
+                  incomingData.campusId !== undefined ? String(incomingData.campusId || "main").trim() : existingCls.campus_id || "main",
+                  isArchive ? "Archived" : "Active",
+                  isArchive ? serverTime : null,
+                  isArchive ? session.user_id : null,
+                  isArchive ? serverTime : null,
+                  nextVer,
+                  session.user_id,
+                  serverTime,
+                  existingCls.id,
+                  schoolId
+                ),
+                appendChangeLogStmt(env.DB, {
+                  schoolId,
+                  entity: "classes",
+                  recordId: existingCls.id,
+                  operation: isArchive ? "delete" : "upsert",
+                  time: serverTime,
+                  updatedBy: session.user_id,
+                }),
+                env.DB.prepare(
+                  `INSERT INTO outbox_receipts (client_uuid, school_id, user_id, entity, record_id, status, processed_at)
+                   VALUES (?, ?, ?, 'classes', ?, 'Synced', ?)`
+                ).bind(uuid, schoolId, session.user_id, existingCls.id, serverTime),
+                writeAuditStmt(env.DB, {
+                  schoolId,
+                  actorId: session.user_id,
+                  actorName: session.full_name,
+                  action: isArchive ? "OUTBOX_ARCHIVE_CLASS" : "OUTBOX_UPDATE_CLASS",
+                  entityType: "classes",
+                  entityId: existingCls.id,
+                  details: `${isArchive ? "Archived" : "Updated"} class "${nextName}" (#${existingCls.class_num_id ?? existingCls.id}) from offline outbox [v${nextVer}].`,
+                  request,
+                  time: serverTime,
+                }),
+              ]);
+              const updatedRow = await env.DB.prepare(`SELECT * FROM classes WHERE id = ? LIMIT 1`)
+                .bind(existingCls.id)
+                .first<ClassDbRow>();
+              results.push({
+                uuid,
+                entity,
+                recordId: existingCls.id,
+                syncId: existingCls.id,
+                classNumId: existingCls.class_num_id ?? undefined,
+                classRecord: updatedRow ? mapClassRowToClient(updatedRow) : undefined,
+                status: "Synced",
+                version: nextVer,
+              });
+              continue;
+            }
+
+            if (isArchive) {
+              await env.DB.prepare(
+                `INSERT INTO outbox_receipts (client_uuid, school_id, user_id, entity, record_id, status, processed_at)
+                 VALUES (?, ?, ?, 'classes', ?, 'Synced', ?)`
+              ).bind(uuid, schoolId, session.user_id, syncIdCandidate, serverTime).run();
+              results.push({ uuid, entity, recordId: syncIdCandidate, syncId: syncIdCandidate, status: "Synced" });
+              continue;
+            }
+
+            const newId = syncIdCandidate.startsWith("cls-") ? syncIdCandidate : `cls-${crypto.randomUUID()}`;
+            const numId = await nextClassNumIdForSchool(env.DB, schoolId);
+            const clsName = String(incomingData.name || "Untitled Class").trim();
+            await env.DB.batch([
+              env.DB.prepare(
+                `INSERT INTO classes (
+                   id, school_id, class_num_id, name, level, academic_year,
+                   legacy_teacher_num_id, assigned_teacher_name, subject_teachers_json,
+                   courses_json, timetable_json, fee_amount, lms_url,
+                   class_performance_note, campus_id, status, version, created_by, updated_by, created_at, updated_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Active', 1, ?, ?, ?, ?)`
+              ).bind(
+                newId,
+                schoolId,
+                numId,
+                clsName,
+                incomingData.level ? String(incomingData.level).trim() : null,
+                String(incomingData.academicYear || new Date().getUTCFullYear()).trim(),
+                Number.isFinite(Number(incomingData.teacherId)) && Number(incomingData.teacherId) > 0 ? Number(incomingData.teacherId) : null,
+                incomingData.assignedTeacherName ? String(incomingData.assignedTeacherName).trim() : null,
+                JSON.stringify(safeParseJsonArray(incomingData.subjectTeachers)),
+                JSON.stringify(safeParseJsonArray(incomingData.courses)),
+                JSON.stringify(safeParseJsonArray(incomingData.timetable)),
+                Number.isFinite(Number(incomingData.feeAmount)) ? Number(incomingData.feeAmount) : null,
+                incomingData.lmsUrl ? String(incomingData.lmsUrl).trim() : null,
+                incomingData.classPerformanceNote ? String(incomingData.classPerformanceNote).trim() : null,
+                String(incomingData.campusId || "main").trim() || "main",
+                session.user_id,
+                session.user_id,
+                serverTime,
+                serverTime
+              ),
+              appendChangeLogStmt(env.DB, {
+                schoolId,
+                entity: "classes",
+                recordId: newId,
+                operation: "upsert",
+                time: serverTime,
+                updatedBy: session.user_id,
+              }),
+              env.DB.prepare(
+                `INSERT INTO outbox_receipts (client_uuid, school_id, user_id, entity, record_id, status, processed_at)
+                 VALUES (?, ?, ?, 'classes', ?, 'Synced', ?)`
+              ).bind(uuid, schoolId, session.user_id, newId, serverTime),
+              writeAuditStmt(env.DB, {
+                schoolId,
+                actorId: session.user_id,
+                actorName: session.full_name,
+                action: "OUTBOX_CREATE_CLASS",
+                entityType: "classes",
+                entityId: newId,
+                details: `Created class "${clsName}" (#${numId}) from offline outbox [v1].`,
+                request,
+                time: serverTime,
+              }),
+            ]);
+            const createdRow = await env.DB.prepare(`SELECT * FROM classes WHERE id = ? LIMIT 1`)
+              .bind(newId)
+              .first<ClassDbRow>();
+            results.push({
+              uuid,
+              entity,
+              recordId: newId,
+              syncId: newId,
+              classNumId: numId,
+              classRecord: createdRow ? mapClassRowToClient(createdRow) : undefined,
+              status: "Synced",
+              version: 1,
+            });
             continue;
           }
 
@@ -8312,16 +9642,28 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
           return noStoreJson({ error: "No active school bound to this session." }, 400);
         }
 
-        const [schoolRow, csrRows, asgRows, subRows, rlsCtx] = await Promise.all([
+        const [schoolRow, csrRows, classRowsForAi, asgRows, subRows, rlsCtx] = await Promise.all([
           env.DB.prepare(`SELECT id, name, motto, currency_code FROM schools WHERE LOWER(id) = LOWER(?) LIMIT 1`)
             .bind(schoolId)
             .first<{ id: string; name: string; motto: string | null; currency_code: string | null }>(),
           env.DB.prepare(
             `SELECT table_name, record_id, payload FROM cloud_sync_records
-             WHERE LOWER(school_id) = LOWER(?) AND deleted_at IS NULL LIMIT 1000`
+             WHERE LOWER(school_id) = LOWER(?) AND table_name != 'classes' AND deleted_at IS NULL LIMIT 1000`
           )
             .bind(schoolId)
             .all<{ table_name: string; record_id: string; payload: string }>(),
+          env.DB.prepare(
+            `SELECT id, class_num_id, name, fee_amount, subject_teachers_json FROM classes
+             WHERE LOWER(school_id) = LOWER(?) AND deleted_at IS NULL AND status != 'Archived' LIMIT 500`
+          )
+            .bind(schoolId)
+            .all<{
+              id: string;
+              class_num_id: number | null;
+              name: string;
+              fee_amount: number | null;
+              subject_teachers_json: string | null;
+            }>(),
           env.DB.prepare(
             `SELECT class_id, subject, title, due_date, max_score FROM assignments
              WHERE LOWER(school_id) = LOWER(?) AND deleted_at IS NULL LIMIT 200`
@@ -8347,7 +9689,12 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
         ]);
 
         // Filter strictly by RLS — the AI can NEVER read records outside what this signed-in user may see
-        const scopedClasses: Array<Record<string, unknown>> = [];
+        const scopedClasses: Array<Record<string, unknown>> = (classRowsForAi.results || []).map((c) => ({
+          id: c.class_num_id ?? c.id,
+          name: c.name,
+          termFee: c.fee_amount,
+          subjects: safeParseJsonArray(c.subject_teachers_json).map((st) => st.subject).filter(Boolean),
+        }));
         const scopedStudents: Array<Record<string, unknown>> = [];
         const scopedFees: Array<Record<string, unknown>> = [];
         const scopedNotices: Array<Record<string, unknown>> = [];
@@ -8366,9 +9713,7 @@ async function handleApiRequest(request: Request, env: Env, url: URL): Promise<R
             continue;
           }
 
-          if (r.table_name === "classes") {
-            scopedClasses.push({ id: p.id, name: p.name, termFee: p.termFee, subjects: p.subjects });
-          } else if (r.table_name === "students") {
+          if (r.table_name === "students") {
             const sd = (p.schoolData as Record<string, unknown>) || {};
             if (sd.classId) enrolledClassIds.add(Number(sd.classId));
             scopedStudents.push({

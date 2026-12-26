@@ -1,9 +1,18 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db, getCurrentSession, getSettings } from '../db';
-import { Plus, X, Trash2, Edit2, BookOpen, User, BarChart2, Award, UserPlus, Clock, Lock, Calendar, Users, CheckCircle2, ExternalLink, MapPin, AlertCircle } from 'lucide-react';
+import { Plus, X, Archive, RotateCcw, Trash2, Edit2, BookOpen, User, BarChart2, Award, UserPlus, Clock, Lock, Calendar, Users, CheckCircle2, ExternalLink, MapPin, AlertCircle } from 'lucide-react';
 import type { Class, Student, TimetableSlot, UserAccount } from '../types';
-import { flushPendingCloudMutations } from '../services/cloudSyncService';
+import {
+  archiveClassOnlineFirst,
+  canUserWriteClasses,
+  createClassOnlineFirst,
+  fetchClassesFromServer,
+  restoreClassOnlineFirst,
+  syncUserAssignedClassesToServer,
+  updateClassOnlineFirst,
+} from '../services/classService';
+import { recordClientAuditEvent } from '../utils/auditClient';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, ResponsiveContainer } from 'recharts';
 import Tooltip from '../components/Tooltip';
 import { detectTimetableClash, sanitizeHttpUrl } from '../utils/timetable';
@@ -47,23 +56,22 @@ async function syncTeacherClassAssignments(params: {
     const hadBefore = prevSet.has(tName);
 
     if (shouldHave && !currentIds.includes(classId)) {
-      await db.users.update(teacher.id, {
-        assignedClassIds: [...currentIds, classId],
-      });
+      const nextIds = [...currentIds, classId];
+      await db.users.update(teacher.id, { assignedClassIds: nextIds });
+      void syncUserAssignedClassesToServer(teacher.id, nextIds);
     } else if (!shouldHave && hadBefore && currentIds.includes(classId)) {
-      await db.users.update(teacher.id, {
-        assignedClassIds: currentIds.filter((id) => id !== classId),
-      });
+      const nextIds = currentIds.filter((id) => id !== classId);
+      await db.users.update(teacher.id, { assignedClassIds: nextIds });
+      void syncUserAssignedClassesToServer(teacher.id, nextIds);
     }
   }
 
   if (newTeacherNames.length > 0 || previousTeacherNames.length > 0) {
-    await db.auditLogs.add({
-      timestamp: new Date().toISOString(),
-      actorId,
-      actorName,
-      schoolId,
+    await recordClientAuditEvent({
       action: 'TEACHER_ASSIGNED_TO_CLASS',
+      entityType: 'classes',
+      entityId: String(classId),
+      schoolId,
       details: `Updated teacher assignment(s) for ${className}: ${newTeacherNames.length > 0 ? newTeacherNames.join(', ') : 'Unassigned'}.`,
     });
   }
@@ -89,20 +97,49 @@ export default function Classes() {
   const [editingStudentMarks, setEditingStudentMarks] = useState<Student | null>(null);
   const [isSeeding, setIsSeeding] = useState(false);
   const [assignToast, setAssignToast] = useState('');
-  const [pendingDeleteClassId, setPendingDeleteClassId] = useState<number | null>(null);
+  const [actionError, setActionError] = useState('');
+  const [showArchived, setShowArchived] = useState(false);
+  const [pendingArchiveClass, setPendingArchiveClass] = useState<Class | null>(null);
+  const [isArchiving, setIsArchiving] = useState(false);
 
   const session = getCurrentSession();
   const isTeacher = session?.role === 'Teacher';
+  const canManageClasses = canUserWriteClasses(session?.role);
   const activeSchoolId = session?.schoolId || 'comfort-academy';
-  const currentUserRecord = useLiveQuery(
-    () => (session?.userId ? db.users.get(session.userId) : undefined),
-    [session?.userId]
-  );
+
+  // Pull authoritative classes from Cloudflare D1 when online
+  useEffect(() => {
+    let active = true;
+    void fetchClassesFromServer({ includeArchived: showArchived, schoolId: activeSchoolId }).then((res) => {
+      if (active && res.error) {
+        setActionError(res.error);
+      }
+    });
+    const onCloudUpdate = () => {
+      void fetchClassesFromServer({ includeArchived: showArchived, schoolId: activeSchoolId });
+    };
+    window.addEventListener('comfort:cloud-data-updated', onCloudUpdate);
+    return () => {
+      active = false;
+      window.removeEventListener('comfort:cloud-data-updated', onCloudUpdate);
+    };
+  }, [activeSchoolId, showArchived]);
+
+  const showToast = (msg: string) => {
+    setActionError('');
+    setAssignToast(msg);
+    setTimeout(() => setAssignToast(''), 5000);
+  };
 
   const classes = useLiveQuery(async () => {
     const list = await db.classes.toArray();
-    return list.filter((c) => !c.schoolId || c.schoolId === activeSchoolId);
-  }, [activeSchoolId]) || [];
+    return list.filter((c) => {
+      const sameSchool = !c.schoolId || c.schoolId.toLowerCase() === activeSchoolId.toLowerCase();
+      if (!sameSchool) return false;
+      if (!showArchived && c.status === 'Archived') return false;
+      return true;
+    });
+  }, [activeSchoolId, showArchived]) || [];
 
   const schoolUsers = useLiveQuery(async () => {
     const list = await db.users.toArray();
@@ -167,31 +204,29 @@ export default function Classes() {
 
   const settings = getSettings(activeSchoolId);
 
-  const canWriteClass = (cls?: Class | null): boolean => {
-    if (!cls) return !isTeacher;
-    if (!isTeacher) return true;
-    if (cls.id !== undefined && currentUserRecord?.assignedClassIds?.includes(cls.id)) return true;
-    const lowerName = (session?.fullName || '').trim().toLowerCase();
-    if (!lowerName) return false;
-    if ((cls.assignedTeacherName || '').trim().toLowerCase() === lowerName) return true;
-    if (cls.subjectTeachers?.some((st) => (st.teacherName || '').trim().toLowerCase() === lowerName)) return true;
-    return !!cls.courses?.some((co) => (co.lecturer || '').trim().toLowerCase() === lowerName);
-  };
+  const canWriteClass = (_cls?: Class | null): boolean => canManageClasses;
 
   const handleQuickAssignTeacher = async (cls: Class, nextTeacherName: string) => {
-    if (!cls.id || isTeacher) return;
+    if (!cls.id || !canManageClasses) return;
+    setActionError('');
     const trimmed = nextTeacherName.trim();
     const prevNames = collectClassTeacherNames(cls);
-    const updatedClass: Class = {
-      ...cls,
+    const result = await updateClassOnlineFirst(cls, {
       assignedTeacherName: trimmed || undefined,
-    };
-    await db.classes.put(updatedClass);
+    });
+    if (result.status === 'error') {
+      setActionError(result.error);
+      return;
+    }
+    if (result.status === 'conflict') {
+      setActionError(result.error);
+      return;
+    }
     await syncTeacherClassAssignments({
-      classId: cls.id,
+      classId: result.data.id ?? cls.id,
       className: cls.name,
       schoolId: activeSchoolId,
-      newTeacherNames: collectClassTeacherNames(updatedClass),
+      newTeacherNames: collectClassTeacherNames(result.data),
       previousTeacherNames: prevNames,
       actorId: session?.userId || 'system',
       actorName: session?.fullName || 'Admin',
@@ -199,18 +234,20 @@ export default function Classes() {
     const matchedAccount = schoolUsers.find(
       (u) => u.role === 'Teacher' && u.fullName.trim().toLowerCase() === trimmed.toLowerCase()
     );
-    setAssignToast(
-      trimmed
-        ? `${trimmed} assigned to ${cls.name}${
-            matchedAccount ? ' — synced across Assignments, Attendance & Fees.' : ' (add a Teacher login in Settings → User Accounts for portal access).'
-          }`
-        : `Class teacher removed from ${cls.name}.`
+    showToast(
+      result.status === 'pending'
+        ? result.message
+        : trimmed
+          ? `Saved: ${trimmed} assigned to ${cls.name}${
+              matchedAccount ? ' — synced across Assignments, Attendance & Fees.' : '.'
+            }`
+          : `Saved: Class teacher removed from ${cls.name}.`
     );
-    setTimeout(() => setAssignToast(''), 5000);
   };
 
   const handleQuickAssignSubjectTeacher = async (cls: Class, subjectName: string, nextTeacherName: string) => {
-    if (!cls.id || isTeacher) return;
+    if (!cls.id || !canManageClasses) return;
+    setActionError('');
     const trimmed = nextTeacherName.trim();
     const prevNames = collectClassTeacherNames(cls);
     const matched = availableTeachers.find(
@@ -227,23 +264,27 @@ export default function Classes() {
           }
         : st
     );
-    const updatedClass: Class = { ...cls, subjectTeachers: nextSubjectTeachers };
-    await db.classes.put(updatedClass);
+    const result = await updateClassOnlineFirst(cls, { subjectTeachers: nextSubjectTeachers });
+    if (result.status === 'error' || result.status === 'conflict') {
+      setActionError(result.error);
+      return;
+    }
     await syncTeacherClassAssignments({
-      classId: cls.id,
+      classId: result.data.id ?? cls.id,
       className: cls.name,
       schoolId: activeSchoolId,
-      newTeacherNames: collectClassTeacherNames(updatedClass),
+      newTeacherNames: collectClassTeacherNames(result.data),
       previousTeacherNames: prevNames,
       actorId: session?.userId || 'system',
       actorName: session?.fullName || 'Admin',
     });
-    setAssignToast(
-      trimmed
-        ? `${trimmed} assigned to teach ${subjectName} in ${cls.name}.`
-        : `${subjectName} teacher cleared in ${cls.name}.`
+    showToast(
+      result.status === 'pending'
+        ? result.message
+        : trimmed
+          ? `Saved: ${trimmed} assigned to teach ${subjectName} in ${cls.name}.`
+          : `Saved: ${subjectName} teacher cleared in ${cls.name}.`
     );
-    setTimeout(() => setAssignToast(''), 4500);
   };
 
   const handleSyncSubjectsToClassStudents = async (cls: Class) => {
@@ -355,38 +396,86 @@ export default function Classes() {
     }
   };
 
-  const handleDeleteClass = (id: number) => {
-    setPendingDeleteClassId(id);
+  const handleArchiveClass = (cls: Class) => {
+    setPendingArchiveClass(cls);
   };
 
-  const confirmDeleteClass = async () => {
-    if (pendingDeleteClassId === null) return;
-    const id = pendingDeleteClassId;
-    setPendingDeleteClassId(null);
-    await db.classes.delete(id);
-    void flushPendingCloudMutations();
-    if (selectedClassId === id) setSelectedClassId(null);
+  const confirmArchiveClass = async () => {
+    if (!pendingArchiveClass) return;
+    setIsArchiving(true);
+    setActionError('');
+    try {
+      const target = pendingArchiveClass;
+      const result = await archiveClassOnlineFirst(target);
+      if (result.status === 'error' || result.status === 'conflict') {
+        setActionError(result.error);
+        setPendingArchiveClass(null);
+        return;
+      }
+      setPendingArchiveClass(null);
+      if (target.id !== undefined && selectedClassId === target.id) setSelectedClassId(null);
+      showToast(result.message);
+    } finally {
+      setIsArchiving(false);
+    }
+  };
+
+  const handleRestoreClass = async (cls: Class) => {
+    setActionError('');
+    const result = await restoreClassOnlineFirst(cls);
+    if (result.status === 'error' || result.status === 'conflict') {
+      setActionError(result.error);
+      return;
+    }
+    showToast(result.message);
   };
 
   return (
     <div className="space-y-6">
-      <div className="flex justify-between items-center">
+      <div className="flex flex-wrap justify-between items-center gap-3">
         <div>
           <h2 className="text-2xl font-bold text-gray-900 tracking-tight">Manage {settings.systemMode === 'Tertiary' ? 'Programs' : 'Classes'}</h2>
           <p className="text-gray-500 mt-1">
             Setting up for <span className="font-semibold text-primary">{settings.systemMode} Mode</span>
           </p>
         </div>
-        {!isTeacher && (
-          <button 
-            onClick={() => setIsAdding(true)}
-            className="bg-primary text-white px-4 py-2 rounded-lg font-medium flex items-center gap-2 hover:bg-primary/95 transition-colors shadow-lg shadow-cyan-500/10 cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            {settings.systemMode === 'Tertiary' ? 'Create Program' : 'Create Class'}
-          </button>
-        )}
+        <div className="flex items-center gap-2">
+          {canManageClasses && (
+            <button
+              type="button"
+              onClick={() => setShowArchived((v) => !v)}
+              className={`px-3 py-2 rounded-lg text-xs font-semibold border transition-colors cursor-pointer ${
+                showArchived
+                  ? 'bg-amber-50 border-amber-300 text-amber-800 dark:bg-amber-950/30 dark:border-amber-700 dark:text-amber-200'
+                  : 'border-gray-300 dark:border-slate-700 text-gray-600 dark:text-slate-300 hover:bg-gray-50 dark:hover:bg-slate-800'
+              }`}
+            >
+              {showArchived ? 'Hide Archived' : 'Show Archived'}
+            </button>
+          )}
+          {canManageClasses && (
+            <button
+              onClick={() => setIsAdding(true)}
+              className="bg-primary text-white px-4 py-2 rounded-lg font-medium flex items-center gap-2 hover:bg-primary/95 transition-colors shadow-lg shadow-cyan-500/10 cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              {settings.systemMode === 'Tertiary' ? 'Create Program' : 'Create Class'}
+            </button>
+          )}
+        </div>
       </div>
+
+      {actionError && (
+        <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-sm font-semibold text-rose-800 dark:text-rose-200 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{actionError}</span>
+          </div>
+          <button type="button" onClick={() => setActionError('')} className="text-rose-500 hover:text-rose-700 cursor-pointer">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {assignToast && (
         <div className="p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-sm font-bold text-emerald-800 dark:text-emerald-300 flex items-center gap-2">
@@ -484,17 +573,32 @@ export default function Classes() {
                 }`}
               >
                 <div>
-                  <div className="flex justify-between items-start mb-2">
-                    <div className="flex items-center gap-2">
+                  <div className="flex justify-between items-start gap-2 mb-2">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <h3 className="font-bold text-xl text-gray-900 dark:text-white tracking-tight">{cls.name}</h3>
                       {isSelected && (
                         <span className="bg-primary/15 text-primary text-[10px] px-1.5 py-0.5 rounded font-bold uppercase tracking-wider">
                           Active
                         </span>
                       )}
+                      {cls.status === 'Archived' && (
+                        <span className="bg-amber-100 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300 text-[10px] px-1.5 py-0.5 rounded font-bold uppercase">
+                          Archived
+                        </span>
+                      )}
+                      {cls.syncStatus === 'Pending' && (
+                        <span className="bg-amber-100 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300 text-[10px] px-1.5 py-0.5 rounded font-bold">
+                          Pending
+                        </span>
+                      )}
+                      {cls.syncStatus === 'Conflict' && (
+                        <span className="bg-rose-100 text-rose-800 dark:bg-rose-950/40 dark:text-rose-300 text-[10px] px-1.5 py-0.5 rounded font-bold">
+                          Conflict
+                        </span>
+                      )}
                     </div>
-                    <span className="text-xs font-mono bg-gray-50 dark:bg-slate-800 border border-gray-150 px-2.5 py-0.5 rounded text-gray-500">
-                      ID: {cls.id}
+                    <span className="text-xs font-mono bg-gray-50 dark:bg-slate-800 border border-gray-150 px-2.5 py-0.5 rounded text-gray-500 shrink-0">
+                      #{cls.id} · v{cls.version || 1}
                     </span>
                   </div>
 
@@ -598,23 +702,35 @@ export default function Classes() {
                 <div className="mt-6 pt-4 border-t border-gray-150 dark:border-cyan-900/15 flex justify-end gap-3 items-center" onClick={e => e.stopPropagation()}>
                   {canWriteClass(cls) ? (
                     <>
-                      <Tooltip content="Edit Class, Teacher & Timetable">
-                        <button 
-                          onClick={() => setEditingClass(cls)}
-                          className="p-1 px-3 rounded text-gray-505 dark:text-cyan-200 hover:text-cyan-500 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors flex items-center gap-1 text-xs font-semibold cursor-pointer"
-                        >
-                          <Edit2 className="w-3.5 h-3.5" />
-                          Edit Details
-                        </button>
-                      </Tooltip>
-                      {!isTeacher && (
-                        <Tooltip content="Delete Class Record">
-                          <button 
-                            onClick={() => cls.id && handleDeleteClass(cls.id)}
-                            className="p-1 px-3 rounded text-gray-400 hover:text-red-500 hover:bg-red-500/5 transition-colors flex items-center gap-1 text-xs font-semibold cursor-pointer"
+                      {cls.status !== 'Archived' ? (
+                        <>
+                          <Tooltip content="Edit Class, Teacher & Timetable">
+                            <button
+                              onClick={() => setEditingClass(cls)}
+                              className="p-1 px-3 rounded text-gray-505 dark:text-cyan-200 hover:text-cyan-500 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors flex items-center gap-1 text-xs font-semibold cursor-pointer"
+                            >
+                              <Edit2 className="w-3.5 h-3.5" />
+                              Edit Details
+                            </button>
+                          </Tooltip>
+                          <Tooltip content="Archive Class (records are preserved)">
+                            <button
+                              onClick={() => handleArchiveClass(cls)}
+                              className="p-1 px-3 rounded text-gray-400 hover:text-amber-600 hover:bg-amber-500/5 transition-colors flex items-center gap-1 text-xs font-semibold cursor-pointer"
+                            >
+                              <Archive className="w-3.5 h-3.5" />
+                              Archive
+                            </button>
+                          </Tooltip>
+                        </>
+                      ) : (
+                        <Tooltip content="Restore archived class">
+                          <button
+                            onClick={() => void handleRestoreClass(cls)}
+                            className="p-1 px-3 rounded text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10 transition-colors flex items-center gap-1 text-xs font-semibold cursor-pointer"
                           >
-                            <Trash2 className="w-3.5 h-3.5" />
-                            Delete
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            Restore
                           </button>
                         </Tooltip>
                       )}
@@ -929,18 +1045,26 @@ export default function Classes() {
       )}
 
       {isAdding && (
-        <ClassModal 
-          onClose={() => setIsAdding(false)} 
-          systemMode={settings.systemMode} 
+        <ClassModal
+          onClose={() => setIsAdding(false)}
+          onSaved={(msg) => {
+            showToast(msg);
+            setIsAdding(false);
+          }}
+          systemMode={settings.systemMode}
           availableTeachers={availableTeachers}
         />
       )}
 
       {editingClass && (
-        <ClassModal 
-          classToEdit={editingClass} 
-          onClose={() => setEditingClass(null)} 
-          systemMode={settings.systemMode} 
+        <ClassModal
+          classToEdit={editingClass}
+          onClose={() => setEditingClass(null)}
+          onSaved={(msg) => {
+            showToast(msg);
+            setEditingClass(null);
+          }}
+          systemMode={settings.systemMode}
           availableTeachers={availableTeachers}
         />
       )}
@@ -953,29 +1077,31 @@ export default function Classes() {
         />
       )}
 
-      {pendingDeleteClassId !== null && (
-        <div className="fixed inset-0 bg-black/50 z-[110] flex items-center justify-center p-4" onClick={() => setPendingDeleteClassId(null)}>
+      {pendingArchiveClass && (
+        <div className="fixed inset-0 bg-black/50 z-[110] flex items-center justify-center p-4" onClick={() => setPendingArchiveClass(null)}>
           <div className="bg-white dark:bg-slate-900 border dark:border-cyan-900/40 rounded-xl shadow-xl w-full max-w-md p-5 space-y-4" onClick={(e) => e.stopPropagation()}>
             <h4 className="font-bold text-gray-950 dark:text-white">
-              Delete {settings.systemMode === 'Tertiary' ? 'Program' : 'Class'}?
+              Archive {settings.systemMode === 'Tertiary' ? 'Program' : 'Class'} "{pendingArchiveClass.name}"?
             </h4>
             <p className="text-sm text-gray-600 dark:text-slate-300">
-              Are you sure you want to delete this {settings.systemMode === 'Tertiary' ? 'Program' : 'Class'}?
+              This hides the class from active lists without deleting historical data. You can restore it later from Show Archived.
             </p>
             <div className="flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setPendingDeleteClassId(null)}
+                disabled={isArchiving}
+                onClick={() => setPendingArchiveClass(null)}
                 className="px-4 py-2 border border-gray-300 dark:border-slate-700 rounded-lg text-sm font-semibold cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="button"
-                onClick={() => void confirmDeleteClass()}
-                className="px-4 py-2 bg-rose-600 text-white rounded-lg text-sm font-bold cursor-pointer hover:bg-rose-700"
+                disabled={isArchiving}
+                onClick={() => void confirmArchiveClass()}
+                className="px-4 py-2 bg-amber-600 text-white rounded-lg text-sm font-bold cursor-pointer hover:bg-amber-700 disabled:opacity-60"
               >
-                Delete
+                {isArchiving ? 'Archiving...' : 'Archive Class'}
               </button>
             </div>
           </div>
@@ -988,6 +1114,7 @@ export default function Classes() {
 interface ClassModalProps {
   classToEdit?: Class | null;
   onClose: () => void;
+  onSaved: (message: string) => void;
   systemMode: 'Primary' | 'Secondary' | 'Tertiary' | 'Combined';
   availableTeachers: AvailableTeacher[];
 }
@@ -1032,9 +1159,16 @@ const STANDARD_SECONDARY_PRESET = [
   'History',
 ];
 
-function ClassModal({ classToEdit, onClose, systemMode, availableTeachers }: ClassModalProps) {
+function ClassModal({ classToEdit, onClose, onSaved, systemMode, availableTeachers }: ClassModalProps) {
   const [name, setName] = useState(classToEdit?.name || '');
   const [formError, setFormError] = useState('');
+  const [isSaving, setIsSaving] = useState(false);
+  const [conflictInfo, setConflictInfo] = useState<{
+    message: string;
+    serverVersion?: number;
+    updatedAt?: string;
+    current?: Class;
+  } | null>(null);
   
   // Class Teacher State
   const [teacher, setTeacher] = useState(classToEdit?.assignedTeacherName || '');
@@ -1173,48 +1307,87 @@ function ClassModal({ classToEdit, onClose, systemMode, availableTeachers }: Cla
     setCourses(courses.filter((_, i) => i !== idx));
   };
 
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!name.trim()) return;
+  const applyServerClassToForm = (latest: Class) => {
+    setName(latest.name || '');
+    setTeacher(latest.assignedTeacherName || '');
+    setSubjectTeachers(latest.subjectTeachers || []);
+    setCourses(latest.courses || []);
+    setFeeAmount(latest.feeAmount ? String(latest.feeAmount) : '');
+    setLmsUrl(latest.lmsUrl || '');
+    setTimetable(latest.timetable || []);
+    setConflictInfo(null);
+    setFormError('');
+  };
 
-    const session = getCurrentSession();
-    const schoolId = classToEdit?.schoolId || session?.schoolId || 'comfort-academy';
-    const prevTeacherNames = collectClassTeacherNames(classToEdit);
-
-    const parsedFee = parseFloat(feeAmount);
-    const data: Class = {
-      ...(classToEdit || {}),
-      name: name.trim(),
-      schoolId,
-      assignedTeacherName: teacher.trim() || undefined,
-      subjectTeachers: systemMode === 'Secondary' || systemMode === 'Combined' ? subjectTeachers : (classToEdit?.subjectTeachers || []),
-      courses: systemMode === 'Tertiary' ? courses : (classToEdit?.courses || []),
-      feeAmount: !Number.isNaN(parsedFee) && parsedFee > 0 ? parsedFee : undefined,
-      lmsUrl: lmsUrl.trim() ? sanitizeHttpUrl(lmsUrl) : undefined,
-      timetable,
-    };
-
-    let savedClassId: number;
-    if (classToEdit && classToEdit.id) {
-      await db.classes.put({ ...data, id: classToEdit.id });
-      savedClassId = classToEdit.id;
-    } else {
-      savedClassId = await db.classes.add(data) as number;
+  const executeSave = async (forceOverwrite = false) => {
+    if (!name.trim()) {
+      setFormError('Please enter a class name.');
+      return;
     }
 
-    await syncTeacherClassAssignments({
-      classId: savedClassId,
-      className: data.name,
-      schoolId,
-      newTeacherNames: collectClassTeacherNames(data),
-      previousTeacherNames: prevTeacherNames,
-      actorId: session?.userId || 'system',
-      actorName: session?.fullName || 'Admin',
-    });
+    setIsSaving(true);
+    setFormError('');
+    setConflictInfo(null);
 
-    void flushPendingCloudMutations();
+    try {
+      const session = getCurrentSession();
+      const schoolId = classToEdit?.schoolId || session?.schoolId || 'comfort-academy';
+      const prevTeacherNames = collectClassTeacherNames(classToEdit);
 
-    onClose();
+      const parsedFee = parseFloat(feeAmount);
+      const patch = {
+        name: name.trim(),
+        schoolId,
+        assignedTeacherName: teacher.trim() || undefined,
+        subjectTeachers: systemMode === 'Secondary' || systemMode === 'Combined' ? subjectTeachers : (classToEdit?.subjectTeachers || []),
+        courses: systemMode === 'Tertiary' ? courses : (classToEdit?.courses || []),
+        feeAmount: !Number.isNaN(parsedFee) && parsedFee > 0 ? parsedFee : undefined,
+        lmsUrl: lmsUrl.trim() ? sanitizeHttpUrl(lmsUrl) : undefined,
+        timetable,
+      };
+
+      const targetForUpdate = conflictInfo?.current || classToEdit;
+      const result = targetForUpdate && (targetForUpdate.syncId || targetForUpdate.id)
+        ? await updateClassOnlineFirst(targetForUpdate, patch, { force: forceOverwrite })
+        : await createClassOnlineFirst(patch);
+
+      if (result.status === 'error') {
+        setFormError(result.error);
+        return;
+      }
+      if (result.status === 'conflict') {
+        setConflictInfo({
+          message: result.error,
+          serverVersion: result.serverVersion,
+          updatedAt: result.updatedAt,
+          current: result.current,
+        });
+        return;
+      }
+
+      if (result.data.id !== undefined) {
+        await syncTeacherClassAssignments({
+          classId: result.data.id,
+          className: result.data.name,
+          schoolId,
+          newTeacherNames: collectClassTeacherNames(result.data),
+          previousTeacherNames: prevTeacherNames,
+          actorId: session?.userId || 'system',
+          actorName: session?.fullName || 'Admin',
+        });
+      }
+
+      onSaved(result.message);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Unexpected error while saving class.');
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await executeSave(false);
   };
 
   return (
@@ -1242,6 +1415,31 @@ function ClassModal({ classToEdit, onClose, systemMode, availableTeachers }: Cla
               <input type="number" step="0.01" min={0} value={feeAmount} onChange={e=>setFeeAmount(e.target.value)} className="input-field" placeholder="Uses school default if blank" />
             </div>
           </div>
+
+          {conflictInfo && (
+            <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-700 space-y-2">
+              <p className="text-xs font-bold text-amber-900 dark:text-amber-200">{conflictInfo.message}</p>
+              <div className="flex flex-wrap gap-2">
+                {conflictInfo.current && (
+                  <button
+                    type="button"
+                    onClick={() => applyServerClassToForm(conflictInfo.current!)}
+                    className="px-3 py-1 rounded bg-white dark:bg-slate-800 border border-amber-300 dark:border-amber-600 text-xs font-bold text-amber-900 dark:text-amber-200 cursor-pointer"
+                  >
+                    Reload Latest (v{conflictInfo.serverVersion})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={isSaving}
+                  onClick={() => void executeSave(true)}
+                  className="px-3 py-1 rounded bg-amber-600 text-white text-xs font-bold hover:bg-amber-700 cursor-pointer"
+                >
+                  Save My Changes Anyway
+                </button>
+              </div>
+            </div>
+          )}
 
           {formError && (
             <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-xs font-bold text-rose-700 dark:text-rose-300">
@@ -1502,8 +1700,10 @@ function ClassModal({ classToEdit, onClose, systemMode, availableTeachers }: Cla
           </div>
 
           <div className="pt-4 border-t border-gray-200 flex justify-end gap-3 shrink-0">
-            <button onClick={onClose} type="button" className="px-4 py-2 border border-gray-300 dark:border-cyan-900/50 rounded-lg text-gray-700 hover:bg-gray-50 dark:hover:bg-slate-800 transition-colors cursor-pointer">Cancel</button>
-            <button type="submit" className="px-4 py-2 bg-primary text-white rounded-lg hover:bg-primary/95 transition-colors cursor-pointer">Save Details</button>
+            <button onClick={onClose} disabled={isSaving} type="button" className="px-4 py-2 border border-gray-300 dark:border-cyan-900/50 rounded-lg text-gray-700 hover:bg-gray-50 dark:hover:bg-slate-800 transition-colors cursor-pointer disabled:opacity-60">Cancel</button>
+            <button type="submit" disabled={isSaving} className="px-4 py-2 bg-primary text-white rounded-lg hover:bg-primary/95 transition-colors cursor-pointer disabled:opacity-60">
+              {isSaving ? 'Saving to D1...' : 'Save Details'}
+            </button>
           </div>
         </form>
       </div>

@@ -572,6 +572,9 @@ export async function syncPendingQueue(options?: { skipHealthCheck?: boolean }):
             recordId: string;
             status: 'Synced' | 'Failed' | 'Conflict';
             version?: number;
+            syncId?: string;
+            classNumId?: number;
+            classRecord?: Record<string, unknown>;
             officialReceiptNumber?: string;
             duplicateWarning?: string;
             conflictId?: string;
@@ -628,6 +631,30 @@ export async function syncPendingQueue(options?: { skipHealthCheck?: boolean }):
           if (r.duplicateWarning) prev.dup = r.duplicateWarning;
           if (r.conflictId) prev.conflictId = r.conflictId;
           batchOutcomes.set(parentQueue.id, prev);
+
+          // Reconcile dedicated classes table responses echo-free
+          if (r.entity === 'classes' && typeof window !== 'undefined') {
+            if (r.status === 'Synced' && r.classRecord) {
+              window.dispatchEvent(
+                new CustomEvent('comfort:reconcile-class', {
+                  detail: {
+                    status: 'Synced',
+                    syncId: r.syncId || r.recordId,
+                    classRecord: r.classRecord,
+                  },
+                })
+              );
+            } else if (r.status === 'Conflict') {
+              window.dispatchEvent(
+                new CustomEvent('comfort:reconcile-class', {
+                  detail: {
+                    status: 'Conflict',
+                    syncId: r.syncId || r.recordId,
+                  },
+                })
+              );
+            }
+          }
 
           // Patch local Fee/Submission version & official receipt immediately
           if (r.status === 'Synced') {

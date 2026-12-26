@@ -1,7 +1,8 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { CalendarClock, CheckCircle2, XCircle, Plus, Clock } from 'lucide-react';
 import type { ParentTeacherBooking, Student } from '../types';
 import { getCurrentSession } from '../db';
+import { saveSyncedLocalRecord } from '../services/localRecordSyncService';
 
 function storageKey(schoolId: string): string {
   return `pt_bookings_${schoolId}`;
@@ -46,14 +47,41 @@ export default function ParentTeacherBookingPanel({
   const [date, setDate] = useState(() => new Date(Date.now() + 86400000).toISOString().slice(0, 10));
   const [timeSlot, setTimeSlot] = useState('14:30 - 15:00');
   const [topic, setTopic] = useState('');
+  const [syncMsg, setSyncMsg] = useState<{ kind: 'saved' | 'pending' | 'error'; text: string } | null>(null);
 
-  const persist = (next: ParentTeacherBooking[]) => {
-    setBookings(next);
+  useEffect(() => {
+    setBookings(loadBookings(schoolId));
+    const onSynced = (e: Event) => {
+      const detail = (e as CustomEvent<{ entity?: string; schoolId?: string }>).detail;
+      if (detail?.entity === 'parentTeacherBookings' && (!detail.schoolId || detail.schoolId === schoolId)) {
+        setBookings(loadBookings(schoolId));
+      }
+    };
+    window.addEventListener('comfort:synced-record-updated', onSynced);
+    return () => window.removeEventListener('comfort:synced-record-updated', onSynced);
+  }, [schoolId]);
+
+  const persistBooking = async (item: ParentTeacherBooking, nextList: ParentTeacherBooking[]) => {
+    setBookings(nextList);
     try {
-      localStorage.setItem(storageKey(schoolId), JSON.stringify(next));
+      localStorage.setItem(storageKey(schoolId), JSON.stringify(nextList));
     } catch {
       // ignore storage errors
     }
+    const res = await saveSyncedLocalRecord(
+      'parentTeacherBookings',
+      item.id,
+      item as unknown as Record<string, unknown>,
+      schoolId
+    );
+    if (res.status === 'saved') {
+      setSyncMsg({ kind: 'saved', text: 'Saved to D1.' });
+    } else if (res.status === 'pending') {
+      setSyncMsg({ kind: 'pending', text: 'Pending offline sync.' });
+    } else {
+      setSyncMsg({ kind: 'error', text: res.error || 'Could not save booking to D1.' });
+    }
+    return res;
   };
 
   const visibleBookings = useMemo(() => {
@@ -65,7 +93,7 @@ export default function ParentTeacherBookingPanel({
     );
   }, [bookings, isStaffManager, session?.userId, currentChild?.id]);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!currentChild?.id || !topic.trim()) return;
     const now = new Date().toISOString();
@@ -84,16 +112,20 @@ export default function ParentTeacherBookingPanel({
       createdAt: now,
       updatedAt: now,
     };
-    persist([item, ...bookings]);
-    setTopic('');
-    setShowForm(false);
+    const res = await persistBooking(item, [item, ...bookings]);
+    if (res.status !== 'error') {
+      setTopic('');
+      setShowForm(false);
+    }
   };
 
   const updateStatus = (id: string, status: ParentTeacherBooking['status']) => {
-    persist(
-      bookings.map((b) =>
-        b.id === id ? { ...b, status, updatedAt: new Date().toISOString() } : b
-      )
+    const existing = bookings.find((b) => b.id === id);
+    if (!existing) return;
+    const updated: ParentTeacherBooking = { ...existing, status, updatedAt: new Date().toISOString() };
+    void persistBooking(
+      updated,
+      bookings.map((b) => (b.id === id ? updated : b))
     );
   };
 
@@ -122,6 +154,20 @@ export default function ParentTeacherBookingPanel({
           </button>
         )}
       </div>
+
+      {syncMsg && (
+        <p
+          className={`text-xs font-bold ${
+            syncMsg.kind === 'error'
+              ? 'text-rose-600 dark:text-rose-400'
+              : syncMsg.kind === 'pending'
+                ? 'text-amber-700 dark:text-amber-300'
+                : 'text-emerald-700 dark:text-emerald-400'
+          }`}
+        >
+          {syncMsg.text}
+        </p>
+      )}
 
       {showForm && currentChild && (
         <form onSubmit={handleSubmit} className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 grid grid-cols-1 sm:grid-cols-2 gap-3">

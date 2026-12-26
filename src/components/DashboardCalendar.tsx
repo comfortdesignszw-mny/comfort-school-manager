@@ -19,7 +19,7 @@ import Tooltip from './Tooltip';
 import {
   getAcademicTerms,
   getZimPublicHolidays,
-  saveAcademicTerms,
+  saveAcademicTermsOnlineFirst,
   seedZimHolidaysToSchool,
   syncTermMarkersToCalendar,
 } from '../utils/zimCalendar';
@@ -54,6 +54,16 @@ export default function DashboardCalendar() {
     const loaded = getAcademicTerms(activeSchoolId, currentYear);
     setTerms(loaded);
     setTermsDraft(loaded);
+    const onSynced = (e: Event) => {
+      const detail = (e as CustomEvent<{ entity?: string; schoolId?: string }>).detail;
+      if (detail?.entity === 'academicTerms' && (!detail.schoolId || detail.schoolId === activeSchoolId)) {
+        const refreshed = getAcademicTerms(activeSchoolId, currentYear);
+        setTerms(refreshed);
+        setTermsDraft(refreshed);
+      }
+    };
+    window.addEventListener('comfort:synced-record-updated', onSynced);
+    return () => window.removeEventListener('comfort:synced-record-updated', onSynced);
   }, [activeSchoolId, currentYear]);
 
   // Query database stores scoped by active school
@@ -211,11 +221,19 @@ export default function DashboardCalendar() {
 
   const handleSaveTerms = async (e: React.FormEvent) => {
     e.preventDefault();
-    saveAcademicTerms(activeSchoolId, currentYear, termsDraft);
+    const res = await saveAcademicTermsOnlineFirst(activeSchoolId, currentYear, termsDraft);
+    if (res.status === 'error') {
+      setCalendarNotice(res.error || `Could not save ${currentYear} terms to D1.`);
+      return;
+    }
     setTerms(termsDraft);
     setEditingTerms(false);
     await syncTermMarkersToCalendar(activeSchoolId, termsDraft);
-    setCalendarNotice(`Saved ${currentYear} Term 1–3 opening & closing dates.`);
+    setCalendarNotice(
+      res.status === 'pending'
+        ? `Pending offline sync: ${currentYear} Term 1–3 dates saved locally.`
+        : `Saved ${currentYear} Term 1–3 opening & closing dates to D1.`
+    );
   };
 
   // Quick Seed scheduler data defaults

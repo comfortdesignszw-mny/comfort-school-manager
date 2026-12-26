@@ -34,6 +34,7 @@ import AttendanceTracker from './AttendanceTracker';
 import StudentIDCard from '../components/StudentIDCard';
 import { apiFetch, ensureCloudSession } from '../services/apiClient';
 import { flushPendingCloudMutations, pullCloudTruth } from '../services/cloudSyncService';
+import { createClassOnlineFirst } from '../services/classService';
 import { hashSecret } from '../utils/authCrypto';
 import { dedupeStudents } from '../utils/studentStats';
 import { computeStudentFeeStatus, getStudentLedgerFees } from '../utils/grading';
@@ -1309,7 +1310,7 @@ function StudentModal({
       return;
     }
     const feeVal = parseFloat(newClassFee);
-    const createdId = await db.classes.add({
+    const result = await createClassOnlineFirst({
       schoolId: activeSchoolId,
       name: newClassName.trim(),
       assignedTeacherName: newClassTeacher.trim() || undefined,
@@ -1318,7 +1319,15 @@ function StudentModal({
       courses: [],
       timetable: [],
     });
-    setClassId(String(createdId));
+    if (result.status !== 'saved' && result.status !== 'pending') {
+      setNewClassError(result.error || 'Could not create class in the database. Please try again.');
+      return;
+    }
+    if (!result.data?.id) {
+      setNewClassError('Class was created but did not return an ID. Please refresh.');
+      return;
+    }
+    setClassId(String(result.data.id));
     setShowNewClassForm(false);
     setNewClassName('');
     setNewClassTeacher('');

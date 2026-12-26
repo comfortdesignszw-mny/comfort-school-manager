@@ -245,10 +245,14 @@ export interface TimetableSlot {
 
 export interface Class {
   id?: number;
+  syncId?: string;
   schoolId?: string;
   campusId?: string;
   name: string;
+  level?: string;
+  academicYear?: string;
   teacherId?: number;
+  classTeacherId?: string;
   assignedTeacherName?: string;
   subjectTeachers?: {
     subject: string;
@@ -264,7 +268,14 @@ export interface Class {
   classPerformanceUpdatedAt?: string;
   classPerformanceUpdatedBy?: string;
   feeAmount?: number;
+  status?: 'Active' | 'Archived';
+  syncStatus?: SyncItemStatus;
   version?: number;
+  createdBy?: string;
+  updatedBy?: string;
+  archivedAt?: string;
+  archivedBy?: string;
+  createdAt?: string;
   updatedAt?: string;
 }
 

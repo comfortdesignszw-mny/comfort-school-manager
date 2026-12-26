@@ -7,7 +7,8 @@ export type ClientAuditAction =
   | 'ATTENDANCE_CORRECTED'
   | 'STUDENT_STATUS_CHANGED'
   | 'STUDENT_DOCUMENT_ADDED'
-  | 'STUDENT_BULK_IMPORTED';
+  | 'STUDENT_BULK_IMPORTED'
+  | 'TEACHER_ASSIGNED_TO_CLASS';
 
 /**
  * Records a sensitive action locally in IndexedDB (works offline) and forwards it

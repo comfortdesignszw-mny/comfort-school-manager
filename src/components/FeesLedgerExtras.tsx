@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Scale,
   Percent,
@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import type { Class, FeeDiscountSettings, FeeTransaction, Student } from '../types';
 import { getStudentLedgerFees } from '../utils/grading';
+import { saveSyncedLocalRecord } from '../services/localRecordSyncService';
 
 function storageKey(schoolId: string): string {
   return `fee_discount_settings_${schoolId}`;
@@ -53,10 +54,24 @@ export default function FeesLedgerExtras({
   const [tab, setTab] = useState<'ledger' | 'discounts' | 'arrears'>('ledger');
   const [settings, setSettings] = useState<FeeDiscountSettings>(() => loadDiscountSettings(schoolId));
 
+  const [syncMsg, setSyncMsg] = useState<{ kind: 'saved' | 'pending' | 'error'; text: string } | null>(null);
+
   // Scholarship form state
   const [schStudentId, setSchStudentId] = useState('');
   const [schPercent, setSchPercent] = useState('25');
   const [schReason, setSchReason] = useState('');
+
+  useEffect(() => {
+    setSettings(loadDiscountSettings(schoolId));
+    const onSynced = (e: Event) => {
+      const detail = (e as CustomEvent<{ entity?: string; recordId?: string }>).detail;
+      if (detail?.entity === 'feeDiscountSettings' && (!detail.recordId || detail.recordId === schoolId)) {
+        setSettings(loadDiscountSettings(schoolId));
+      }
+    };
+    window.addEventListener('comfort:synced-record-updated', onSynced);
+    return () => window.removeEventListener('comfort:synced-record-updated', onSynced);
+  }, [schoolId]);
 
   const persistSettings = (next: FeeDiscountSettings) => {
     setSettings(next);
@@ -65,6 +80,15 @@ export default function FeesLedgerExtras({
     } catch {
       // ignore storage errors
     }
+    void saveSyncedLocalRecord('feeDiscountSettings', schoolId, { settings: next }, schoolId).then((res) => {
+      if (res.status === 'saved') {
+        setSyncMsg({ kind: 'saved', text: 'Saved to D1.' });
+      } else if (res.status === 'pending') {
+        setSyncMsg({ kind: 'pending', text: 'Pending offline sync.' });
+      } else {
+        setSyncMsg({ kind: 'error', text: res.error || 'Could not save discount settings to D1.' });
+      }
+    });
   };
 
   const analysis = useMemo(() => {
@@ -255,6 +279,19 @@ export default function FeesLedgerExtras({
               );
             })}
           </div>
+          {syncMsg && (
+            <p
+              className={`text-xs font-bold ${
+                syncMsg.kind === 'error'
+                  ? 'text-rose-600 dark:text-rose-400'
+                  : syncMsg.kind === 'pending'
+                    ? 'text-amber-700 dark:text-amber-300'
+                    : 'text-emerald-700 dark:text-emerald-400'
+              }`}
+            >
+              {syncMsg.text}
+            </p>
+          )}
 
           {tab === 'ledger' && (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 text-xs">

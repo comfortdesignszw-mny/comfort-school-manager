@@ -1,5 +1,6 @@
 import { db } from '../db';
 import type { AcademicTermConfig } from '../types';
+import { saveSyncedLocalRecord } from '../services/localRecordSyncService';
 
 export interface ZimHolidayDef {
   title: string;
@@ -149,6 +150,23 @@ export function saveAcademicTerms(schoolId: string, year: number, terms: Academi
   } catch {
     // ignore storage errors
   }
+  void saveSyncedLocalRecord('academicTerms', `${schoolId}:${year}`, { year, terms }, schoolId);
+}
+
+export async function saveAcademicTermsOnlineFirst(
+  schoolId: string,
+  year: number,
+  terms: AcademicTermConfig[]
+): Promise<{ status: 'saved' | 'pending' | 'error'; error?: string }> {
+  const res = await saveSyncedLocalRecord('academicTerms', `${schoolId}:${year}`, { year, terms }, schoolId);
+  if (res.status !== 'error') {
+    try {
+      localStorage.setItem(termStorageKey(schoolId, year), JSON.stringify(terms));
+    } catch {
+      // ignore storage errors
+    }
+  }
+  return res;
 }
 
 export function getActiveTermForDate(dateStr: string, terms: AcademicTermConfig[]): AcademicTermConfig | null {

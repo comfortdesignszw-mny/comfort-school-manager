@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
   Circle,
@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import type { UserRole } from '../types';
 import type { ViewType } from './Sidebar';
+import { saveSyncedLocalRecord } from '../services/localRecordSyncService';
 
 interface OnboardingStep {
   id: string;
@@ -208,16 +209,47 @@ export default function OnboardingChecklist({
     }
   });
   const [expanded, setExpanded] = useState(!compact);
+  const [syncMsg, setSyncMsg] = useState<{ kind: 'saved' | 'pending' | 'error'; text: string } | null>(null);
+
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(storageKey);
+      if (raw) setCheckedIds(JSON.parse(raw) as string[]);
+    } catch {
+      // ignore storage errors
+    }
+    const onSynced = (e: Event) => {
+      const detail = (e as CustomEvent<{ entity?: string; recordId?: string; schoolId?: string }>).detail;
+      if (detail?.entity !== 'onboardingState') return;
+      if (detail.schoolId && detail.schoolId !== schoolId) return;
+      if (detail.recordId && detail.recordId !== userId) return;
+      try {
+        const raw = localStorage.getItem(storageKey);
+        if (raw) setCheckedIds(JSON.parse(raw) as string[]);
+      } catch {
+        // ignore storage errors
+      }
+    };
+    window.addEventListener('comfort:synced-record-updated', onSynced);
+    return () => window.removeEventListener('comfort:synced-record-updated', onSynced);
+  }, [storageKey, schoolId, userId]);
 
   const toggleStep = (id: string) => {
-    setCheckedIds((prev) => {
-      const next = prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id];
-      try {
-        localStorage.setItem(storageKey, JSON.stringify(next));
-      } catch {
-        // ignore storage restrictions
+    const next = checkedIds.includes(id) ? checkedIds.filter((x) => x !== id) : [...checkedIds, id];
+    setCheckedIds(next);
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(next));
+    } catch {
+      // ignore storage restrictions
+    }
+    void saveSyncedLocalRecord('onboardingState', userId, { userId, state: next }, schoolId).then((res) => {
+      if (res.status === 'saved') {
+        setSyncMsg({ kind: 'saved', text: 'Saved' });
+      } else if (res.status === 'pending') {
+        setSyncMsg({ kind: 'pending', text: 'Pending' });
+      } else {
+        setSyncMsg({ kind: 'error', text: res.error || 'Sync failed' });
       }
-      return next;
     });
   };
 
@@ -241,6 +273,7 @@ export default function OnboardingChecklist({
             </h3>
             <p className="text-sm text-slate-600 dark:text-slate-400">
               {completedCount} of {steps.length} steps completed ({pct}%)
+              {syncMsg ? ` · ${syncMsg.text}` : ''}
             </p>
           </div>
         </div>

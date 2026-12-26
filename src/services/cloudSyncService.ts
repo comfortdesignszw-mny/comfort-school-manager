@@ -16,6 +16,7 @@ import {
   syncPendingQueue,
 } from './syncService';
 import { syncAssignmentsDelta } from './assignmentSyncService';
+import { hydrateSyncedLocalRecord, SYNCED_LOCAL_ENTITIES } from './localRecordSyncService';
 
 export type SyncedTableName =
   | 'classes'
@@ -270,6 +271,50 @@ export function installCloudSyncHooks(): void {
         queueSettingsSync(custom.detail);
       }
     }) as EventListener);
+
+    window.addEventListener('comfort:reconcile-class', ((evt: Event) => {
+      const custom = evt as CustomEvent<{
+        status: 'Synced' | 'Conflict';
+        syncId?: string;
+        classRecord?: Record<string, unknown>;
+      }>;
+      const detail = custom?.detail;
+      if (!detail) return;
+      void runWithoutCloudSyncEcho(async () => {
+        if (detail.status === 'Synced' && detail.classRecord) {
+          const rec = detail.classRecord;
+          const sid = typeof rec.syncId === 'string' ? rec.syncId : detail.syncId;
+          const numId =
+            rec.id !== undefined && Number.isFinite(Number(rec.id)) && Number(rec.id) > 0
+              ? Number(rec.id)
+              : undefined;
+          if (sid) {
+            const matches = await db.classes.filter((c) => c.syncId === sid).toArray();
+            for (const m of matches) {
+              if (m.id !== undefined && m.id !== numId) {
+                await db.classes.delete(m.id);
+              }
+            }
+          }
+          if (numId !== undefined) {
+            await db.classes.put({
+              ...(rec as unknown as import('../types').Class),
+              id: numId,
+              syncId: sid,
+              syncStatus: 'Synced',
+              status: rec.status === 'Archived' ? 'Archived' : 'Active',
+            });
+          }
+        } else if (detail.status === 'Conflict' && detail.syncId) {
+          const matches = await db.classes.filter((c) => c.syncId === detail.syncId).toArray();
+          for (const m of matches) {
+            if (m.id !== undefined) {
+              await db.classes.update(m.id, { syncStatus: 'Conflict' });
+            }
+          }
+        }
+      });
+    }) as EventListener);
   }
 }
 
@@ -284,10 +329,25 @@ async function getDirtyRecordKeys(): Promise<Set<string>> {
       if (item.entity && item.recordId) {
         dirty.add(`${item.entity}:${item.recordId}`);
       }
+      if (item.entity === 'classes' && item.payload) {
+        const sid = typeof item.payload.syncId === 'string' ? item.payload.syncId : '';
+        if (sid) dirty.add(`classes:${sid}`);
+        if (item.payload.id !== undefined && item.payload.id !== null) {
+          dirty.add(`classes:${String(item.payload.id)}`);
+        }
+      }
       if (item.type === 'sync_batch' && Array.isArray(item.payload?.mutations)) {
         for (const m of item.payload.mutations as CloudMutation[]) {
           dirty.add(`${m.table}:${m.recordId}`);
         }
+      }
+    }
+    // Also protect any class row explicitly flagged Pending or Conflict in IndexedDB
+    const localClasses = await db.classes.toArray();
+    for (const cls of localClasses) {
+      if (cls.syncStatus === 'Pending' || cls.syncStatus === 'Conflict') {
+        if (cls.syncId) dirty.add(`classes:${cls.syncId}`);
+        if (cls.id !== undefined) dirty.add(`classes:${String(cls.id)}`);
       }
     }
   } catch {
@@ -436,8 +496,13 @@ async function reconcileLocalCacheWithCloudTruth(
         }
 
         const key = `${tableName}:${String(id)}`;
-        if (dirtyKeys.has(key)) continue;
-        if (!serverKeys.has(key)) {
+        const syncIdKey =
+          tableName === 'classes' && typeof rec.syncId === 'string' && rec.syncId.trim()
+            ? `classes:${rec.syncId.trim()}`
+            : '';
+        if (rec.syncStatus === 'Pending' || rec.syncStatus === 'Conflict') continue;
+        if (dirtyKeys.has(key) || (syncIdKey && dirtyKeys.has(syncIdKey))) continue;
+        if (!serverKeys.has(key) && !(syncIdKey && serverKeys.has(syncIdKey))) {
           staleIds.push(id);
         }
       }
@@ -659,6 +724,71 @@ export async function pullCloudTruth(options?: {
                   applyTheme(ch.data.themeColor);
                 }
                 settingsUpdated = true;
+                updatedCount += 1;
+              }
+              continue;
+            }
+
+            if (SYNCED_LOCAL_ENTITIES.has(ch.entity)) {
+              if (ch.data && !ch.deletedAt && ch.operation !== 'delete') {
+                if (hydrateSyncedLocalRecord(ch.entity, ch.recordId, ch.data, schoolId)) {
+                  updatedCount += 1;
+                }
+              }
+              continue;
+            }
+
+            if (ch.entity === 'classes') {
+              const serverSyncId =
+                ch.data && typeof ch.data.syncId === 'string' && ch.data.syncId.trim()
+                  ? ch.data.syncId.trim()
+                  : ch.recordId;
+              const rawNumId = ch.data?.id;
+              const serverNumId =
+                rawNumId !== undefined && rawNumId !== null && Number.isFinite(Number(rawNumId)) && Number(rawNumId) > 0
+                  ? Number(rawNumId)
+                  : /^\d+$/.test(ch.recordId)
+                    ? Number(ch.recordId)
+                    : undefined;
+              const syncKey = `classes:${serverSyncId}`;
+              const numKey = serverNumId !== undefined ? `classes:${String(serverNumId)}` : '';
+              serverKeys.add(syncKey);
+              if (numKey) serverKeys.add(numKey);
+              if (dirtyKeys.has(syncKey) || (numKey && dirtyKeys.has(numKey))) continue;
+
+              const isArchived =
+                ch.operation === 'delete' || !!ch.deletedAt || ch.data?.status === 'Archived';
+
+              if (ch.data) {
+                const dupes = await db.classes.filter((c) => c.syncId === serverSyncId).toArray();
+                for (const d of dupes) {
+                  if (d.id !== undefined && d.id !== serverNumId) {
+                    await db.classes.delete(d.id);
+                  }
+                }
+                if (serverNumId !== undefined) {
+                  await db.classes.put({
+                    ...(ch.data as unknown as import('../types').Class),
+                    id: serverNumId,
+                    syncId: serverSyncId,
+                    schoolId: (ch.data.schoolId as string) || schoolId,
+                    status: isArchived ? 'Archived' : 'Active',
+                    version: ch.version,
+                    syncStatus: 'Synced',
+                  });
+                } else {
+                  const existingBySync = dupes[0];
+                  if (existingBySync?.id !== undefined) {
+                    await db.classes.update(existingBySync.id, {
+                      ...(ch.data as unknown as import('../types').Class),
+                      id: existingBySync.id,
+                      syncId: serverSyncId,
+                      status: isArchived ? 'Archived' : 'Active',
+                      version: ch.version,
+                      syncStatus: 'Synced',
+                    });
+                  }
+                }
                 updatedCount += 1;
               }
               continue;

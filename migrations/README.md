@@ -3,11 +3,14 @@
 ## Recommended File for Live Databases
 - **`0009_repair_and_sync_schema.sql`** — Safe, idempotent alignment for all 15 core tables and indexes expected by `workers/index.ts`. It never drops data and requires no R2 bucket (files are stored as base64 ≤ 750 KB in D1).
 - **`0010_fix_status_check_constraint.sql`** — Safe, zero-data-loss repair for legacy `users`, `schools`, and `conflicts` tables missing `status CHECK` constraints (for example after `0002_fix_users_role.sql`). Normalizes invalid statuses and installs enforcement triggers without dropping parent tables.
+- **`0011_classes_table_and_persistence.sql`** — Creates the dedicated `classes` table with optimistic versioning, soft-archive columns, indexes, status validation triggers, and an idempotent backfill from `cloud_sync_records` (`table_name = 'classes'`). Never drops existing data.
 
-Apply via CLI:
+Back up and apply via CLI:
 ```bash
+npx wrangler d1 export comfort-school-manager --remote --output=backup-before-0011.sql
 npx wrangler d1 execute comfort-school-manager --remote --file=migrations/0009_repair_and_sync_schema.sql
 npx wrangler d1 execute comfort-school-manager --remote --file=migrations/0010_fix_status_check_constraint.sql
+npx wrangler d1 execute comfort-school-manager --remote --file=migrations/0011_classes_table_and_persistence.sql
 ```
 Or paste into **Cloudflare Dashboard → D1 → comfort-school-manager → Console**.
 

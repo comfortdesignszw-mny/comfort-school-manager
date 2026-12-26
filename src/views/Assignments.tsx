@@ -44,6 +44,7 @@ import {
 } from '../services/assignmentSyncService';
 import { getR2FileUrl, queueOrUploadFile } from '../services/r2FileService';
 import { getSyncStatus } from '../services/syncService';
+import { updateClassOnlineFirst } from '../services/classService';
 
 export default function Assignments() {
   const session = getCurrentSession();
@@ -242,6 +243,8 @@ export default function Assignments() {
   const [gradeFeedback, setGradeFeedback] = useState('');
   const [classNote, setClassNote] = useState('');
   const [noteSaved, setNoteSaved] = useState(false);
+  const [noteStatusMsg, setNoteStatusMsg] = useState<string | null>(null);
+  const [noteError, setNoteError] = useState<string | null>(null);
   const [publishToast, setPublishToast] = useState('');
   const [deleteConfirmAssignment, setDeleteConfirmAssignment] = useState<Assignment | null>(null);
   const [gradingModeOverride, setGradingModeOverride] = useState<'auto' | 'standard' | 'units' | 'points'>('auto');
@@ -543,14 +546,32 @@ export default function Assignments() {
   };
 
   const handleSaveClassNote = async () => {
-    if (!activeClassId || !canWriteActiveClass) return;
-    await db.classes.update(activeClassId, {
+    if (!activeClassId || !activeClass || !canWriteActiveClass) return;
+    setNoteError(null);
+    setNoteStatusMsg(null);
+    const res = await updateClassOnlineFirst(activeClass, {
       classPerformanceNote: classNote.trim(),
       classPerformanceUpdatedAt: new Date().toISOString(),
       classPerformanceUpdatedBy: session?.fullName || 'Class Teacher',
     });
+    if (res.status === 'error') {
+      setNoteError(res.error || 'Could not save class summary to server.');
+      return;
+    }
+    if (res.status === 'conflict') {
+      setNoteError(res.error || 'Someone else edited this class first. Refresh and try again.');
+      return;
+    }
     setNoteSaved(true);
-    setTimeout(() => setNoteSaved(false), 3000);
+    setNoteStatusMsg(
+      res.status === 'pending'
+        ? `Pending offline sync for ${activeClass.name}.`
+        : `Saved for ${activeClass.name}!`
+    );
+    setTimeout(() => {
+      setNoteSaved(false);
+      setNoteStatusMsg(null);
+    }, 4000);
   };
 
   const activeAssignment =
@@ -1182,9 +1203,13 @@ export default function Assignments() {
               className="input-field text-sm"
             />
             <div className="flex items-center justify-between gap-2">
-              {noteSaved ? (
-                <span className="text-xs font-bold text-emerald-700 flex items-center gap-1">
-                  <CheckCircle2 className="w-4 h-4" /> Saved for {activeClass?.name}!
+              {noteError ? (
+                <span className="text-xs font-bold text-rose-700 dark:text-rose-400">
+                  {noteError}
+                </span>
+              ) : noteSaved ? (
+                <span className="text-xs font-bold text-emerald-700 dark:text-emerald-400 flex items-center gap-1">
+                  <CheckCircle2 className="w-4 h-4" /> {noteStatusMsg || `Saved for ${activeClass?.name}!`}
                 </span>
               ) : (
                 <span />
