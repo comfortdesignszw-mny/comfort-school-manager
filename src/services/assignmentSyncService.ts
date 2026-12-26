@@ -219,17 +219,22 @@ export async function pushDeleteAssignmentToCloud(syncId: string, classId: numbe
   return false;
 }
 
-export async function pushSubmissionToCloud(
+export interface SubmissionPushResult {
+  status: 'saved' | 'pending' | 'error';
+  error?: string;
+}
+
+export async function pushSubmissionToCloudDetailed(
   submission: AssignmentSubmission,
   assignmentSyncId: string
-): Promise<boolean> {
+): Promise<SubmissionPushResult> {
   const syncId = submission.syncId || generateSyncId('sub');
   const deviceTime = submission.deviceTime || submission.submittedAt || new Date().toISOString();
   const payload = {
     syncId,
     assignmentSyncId,
-    classId: submission.classId,
-    studentId: submission.studentId,
+    classId: Number(submission.classId),
+    studentId: Number(submission.studentId),
     studentName: submission.studentName,
     answerText: submission.answerText,
     attachments: submission.attachments,
@@ -239,46 +244,51 @@ export async function pushSubmissionToCloud(
   };
 
   if (await ensureCloudSession()) {
-    const res = await apiFetch('/api/assignment-submissions', {
+    const res = await apiFetch<{ error?: string }>('/api/assignment-submissions', {
       method: 'POST',
       body: payload,
-      timeoutMs: 10000,
+      timeoutMs: 12000,
     });
     if (res.ok) {
       broadcastAssignmentEvent({
         type: 'submission_saved',
-        classId: submission.classId,
+        classId: Number(submission.classId),
         assignmentSyncId,
-        studentId: submission.studentId,
+        studentId: Number(submission.studentId),
       });
-      return true;
+      return { status: 'saved' };
     }
-    if (res.offline || res.status === 401) {
-      await enqueueSyncAction('submit_assignment_answer', payload, submission.schoolId, {
-        entity: 'assignmentSubmissions',
-        recordId: syncId,
-        operation: 'upsert',
-        baseVersion: submission.version,
-        dependencyOrder: 70,
-      });
+    if (!res.offline && res.status !== 401) {
+      return {
+        status: 'error',
+        error: res.data?.error || res.error || `Server rejected submission (${res.status}).`,
+      };
     }
-  } else {
-    await enqueueSyncAction('submit_assignment_answer', payload, submission.schoolId, {
-      entity: 'assignmentSubmissions',
-      recordId: syncId,
-      operation: 'upsert',
-      baseVersion: submission.version,
-      dependencyOrder: 70,
-    });
   }
+
+  await enqueueSyncAction('submit_assignment_answer', payload, submission.schoolId, {
+    entity: 'assignmentSubmissions',
+    recordId: syncId,
+    operation: 'upsert',
+    baseVersion: submission.version,
+    dependencyOrder: 70,
+  });
 
   broadcastAssignmentEvent({
     type: 'submission_saved',
-    classId: submission.classId,
+    classId: Number(submission.classId),
     assignmentSyncId,
-    studentId: submission.studentId,
+    studentId: Number(submission.studentId),
   });
-  return false;
+  return { status: 'pending' };
+}
+
+export async function pushSubmissionToCloud(
+  submission: AssignmentSubmission,
+  assignmentSyncId: string
+): Promise<boolean> {
+  const result = await pushSubmissionToCloudDetailed(submission, assignmentSyncId);
+  return result.status === 'saved';
 }
 
 export async function pushGradeToCloud(params: {

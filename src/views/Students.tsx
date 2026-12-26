@@ -27,13 +27,18 @@ import {
   EyeOff,
   Lock,
   ShieldCheck,
+  Camera,
+  BookOpen,
+  GraduationCap,
+  AlertCircle,
 } from 'lucide-react';
 import type { Student, Guardian, UserAccount, UserRole } from '../types';
 import { downloadPDF, downloadElementAsPDF, downloadElementAsImage } from '../utils/pdf';
 import AttendanceTracker from './AttendanceTracker';
 import StudentIDCard from '../components/StudentIDCard';
 import { apiFetch, ensureCloudSession } from '../services/apiClient';
-import { flushPendingCloudMutations, pullCloudTruth } from '../services/cloudSyncService';
+import { flushPendingCloudMutations, pullCloudTruth, runWithoutCloudSyncEcho } from '../services/cloudSyncService';
+import { enqueueSyncAction } from '../services/syncService';
 import { createClassOnlineFirst } from '../services/classService';
 import { hashSecret } from '../utils/authCrypto';
 import { dedupeStudents } from '../utils/studentStats';
@@ -306,6 +311,102 @@ async function resetPinForStudent(params: {
       offlineSaved: false,
     },
   };
+}
+
+async function saveStudentOnlineFirst(
+  studentData: Student,
+  existingId?: number
+): Promise<{ status: 'saved' | 'pending' | 'error'; id?: number; data?: Student; error?: string }> {
+  const schoolId = studentData.schoolId || 'comfort-academy';
+  const now = new Date().toISOString();
+  let localId = existingId;
+
+  await runWithoutCloudSyncEcho(async () => {
+    if (localId !== undefined) {
+      await db.students.put({ ...studentData, id: localId, updatedAt: now });
+    } else {
+      const assigned = await db.students.add({ ...studentData, createdAt: studentData.createdAt || now, updatedAt: now });
+      localId = Number(assigned);
+    }
+  });
+
+  const savedRecord: Student = {
+    ...studentData,
+    id: localId,
+    schoolId,
+    createdAt: studentData.createdAt || now,
+    updatedAt: now,
+  };
+
+  const onlineReady = typeof navigator === 'undefined' ? true : navigator.onLine;
+  if (onlineReady && (await ensureCloudSession())) {
+    const uuid =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    const res = await apiFetch<{
+      ok?: boolean;
+      results?: Array<{ status: string; error?: string; conflictId?: string }>;
+      error?: string;
+    }>('/api/sync/outbox', {
+      method: 'POST',
+      body: {
+        schoolId,
+        items: [
+          {
+            uuid,
+            action: 'record_mutation',
+            entity: 'students',
+            recordId: String(localId),
+            operation: 'upsert',
+            baseVersion: typeof studentData.version === 'number' ? studentData.version : undefined,
+            deviceTime: now,
+            data: savedRecord as unknown as Record<string, unknown>,
+          },
+        ],
+      },
+      timeoutMs: 12000,
+    });
+
+    const itemRes = res.data?.results?.[0];
+    if (res.ok && itemRes?.status === 'Synced') {
+      const confirmed: Student = {
+        ...savedRecord,
+        syncStatus: 'Synced',
+        version: typeof studentData.version === 'number' ? studentData.version + 1 : 1,
+      };
+      await runWithoutCloudSyncEcho(async () => {
+        if (localId !== undefined) {
+          await db.students.put(confirmed);
+        }
+      });
+      return { status: 'saved', id: localId, data: confirmed };
+    }
+    if (!res.offline && res.status !== 401) {
+      const msg = itemRes?.error || res.error || `Failed to save student to D1 (${res.status}).`;
+      await runWithoutCloudSyncEcho(async () => {
+        if (localId !== undefined) {
+          await db.students.update(localId, { syncStatus: itemRes?.status === 'Conflict' ? 'Conflict' : 'Failed' });
+        }
+      });
+      return { status: 'error', id: localId, data: savedRecord, error: msg };
+    }
+  }
+
+  // Offline fallback: queue persistently for reconnect sync
+  const pendingRecord: Student = { ...savedRecord, syncStatus: 'Pending' };
+  await runWithoutCloudSyncEcho(async () => {
+    if (localId !== undefined) {
+      await db.students.update(localId, { syncStatus: 'Pending' });
+    }
+  });
+  await enqueueSyncAction('record_mutation', pendingRecord as unknown as Record<string, unknown>, schoolId, {
+    entity: 'students',
+    recordId: String(localId),
+    operation: 'upsert',
+    baseVersion: typeof studentData.version === 'number' ? studentData.version : undefined,
+  });
+  return { status: 'pending', id: localId, data: pendingRecord };
 }
 
 export default function Students() {
@@ -921,8 +1022,9 @@ export default function Students() {
                   ) : (
                     students?.map(student => {
                       const linkedUser = findLinkedUser(student);
-                      const clsName = student.schoolData?.classId
-                        ? classMap.get(student.schoolData.classId) || `Class #${student.schoolData.classId}`
+                      const studentCid = student.schoolData?.classId != null ? Number(student.schoolData.classId) : undefined;
+                      const clsName = studentCid != null
+                        ? classMap.get(studentCid) || `Class #${studentCid}`
                         : 'Unassigned';
                       return (
                       <tr 
@@ -969,8 +1071,8 @@ export default function Students() {
                         <td className="py-3 px-4">
                           {(() => {
                             const stFees = getStudentLedgerFees(student, allSchoolFees);
-                            const stClass = student.schoolData?.classId
-                              ? classes.find((c) => c.id === student.schoolData?.classId)
+                            const stClass = student.schoolData?.classId != null
+                              ? classes.find((c) => c.id != null && Number(c.id) === Number(student.schoolData?.classId))
                               : undefined;
                             const expected = stClass?.feeAmount ?? schoolRecord?.standardFeeAmount ?? 0;
                             const feeStatus = computeStudentFeeStatus(stFees, expected);
@@ -1023,6 +1125,14 @@ export default function Students() {
                                 </button>
                               )
                             )}
+                            <button
+                              type="button"
+                              onClick={() => setEditingStudent(student)}
+                              className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 text-[11px] font-bold inline-flex items-center gap-1 hover:bg-primary/10 hover:text-primary hover:border-primary/30 transition-colors cursor-pointer"
+                              title="Edit student details, class, subjects & login"
+                            >
+                              <Edit2 className="w-3 h-3" /> Edit
+                            </button>
                             <button 
                               className="p-1.5 text-gray-400 hover:text-primary dark:text-cyan-500 rounded bg-gray-100 dark:bg-slate-800 hover:bg-gray-200 dark:hover:bg-slate-700 transition-colors inline-flex cursor-pointer"
                               onClick={() => setPreviewStudentId(student.id!)}
@@ -1045,6 +1155,11 @@ export default function Students() {
             <StudentModal
               onClose={() => setIsAdding(false)}
               onCredsIssued={(creds) => setIssuedCreds(creds)}
+              onSaved={(msg) => {
+                setActionError('');
+                setActionSuccess(msg);
+                setTimeout(() => setActionSuccess(''), 6000);
+              }}
             />
           )}
 
@@ -1064,6 +1179,11 @@ export default function Students() {
               initialData={editingStudent} 
               onClose={() => { setEditingStudent(null); setSelectedStudent(null); }} 
               onCredsIssued={(creds) => setIssuedCreds(creds)}
+              onSaved={(msg) => {
+                setActionError('');
+                setActionSuccess(msg);
+                setTimeout(() => setActionSuccess(''), 6000);
+              }}
             />
           )}
 
@@ -1217,15 +1337,18 @@ function StudentModal({
   onClose,
   initialData,
   onCredsIssued,
+  onSaved,
 }: {
   onClose: () => void;
   initialData?: Student;
   onCredsIssued?: (creds: IssuedStudentCreds) => void;
+  onSaved?: (message: string) => void;
 }) {
   const session = getCurrentSession();
   const activeSchoolId = initialData?.schoolId || session?.schoolId || 'comfort-academy';
   const settings = getSettings(activeSchoolId);
   const canManageLogins = !!session?.role && ALLOWED_ADMIN_ROLES.has(session.role);
+  const isEditing = Boolean(initialData?.id);
 
   const [fullName, setFullName] = useState(initialData?.fullName || '');
   const [dob, setDob] = useState(initialData?.dob || '');
@@ -1233,20 +1356,33 @@ function StudentModal({
   const [nationalId, setNationalId] = useState(initialData?.nationalId || '');
   const [physicalAddress, setPhysicalAddress] = useState(initialData?.physicalAddress || '');
   const [profilePhoto, setProfilePhoto] = useState<string>(initialData?.profilePhoto || '');
+  const [photoInfo, setPhotoInfo] = useState<string>('');
+  const [photoError, setPhotoError] = useState<string>('');
+  const [compressingPhoto, setCompressingPhoto] = useState(false);
 
-  // Optional portal login creation / linking during enrollment
+  // Portal login creation / linking (available on BOTH create AND edit)
   const [loginMode, setLoginMode] = useState<'none' | 'create' | 'link'>('none');
   const [loginUsername, setLoginUsername] = useState('');
   const [usernameTouched, setUsernameTouched] = useState(false);
   const [loginPin, setLoginPin] = useState(() => generateSixDigitPin());
   const [selectedExistingUserId, setSelectedExistingUserId] = useState('');
   const [loginError, setLoginError] = useState('');
+  const [saveError, setSaveError] = useState('');
+  const [resettingPin, setResettingPin] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const allSchoolUsers = useLiveQuery(
     async () => {
       const all = await db.users.toArray();
-      return all.filter((u) => !u.schoolId || u.schoolId === activeSchoolId);
+      return all.filter((u) => !u.schoolId || u.schoolId.toLowerCase() === activeSchoolId.toLowerCase());
+    },
+    [activeSchoolId]
+  ) || [];
+
+  const allSchoolStudents = useLiveQuery(
+    async () => {
+      const all = await db.students.toArray();
+      return all.filter((s) => !s.schoolId || s.schoolId.toLowerCase() === activeSchoolId.toLowerCase());
     },
     [activeSchoolId]
   ) || [];
@@ -1255,7 +1391,18 @@ function StudentModal({
     () => allSchoolUsers.filter((u) => u.role === 'Student'),
     [allSchoolUsers]
   );
-  
+
+  const existingLinkedUser = useMemo(() => {
+    if (!initialData?.id) return undefined;
+    if (initialData.userId) {
+      const byId = allSchoolUsers.find((u) => u.id === initialData.userId);
+      if (byId) return byId;
+    }
+    return allSchoolUsers.find(
+      (u) => u.role === 'Student' && u.linkedStudentIds?.includes(initialData.id!)
+    );
+  }, [initialData?.id, initialData?.userId, allSchoolUsers]);
+
   React.useEffect(() => {
     if (!initialData?.nationalId) {
       db.students.toArray().then(students => {
@@ -1272,8 +1419,12 @@ function StudentModal({
       });
     }
   }, [initialData]);
-  
-  const [guardians, setGuardians] = useState<Guardian[]>(initialData?.guardianData?.length ? initialData.guardianData : [{ name: '', relation: '', contact: '', address: '' }]);
+
+  const [guardians, setGuardians] = useState<Guardian[]>(
+    initialData?.guardianData?.length
+      ? initialData.guardianData
+      : [{ name: '', relation: '', contact: '', address: '' }]
+  );
   const [classId, setClassId] = useState<string>(initialData?.schoolData?.classId?.toString() || '');
   const [assignedSubjects, setAssignedSubjects] = useState<string[]>(initialData?.schoolData?.assignedSubjects || []);
   const [showNewClassForm, setShowNewClassForm] = useState(false);
@@ -1285,10 +1436,49 @@ function StudentModal({
   const classes = useLiveQuery(
     async () => {
       const all = await db.classes.toArray();
-      return all.filter((c) => !c.schoolId || c.schoolId === activeSchoolId);
+      return all.filter(
+        (c) => (!c.schoolId || c.schoolId.toLowerCase() === activeSchoolId.toLowerCase()) && c.status !== 'Archived'
+      );
     },
     [activeSchoolId]
   ) || [];
+
+  const getClassEnrolledCount = (clsId?: number) => {
+    if (clsId == null) return 0;
+    return allSchoolStudents.filter(
+      (s) => s.schoolData?.classId != null && Number(s.schoolData.classId) === Number(clsId)
+    ).length;
+  };
+
+  const selectedClassObj = useMemo(() => {
+    if (!classId) return undefined;
+    const numeric = Number(classId);
+    return classes.find((c) => c.id != null && Number(c.id) === numeric);
+  }, [classId, classes]);
+
+  const classConfiguredSubjects = useMemo(() => {
+    if (!selectedClassObj) return [];
+    const fromTeachers = (selectedClassObj.subjectTeachers || []).map((st) => st.subject).filter(Boolean);
+    const fromCourses = (selectedClassObj.courses || []).map((c) => c.code || c.title).filter(Boolean);
+    return Array.from(new Set([...fromTeachers, ...fromCourses]));
+  }, [selectedClassObj]);
+
+  const handleClassSelectionChange = (nextVal: string) => {
+    setClassId(nextVal);
+    if (!nextVal) return;
+    const nextCls = classes.find((c) => c.id != null && Number(c.id) === Number(nextVal));
+    if (!nextCls) return;
+    const nextSubjs = Array.from(
+      new Set([
+        ...(nextCls.subjectTeachers || []).map((st) => st.subject).filter(Boolean),
+        ...(nextCls.courses || []).map((c) => c.code || c.title).filter(Boolean),
+      ])
+    );
+    // Auto-select all class subjects if student has none picked yet
+    if (nextSubjs.length > 0 && assignedSubjects.length === 0) {
+      setAssignedSubjects(nextSubjs);
+    }
+  };
 
   const handleCreateClassInline = async () => {
     setNewClassError('');
@@ -1336,9 +1526,31 @@ function StudentModal({
 
   const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (file) {
+    if (!file) return;
+    setPhotoError('');
+    if (!file.type.startsWith('image/')) {
+      setPhotoError('Please select a valid image file (JPG, PNG, or WebP).');
+      e.target.value = '';
+      return;
+    }
+    setCompressingPhoto(true);
+    try {
+      const originalKb = Math.max(1, Math.round(file.size / 1024));
       const dataUrl = await compressImageToDataUrl(file, { maxDimension: 512, targetMaxBytes: 90 * 1024 });
+      const base64Bytes = Math.round(((dataUrl.split(',')[1] || '').length * 3) / 4);
+      const compressedKb = Math.max(1, Math.round(base64Bytes / 1024));
+      const savedPct = originalKb > compressedKb ? Math.round(((originalKb - compressedKb) / originalKb) * 100) : 0;
       setProfilePhoto(dataUrl);
+      setPhotoInfo(
+        savedPct > 0
+          ? `Compressed: ${compressedKb} KB (saved ${savedPct}%)`
+          : `Ready: ${compressedKb} KB`
+      );
+    } catch {
+      setPhotoError('Could not compress that photo. Please try a different image.');
+    } finally {
+      setCompressingPhoto(false);
+      e.target.value = '';
     }
   };
 
@@ -1356,24 +1568,61 @@ function StudentModal({
     setGuardians(guardians.filter((_, i) => i !== index));
   };
 
+  const handleInlineResetPin = async () => {
+    if (!initialData?.id || !existingLinkedUser || !session) return;
+    setLoginError('');
+    setResettingPin(true);
+    try {
+      const result = await resetPinForStudent({
+        student: { ...initialData, fullName: fullName.trim() || initialData.fullName },
+        user: existingLinkedUser,
+        schoolId: activeSchoolId,
+        actorId: session.userId || 'admin',
+        actorName: session.fullName || 'Administrator',
+      });
+      if (!result.ok) {
+        setLoginError(result.error || 'Could not reset student PIN.');
+        return;
+      }
+      if (result.creds) onCredsIssued?.(result.creds);
+    } finally {
+      setResettingPin(false);
+    }
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError('');
+    setSaveError('');
+
+    if (!fullName.trim()) {
+      setSaveError('Student full name is required.');
+      return;
+    }
+    if (!nationalId.trim()) {
+      setSaveError('Student ID is required.');
+      return;
+    }
+
     setSaving(true);
     try {
-      const validGuardians = guardians.filter(g => g.name.trim() !== '');
+      const validGuardians = guardians
+        .filter((g) => g.name.trim() !== '')
+        .map((g) => ({
+          ...g,
+          name: g.name.trim(),
+          relation: g.relation.trim(),
+          contact: g.contact.trim(),
+          address: g.address.trim(),
+        }));
       const now = new Date().toISOString();
-
-      const selectedClassObj = classId
-        ? classes.find((c) => c.id === parseInt(classId, 10))
-        : undefined;
-      const classSubjectList = (selectedClassObj?.subjectTeachers || [])
-        .map((st) => st.subject)
-        .filter(Boolean);
-      const isSecondaryMode = settings.systemMode === 'Secondary' || settings.systemMode === 'Combined';
-      const resolvedSubjects = isSecondaryMode
-        ? (assignedSubjects.length > 0 ? assignedSubjects : classSubjectList)
-        : initialData?.schoolData?.assignedSubjects;
+      const parsedClassId = classId ? Number(classId) : undefined;
+      const resolvedSubjects =
+        assignedSubjects.length > 0
+          ? assignedSubjects
+          : classConfiguredSubjects.length > 0
+            ? classConfiguredSubjects
+            : initialData?.schoolData?.assignedSubjects || [];
 
       const studentData: Student = {
         ...(initialData || {}),
@@ -1385,30 +1634,33 @@ function StudentModal({
         physicalAddress: physicalAddress.trim(),
         profilePhoto,
         guardianData: validGuardians,
+        userId: existingLinkedUser?.id || initialData?.userId,
+        username: existingLinkedUser?.username || initialData?.username,
         schoolData: {
           ...(initialData?.schoolData || {}),
-          classId: classId ? parseInt(classId, 10) : undefined,
+          classId: parsedClassId,
           assignedSubjects: resolvedSubjects,
         },
         createdAt: initialData?.createdAt || now,
         updatedAt: now,
       };
 
-      let savedStudentId = initialData?.id;
-      if (initialData?.id) {
-        await db.students.put({ ...studentData, id: initialData.id });
-        // Keep linked user name synced so Student and User stay the same person
-        if (initialData.userId) {
-          await db.users.update(initialData.userId, { fullName: fullName.trim() });
-        }
-      } else {
-        savedStudentId = await db.students.add(studentData);
+      const saveResult = await saveStudentOnlineFirst(studentData, initialData?.id);
+      if (saveResult.status === 'error') {
+        setSaveError(saveResult.error || 'Could not save student to the database. Please try again.');
+        setSaving(false);
+        return;
       }
 
-      // Flush student record to D1 first so any subsequent user account link resolves against the cloud record
-      await flushPendingCloudMutations();
+      const savedStudentId = saveResult.id;
+      // Keep linked user name synced locally
+      if (existingLinkedUser?.id) {
+        await db.users.update(existingLinkedUser.id, { fullName: fullName.trim() });
+      }
 
-      if (!initialData?.id && canManageLogins && savedStudentId && session) {
+      // Issue or link login credentials if requested (works on BOTH create and edit!)
+      let credsMessage = '';
+      if (canManageLogins && savedStudentId && session) {
         if (loginMode === 'create') {
           const result = await createLoginForStudent({
             studentId: savedStudentId,
@@ -1420,10 +1672,11 @@ function StudentModal({
             actorName: session.fullName || 'Administrator',
           });
           if (!result.ok) {
-            setLoginError(result.error || 'Could not create student login credentials.');
+            setLoginError(result.error || 'Student was saved, but portal login could not be created.');
             setSaving(false);
             return;
           }
+          credsMessage = result.creds ? ` Login "@${result.creds.username}" issued.` : '';
           if (result.creds) onCredsIssued?.(result.creds);
         } else if (loginMode === 'link' && selectedExistingUserId) {
           const chosenUser = availableStudentUsers.find((u) => u.id === selectedExistingUserId);
@@ -1436,124 +1689,274 @@ function StudentModal({
               actorId: session.userId || 'admin',
               actorName: session.fullName || 'Administrator',
             });
+            credsMessage = ` Linked to "@${chosenUser.username}".`;
           }
         }
       }
+
+      const classSuffix = selectedClassObj ? ` in ${selectedClassObj.name}` : '';
+      const statusTag = saveResult.status === 'saved' ? 'Saved to D1.' : 'Queued as Pending (offline).';
+      onSaved?.(`${isEditing ? 'Updated' : 'Added'} ${fullName.trim()}${classSuffix}. ${statusTag}${credsMessage}`);
       onClose();
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : 'Unexpected error while saving student.');
     } finally {
       setSaving(false);
     }
   };
 
+  const mergedSubjectOptions = Array.from(new Set([...classConfiguredSubjects, ...SUBJECT_OPTIONS]));
+  const currentClassCount = selectedClassObj ? getClassEnrolledCount(selectedClassObj.id) : 0;
+  const alreadyInSelectedClass =
+    isEditing &&
+    selectedClassObj?.id != null &&
+    initialData?.schoolData?.classId != null &&
+    Number(initialData.schoolData.classId) === Number(selectedClassObj.id);
+  const projectedClassCount = selectedClassObj
+    ? alreadyInSelectedClass
+      ? currentClassCount
+      : currentClassCount + 1
+    : 0;
+
   return (
-    <div className="fixed inset-0 bg-black/60 z-[70] flex items-center justify-center p-2 sm:p-4 overflow-hidden backdrop-blur-xs" onClick={onClose}>
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-cyan-900/30 rounded-2xl shadow-2xl w-full max-w-2xl overflow-hidden flex flex-col max-h-[calc(100dvh-1.5rem)] sm:max-h-[calc(100dvh-2rem)]" onClick={e => e.stopPropagation()}>
-        <div className="shrink-0 flex items-center justify-between p-4 sm:p-5 border-b border-slate-200 dark:border-cyan-900/40 bg-slate-50 dark:bg-slate-950/60">
-          <h3 className="font-black text-xl text-[#111111] dark:text-white">
-            {initialData?.id ? 'Edit Student Record' : 'Add New Student'}
-          </h3>
+    <div
+      className="fixed inset-0 bg-black/60 z-[70] flex items-center justify-center p-2 sm:p-4 overflow-hidden backdrop-blur-xs"
+      onClick={onClose}
+    >
+      <div
+        className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-cyan-900/30 rounded-2xl shadow-2xl w-full max-w-3xl overflow-hidden flex flex-col max-h-[calc(100dvh-1.5rem)] sm:max-h-[calc(100dvh-2rem)]"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Sticky Header */}
+        <div className="shrink-0 flex items-center justify-between gap-3 p-4 sm:p-5 border-b border-slate-200 dark:border-cyan-900/40 bg-slate-50 dark:bg-slate-950/70">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-11 h-11 rounded-full bg-primary/10 dark:bg-cyan-500/15 border border-primary/20 overflow-hidden flex items-center justify-center shrink-0">
+              {profilePhoto ? (
+                <img src={profilePhoto} alt="" className="w-full h-full object-cover" />
+              ) : (
+                <GraduationCap className="w-5 h-5 text-primary dark:text-cyan-400" />
+              )}
+            </div>
+            <div className="min-w-0">
+              <h3 className="font-black text-lg sm:text-xl text-[#111111] dark:text-white truncate">
+                {isEditing ? `Edit Student: ${initialData?.fullName || ''}` : 'Add New Student'}
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                {isEditing
+                  ? `${nationalId || 'Student Record'} · Update details, class, subjects, photo & login credentials`
+                  : 'Register student, assign classroom & subjects, compress photo, and issue portal login'}
+              </p>
+            </div>
+          </div>
           <button
             type="button"
             onClick={onClose}
-            className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+            className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors cursor-pointer shrink-0"
             aria-label="Close"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
-        <div className="flex-1 min-h-0 p-4 sm:p-6 overflow-y-auto">
-          <form id="student-form" onSubmit={handleSave} className="space-y-8">
-            {/* Personal Information */}
-            <section className="space-y-4">
-              <h4 className="text-sm font-semibold text-gray-950 dark:text-cyan-400 uppercase tracking-wider border-b border-gray-200 dark:border-cyan-900/20 pb-2">Personal Information</h4>
-              
-              <div className="flex gap-6 items-start">
-                {/* Photo Upload */}
+
+        {/* Scrollable Body */}
+        <div className="flex-1 min-h-0 p-4 sm:p-6 overflow-y-auto bg-slate-50/40 dark:bg-slate-900">
+          <form id="student-form" onSubmit={handleSave} className="space-y-5">
+            {saveError && (
+              <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 flex items-start gap-2.5 text-sm font-bold text-rose-700 dark:text-rose-300">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{saveError}</span>
+              </div>
+            )}
+
+            {/* 1. Personal Information & Compressed Photo */}
+            <section className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-950/40 border border-slate-200 dark:border-slate-800 space-y-4">
+              <div className="flex items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-2.5">
+                <h4 className="text-xs font-extrabold text-primary dark:text-cyan-400 uppercase tracking-wider flex items-center gap-1.5">
+                  <Camera className="w-4 h-4" /> Personal Information &amp; Photo
+                </h4>
+                {photoInfo && (
+                  <span className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-500/15 px-2.5 py-0.5 rounded-full">
+                    {photoInfo}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-col sm:flex-row gap-5 items-center sm:items-start">
+                {/* Clickable Photo Upload */}
                 <div className="flex flex-col items-center gap-2 shrink-0">
-                  <div className="w-24 h-24 bg-gray-100 dark:bg-slate-950/40 border-2 border-dashed border-gray-300 dark:border-cyan-900/30 rounded-full flex flex-col items-center justify-center overflow-hidden relative group">
+                  <label className="w-28 h-28 bg-slate-100 dark:bg-slate-900 border-2 border-dashed border-slate-300 dark:border-cyan-800/50 rounded-2xl flex flex-col items-center justify-center overflow-hidden relative cursor-pointer hover:border-primary transition-colors group">
                     {profilePhoto ? (
-                      <img src={profilePhoto} alt="Preview" className="w-full h-full object-cover" />
+                      <img src={profilePhoto} alt="Student preview" className="w-full h-full object-cover" />
                     ) : (
-                      <Upload className="w-6 h-6 text-gray-400 dark:text-cyan-300/60" />
+                      <div className="flex flex-col items-center gap-1 text-slate-400 dark:text-cyan-300/60">
+                        <Upload className="w-6 h-6" />
+                        <span className="text-[10px] font-bold">Add Photo</span>
+                      </div>
                     )}
-                    <label className="absolute inset-0 bg-black/40 text-white flex flex-col items-center justify-center opacity-0 group-hover:opacity-100 cursor-pointer transition-opacity z-10 text-xs font-medium">
-                      <span>Upload</span>
-                      <input type="file" accept="image/*" onChange={handlePhotoUpload} className="hidden" />
-                    </label>
+                    <div className="absolute inset-x-0 bottom-0 bg-black/55 text-white text-[10px] font-bold py-1 text-center">
+                      {compressingPhoto ? 'Compressing...' : profilePhoto ? 'Change Photo' : 'Upload & Compress'}
+                    </div>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      disabled={compressingPhoto}
+                      onChange={handlePhotoUpload}
+                      className="hidden"
+                    />
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <span className="text-[10px] text-slate-400">Auto-compressed ≤ 90 KB</span>
+                    {profilePhoto && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setProfilePhoto('');
+                          setPhotoInfo('');
+                          setPhotoError('');
+                        }}
+                        className="text-[10px] font-bold text-rose-600 hover:underline cursor-pointer"
+                      >
+                        Remove
+                      </button>
+                    )}
                   </div>
-                  <span className="text-xs text-gray-500 dark:text-cyan-200/40">Profile Photo</span>
+                  {photoError && (
+                    <span className="text-[11px] font-bold text-rose-600 text-center max-w-[140px]">
+                      {photoError}
+                    </span>
+                  )}
                 </div>
- 
-                <div className="flex-1 space-y-4 min-w-0">
-                  <div>
-                    <label className="block text-sm font-medium text-gray-700 dark:text-cyan-100/70 mb-1">Full Name</label>
+
+                {/* Personal Fields */}
+                <div className="flex-1 w-full grid grid-cols-1 sm:grid-cols-2 gap-3.5 min-w-0">
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-bold text-slate-700 dark:text-cyan-100/80 mb-1">
+                      Full Name <span className="text-rose-500">*</span>
+                    </label>
                     <input
                       required
                       type="text"
                       value={fullName}
-                      onChange={e => {
+                      onChange={(e) => {
                         const val = e.target.value;
                         setFullName(val);
-                        if (!usernameTouched && !initialData?.id && loginMode === 'create' && val.trim().length >= 2) {
+                        if (!usernameTouched && loginMode === 'create' && val.trim().length >= 2) {
                           setLoginUsername(suggestStudentUsername(val, allSchoolUsers));
                         }
                       }}
+                      placeholder="e.g. Tatenda Moyo"
                       className="input-field"
                     />
                   </div>
-                  <div className="grid grid-cols-2 gap-4">
-                    <div>
-                      <label className="block text-sm font-medium text-gray-700 dark:text-cyan-100/70 mb-1">Date of Birth</label>
-                      <input required type="date" value={dob} onChange={e=>setDob(e.target.value)} className="input-field [color-scheme:light] dark:[color-scheme:dark]" />
-                    </div>
-                    <div>
-                      <label className="block text-sm font-medium text-gray-700 dark:text-cyan-100/70 mb-1">Gender</label>
-                      <select value={gender} onChange={e=>setGender(e.target.value as any)} className="input-field">
-                        <option value="Male">Male</option>
-                        <option value="Female">Female</option>
-                        <option value="Other">Other</option>
-                      </select>
-                    </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 dark:text-cyan-100/80 mb-1">
+                      Student ID <span className="text-rose-500">*</span>
+                    </label>
+                    <input
+                      required
+                      type="text"
+                      value={nationalId}
+                      onChange={(e) => setNationalId(e.target.value)}
+                      placeholder="e.g. STU-00001"
+                      className="input-field font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 dark:text-cyan-100/80 mb-1">
+                      Date of Birth
+                    </label>
+                    <input
+                      type="date"
+                      value={dob}
+                      onChange={(e) => setDob(e.target.value)}
+                      className="input-field [color-scheme:light] dark:[color-scheme:dark]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 dark:text-cyan-100/80 mb-1">
+                      Gender
+                    </label>
+                    <select
+                      value={gender}
+                      onChange={(e) => setGender(e.target.value as 'Male' | 'Female' | 'Other')}
+                      className="input-field"
+                    >
+                      <option value="Male">Male</option>
+                      <option value="Female">Female</option>
+                      <option value="Other">Other</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 dark:text-cyan-100/80 mb-1">
+                      Physical Address
+                    </label>
+                    <input
+                      type="text"
+                      value={physicalAddress}
+                      onChange={(e) => setPhysicalAddress(e.target.value)}
+                      placeholder="Home address"
+                      className="input-field"
+                    />
                   </div>
                 </div>
               </div>
- 
-              <div>
-                <label className="block text-sm font-medium text-gray-700 dark:text-cyan-100/70 mb-1">Student ID</label>
-                <input required type="text" value={nationalId} onChange={e=>setNationalId(e.target.value)} className="input-field" />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700 dark:text-cyan-100/70 mb-1">Physical Address</label>
-                <textarea required value={physicalAddress} onChange={e=>setPhysicalAddress(e.target.value)} className="input-field" rows={2} />
-              </div>
             </section>
- 
-            {/* School Details */}
-            <section className="space-y-4">
-              <h4 className="text-sm font-semibold text-gray-950 dark:text-cyan-400 uppercase tracking-wider border-b border-gray-200 dark:border-cyan-900/20 pb-2">School Details</h4>
+
+            {/* 2. Classroom & Subjects Linking */}
+            <section className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-950/40 border border-slate-200 dark:border-slate-800 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-2.5">
+                <h4 className="text-xs font-extrabold text-primary dark:text-cyan-400 uppercase tracking-wider flex items-center gap-1.5">
+                  <BookOpen className="w-4 h-4" /> Classroom &amp; Subjects
+                </h4>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNewClassError('');
+                    setShowNewClassForm((v) => !v);
+                  }}
+                  className="text-xs font-bold text-primary dark:text-cyan-400 hover:underline flex items-center gap-1 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  {showNewClassForm ? 'Close New Class Form' : 'Create New Class'}
+                </button>
+              </div>
+
               <div>
-                <div className="flex items-center justify-between gap-2 mb-1">
-                  <label className="block text-sm font-medium text-gray-700 dark:text-cyan-100/70">Assign Class</label>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setNewClassError('');
-                      setShowNewClassForm((v) => !v);
-                    }}
-                    className="text-xs font-bold text-primary dark:text-cyan-400 hover:underline flex items-center gap-1 cursor-pointer"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    {showNewClassForm ? 'Close New Class Form' : 'Create New Class'}
-                  </button>
-                </div>
-                <select value={classId} onChange={e=>setClassId(e.target.value)} className="input-field">
+                <label className="block text-xs font-bold text-slate-700 dark:text-cyan-100/80 mb-1">
+                  Assigned Classroom
+                </label>
+                <select
+                  value={classId}
+                  onChange={(e) => handleClassSelectionChange(e.target.value)}
+                  className="input-field font-semibold"
+                >
                   <option value="">No Class Assigned</option>
-                  {classes.map(cls => (
-                    <option key={cls.id} value={cls.id}>
-                      {cls.name}{cls.assignedTeacherName ? ` — ${cls.assignedTeacherName}` : ''}
-                    </option>
-                  ))}
+                  {classes.map((cls) => {
+                    const count = getClassEnrolledCount(cls.id);
+                    return (
+                      <option key={cls.id} value={cls.id}>
+                        {cls.name} — {count} {count === 1 ? 'student' : 'students'}
+                        {cls.assignedTeacherName ? ` (${cls.assignedTeacherName})` : ''}
+                      </option>
+                    );
+                  })}
                 </select>
+
+                {selectedClassObj && (
+                  <div className="mt-2.5 p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/50 flex items-center justify-between gap-3 flex-wrap text-xs">
+                    <div className="flex items-center gap-2 font-bold text-emerald-800 dark:text-emerald-300">
+                      <CheckCircle2 className="w-4 h-4 shrink-0" />
+                      <span>
+                        {alreadyInSelectedClass
+                          ? `Currently enrolled in ${selectedClassObj.name}`
+                          : `Will auto-add student to ${selectedClassObj.name} on save`}
+                      </span>
+                    </div>
+                    <span className="font-extrabold text-emerald-900 dark:text-emerald-200 bg-white/80 dark:bg-emerald-900/40 px-2.5 py-0.5 rounded-full">
+                      Enrolled Count: {alreadyInSelectedClass ? currentClassCount : `${currentClassCount} → ${projectedClassCount}`}
+                    </span>
+                  </div>
+                )}
 
                 {showNewClassForm && (
                   <div className="mt-3 p-4 rounded-xl border border-primary/30 bg-primary/5 dark:bg-cyan-950/20 space-y-3">
@@ -1568,15 +1971,15 @@ function StudentModal({
                         type="text"
                         value={newClassName}
                         onChange={(e) => setNewClassName(e.target.value)}
-                        placeholder="Class Name (e.g. Grade 6A)"
-                        className="input-field text-xs py-2 sm:col-span-1"
+                        placeholder="Class Name (e.g. Form 2A)"
+                        className="input-field text-xs py-2"
                       />
                       <input
                         type="text"
                         value={newClassTeacher}
                         onChange={(e) => setNewClassTeacher(e.target.value)}
                         placeholder="Class Teacher (optional)"
-                        className="input-field text-xs py-2 sm:col-span-1"
+                        className="input-field text-xs py-2"
                       />
                       <input
                         type="number"
@@ -1585,14 +1988,14 @@ function StudentModal({
                         value={newClassFee}
                         onChange={(e) => setNewClassFee(e.target.value)}
                         placeholder="Class Fee (optional)"
-                        className="input-field text-xs py-2 sm:col-span-1"
+                        className="input-field text-xs py-2"
                       />
                     </div>
                     <div className="flex justify-end gap-2">
                       <button
                         type="button"
                         onClick={() => setShowNewClassForm(false)}
-                        className="px-3 py-1.5 text-xs font-semibold border border-gray-300 dark:border-slate-700 rounded-lg cursor-pointer"
+                        className="px-3 py-1.5 text-xs font-semibold border border-slate-300 dark:border-slate-700 rounded-lg cursor-pointer"
                       >
                         Cancel
                       </button>
@@ -1607,160 +2010,259 @@ function StudentModal({
                   </div>
                 )}
               </div>
- 
-              {(settings.systemMode === 'Secondary' || settings.systemMode === 'Combined') && (() => {
-                const chosenCls = classId ? classes.find((c) => c.id === parseInt(classId, 10)) : undefined;
-                const classSubjects = (chosenCls?.subjectTeachers || []).map((st) => st.subject);
-                const mergedOptions = Array.from(new Set([...classSubjects, ...SUBJECT_OPTIONS]));
-                return (
-                  <div className="pt-2">
-                    <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-                      <label className="block text-sm font-semibold text-gray-750 dark:text-cyan-100/90">
-                        Assign Secondary Subjects
-                      </label>
-                      {classSubjects.length > 0 && (
+
+              {/* Subjects Linking (shown for Secondary/Combined OR whenever the selected class has configured subjects) */}
+              {(settings.systemMode === 'Secondary' ||
+                settings.systemMode === 'Combined' ||
+                classConfiguredSubjects.length > 0) && (
+                <div className="space-y-2 pt-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="text-xs font-bold text-slate-700 dark:text-cyan-100/90">
+                      Linked Subjects ({assignedSubjects.length} selected)
+                    </label>
+                    <div className="flex items-center gap-3">
+                      {classConfiguredSubjects.length > 0 && (
                         <button
                           type="button"
                           onClick={() =>
-                            setAssignedSubjects(Array.from(new Set([...assignedSubjects, ...classSubjects])))
+                            setAssignedSubjects(Array.from(new Set([...assignedSubjects, ...classConfiguredSubjects])))
                           }
                           className="text-xs font-bold text-primary hover:underline cursor-pointer"
                         >
-                          + Select all {chosenCls?.name} subjects ({classSubjects.length})
+                          + Select all {selectedClassObj?.name} subjects ({classConfiguredSubjects.length})
+                        </button>
+                      )}
+                      {assignedSubjects.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setAssignedSubjects([])}
+                          className="text-xs font-semibold text-slate-500 hover:text-rose-600 cursor-pointer"
+                        >
+                          Clear
                         </button>
                       )}
                     </div>
-                    <div className="grid grid-cols-2 md:grid-cols-3 gap-2 max-h-48 overflow-y-auto p-3 border border-gray-200 dark:border-cyan-900/30 rounded-lg bg-gray-50/55 dark:bg-slate-950/20">
-                      {mergedOptions.map(subj => {
-                        const isChecked = assignedSubjects.includes(subj);
-                        const subjTeacher = chosenCls?.subjectTeachers?.find((st) => st.subject === subj)?.teacherName;
-                        return (
-                          <label key={subj} className="flex items-start gap-2 cursor-pointer p-1.5 hover:bg-gray-150/50 dark:hover:bg-slate-800/50 rounded text-xs select-none">
-                            <input
-                              type="checkbox"
-                              checked={isChecked}
-                              onChange={() => {
-                                if (isChecked) {
-                                  setAssignedSubjects(assignedSubjects.filter(s => s !== subj));
-                                } else {
-                                  setAssignedSubjects([...assignedSubjects, subj]);
-                                }
-                              }}
-                              className="mt-0.5 rounded border-gray-300 dark:border-cyan-900/40 text-primary focus:ring-primary h-4 w-4"
-                            />
-                            <span className="text-gray-700 dark:text-cyan-100/85 font-medium leading-tight">
-                              {subj}
-                              {subjTeacher && (
-                                <span className="block text-[10px] text-slate-400 font-normal">
-                                  {subjTeacher}
-                                </span>
-                              )}
-                            </span>
-                          </label>
-                        );
-                      })}
-                    </div>
-                    <span className="text-xs text-gray-400 dark:text-cyan-200/40 mt-1 block">
-                      If left empty, the student is automatically enrolled in all subjects assigned to their class.
-                    </span>
                   </div>
-                );
-              })()}
-            </section>
- 
-            {/* Guardian Data */}
-            <section className="space-y-4">
-              <div className="flex justify-between items-center border-b border-gray-200 dark:border-cyan-900/20 pb-2">
-                <h4 className="text-sm font-semibold text-gray-950 dark:text-cyan-400 uppercase tracking-wider">Guardian Data</h4>
-                <button type="button" onClick={addGuardian} className="text-sm text-primary dark:text-cyan-400 font-semibold flex items-center gap-1 hover:underline">
-                  <Plus className="w-4 h-4" /> Add Guardian
-                </button>
-              </div>
-              
-              {guardians.map((guardian, index) => (
-                <div key={index} className="p-4 bg-gray-50 dark:bg-slate-950/20 rounded-lg border border-gray-200 dark:border-cyan-900/30 space-y-4 relative">
-                  {guardians.length > 1 && (
-                    <button type="button" onClick={() => removeGuardian(index)} className="absolute top-2 right-2 text-gray-400 hover:text-red-500">
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  )}
-                  <div className="grid grid-cols-2 gap-4">
-                    <div>
-                      <label className="block text-sm font-medium text-gray-750 dark:text-cyan-100/70 mb-1">Guardian Name</label>
-                      <input required type="text" value={guardian.name} onChange={e=>handleGuardianChange(index, 'name', e.target.value)} className="input-field" />
-                    </div>
-                    <div>
-                      <label className="block text-sm font-medium text-gray-750 dark:text-cyan-100/70 mb-1">Relation</label>
-                      <input required type="text" placeholder="e.g. Mother, Father" value={guardian.relation} onChange={e=>handleGuardianChange(index, 'relation', e.target.value)} className="input-field" />
-                    </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-48 overflow-y-auto p-3 border border-slate-200 dark:border-cyan-900/30 rounded-xl bg-slate-50/70 dark:bg-slate-900/50">
+                    {mergedSubjectOptions.map((subj) => {
+                      const isChecked = assignedSubjects.includes(subj);
+                      const subjTeacher = selectedClassObj?.subjectTeachers?.find((st) => st.subject === subj)?.teacherName;
+                      return (
+                        <label
+                          key={subj}
+                          className={`flex items-start gap-2 cursor-pointer p-2 rounded-lg text-xs select-none border transition-colors ${
+                            isChecked
+                              ? 'bg-primary/10 border-primary/30 text-primary dark:text-cyan-200'
+                              : 'border-transparent hover:bg-slate-100 dark:hover:bg-slate-800/60 text-slate-700 dark:text-cyan-100/80'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => {
+                              if (isChecked) {
+                                setAssignedSubjects(assignedSubjects.filter((s) => s !== subj));
+                              } else {
+                                setAssignedSubjects([...assignedSubjects, subj]);
+                              }
+                            }}
+                            className="mt-0.5 rounded border-slate-300 text-primary focus:ring-primary h-4 w-4 shrink-0"
+                          />
+                          <span className="font-semibold leading-tight">
+                            {subj}
+                            {subjTeacher && (
+                              <span className="block text-[10px] text-slate-400 font-normal">
+                                {subjTeacher}
+                              </span>
+                            )}
+                          </span>
+                        </label>
+                      );
+                    })}
                   </div>
-                  <div className="grid grid-cols-2 gap-4">
-                    <div>
-                      <label className="block text-sm font-medium text-gray-750 dark:text-cyan-100/70 mb-1">Contact Number</label>
-                      <input required type="text" value={guardian.contact} onChange={e=>handleGuardianChange(index, 'contact', e.target.value)} className="input-field" />
-                    </div>
-                    <div>
-                      <label className="block text-sm font-medium text-gray-750 dark:text-cyan-100/70 mb-1">Physical Address</label>
-                      <input required type="text" value={guardian.address} onChange={e=>handleGuardianChange(index, 'address', e.target.value)} className="input-field" />
-                    </div>
-                  </div>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400 block">
+                    The student will receive class assignments for their linked subjects in their Student Portal and submit answers privately to the teacher.
+                  </span>
                 </div>
-              ))}
+              )}
             </section>
 
-            {/* Student Portal Login Credentials (new student, Admin only) */}
-            {!initialData?.id && canManageLogins && (
-              <section className="space-y-4">
-                <div className="border-b border-gray-200 dark:border-cyan-900/20 pb-2">
-                  <h4 className="text-sm font-semibold text-gray-950 dark:text-cyan-400 uppercase tracking-wider flex items-center gap-1.5">
+            {/* 3. Guardian / Parent Details */}
+            <section className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-950/40 border border-slate-200 dark:border-slate-800 space-y-4">
+              <div className="flex justify-between items-center border-b border-slate-100 dark:border-slate-800 pb-2.5">
+                <h4 className="text-xs font-extrabold text-primary dark:text-cyan-400 uppercase tracking-wider flex items-center gap-1.5">
+                  <Users className="w-4 h-4" /> Guardian / Parent Details
+                </h4>
+                <button
+                  type="button"
+                  onClick={addGuardian}
+                  className="text-xs text-primary dark:text-cyan-400 font-bold flex items-center gap-1 hover:underline cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" /> Add Guardian
+                </button>
+              </div>
+
+              <div className="space-y-3">
+                {guardians.map((guardian, index) => (
+                  <div
+                    key={index}
+                    className="p-3.5 bg-slate-50 dark:bg-slate-900/50 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3 relative"
+                  >
+                    {guardians.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => removeGuardian(index)}
+                        className="absolute top-2.5 right-2.5 text-slate-400 hover:text-rose-600 cursor-pointer"
+                        title="Remove guardian"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    )}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pr-6">
+                      <div>
+                        <label className="block text-xs font-bold text-slate-600 dark:text-cyan-100/70 mb-1">
+                          Guardian Name
+                        </label>
+                        <input
+                          type="text"
+                          value={guardian.name}
+                          onChange={(e) => handleGuardianChange(index, 'name', e.target.value)}
+                          placeholder="Full name"
+                          className="input-field py-2 text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-bold text-slate-600 dark:text-cyan-100/70 mb-1">
+                          Relation
+                        </label>
+                        <input
+                          type="text"
+                          placeholder="e.g. Mother, Father, Aunt"
+                          value={guardian.relation}
+                          onChange={(e) => handleGuardianChange(index, 'relation', e.target.value)}
+                          className="input-field py-2 text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-bold text-slate-600 dark:text-cyan-100/70 mb-1">
+                          Contact Number
+                        </label>
+                        <input
+                          type="text"
+                          placeholder="+263..."
+                          value={guardian.contact}
+                          onChange={(e) => handleGuardianChange(index, 'contact', e.target.value)}
+                          className="input-field py-2 text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-bold text-slate-600 dark:text-cyan-100/70 mb-1">
+                          Address
+                        </label>
+                        <input
+                          type="text"
+                          placeholder="Optional"
+                          value={guardian.address}
+                          onChange={(e) => handleGuardianChange(index, 'address', e.target.value)}
+                          className="input-field py-2 text-sm"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+
+            {/* 4. Student Portal Login Credentials (Create & Edit!) */}
+            {canManageLogins && (
+              <section className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-950/40 border border-slate-200 dark:border-slate-800 space-y-4">
+                <div className="border-b border-slate-100 dark:border-slate-800 pb-2.5">
+                  <h4 className="text-xs font-extrabold text-primary dark:text-cyan-400 uppercase tracking-wider flex items-center gap-1.5">
                     <KeyRound className="w-4 h-4" /> Student Portal Login Credentials
                   </h4>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Assign login details so this student can open their Student Portal, read assignments, and submit answers privately.
+                    With a login account, this student can open their Student Portal, view class assignments, and submit answers privately to the teacher.
                   </p>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                {existingLinkedUser && (
+                  <div className="p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/50 flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5">
+                      <UserCheck className="w-5 h-5 text-emerald-700 dark:text-emerald-400 shrink-0" />
+                      <div>
+                        <p className="text-sm font-black text-emerald-900 dark:text-emerald-200">
+                          Linked Login: @{existingLinkedUser.username}
+                        </p>
+                        <p className="text-xs text-emerald-700/80 dark:text-emerald-300/80">
+                          Active student portal account connected to {fullName || initialData?.fullName}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={resettingPin}
+                      onClick={() => void handleInlineResetPin()}
+                      className="px-3 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${resettingPin ? 'animate-spin' : ''}`} />
+                      {resettingPin ? 'Resetting...' : 'Reset 6-Digit PIN'}
+                    </button>
+                  </div>
+                )}
+
+                {(!existingLinkedUser || loginMode !== 'none') && (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setLoginMode('none')}
+                      className={`p-2.5 rounded-xl border text-xs font-bold cursor-pointer ${
+                        loginMode === 'none'
+                          ? 'border-primary bg-primary/10 text-primary'
+                          : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      {existingLinkedUser ? 'Keep Current Login' : 'Assign Later'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLoginMode('create');
+                        if (!usernameTouched && fullName.trim().length >= 2) {
+                          setLoginUsername(suggestStudentUsername(fullName, allSchoolUsers));
+                        }
+                      }}
+                      className={`p-2.5 rounded-xl border text-xs font-bold cursor-pointer ${
+                        loginMode === 'create'
+                          ? 'border-primary bg-primary/10 text-primary'
+                          : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      Create New Login
+                    </button>
+                    <button
+                      type="button"
+                      disabled={availableStudentUsers.length === 0}
+                      onClick={() => setLoginMode('link')}
+                      className={`p-2.5 rounded-xl border text-xs font-bold cursor-pointer disabled:opacity-40 ${
+                        loginMode === 'link'
+                          ? 'border-primary bg-primary/10 text-primary'
+                          : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      Link Existing User ({availableStudentUsers.length})
+                    </button>
+                  </div>
+                )}
+
+                {existingLinkedUser && loginMode === 'none' && (
                   <button
                     type="button"
-                    onClick={() => setLoginMode('none')}
-                    className={`p-2.5 rounded-xl border text-xs font-bold cursor-pointer ${
-                      loginMode === 'none'
-                        ? 'border-primary bg-primary/10 text-primary'
-                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-                    }`}
-                  >
-                    Assign Later
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setLoginMode('create');
-                      if (!usernameTouched && fullName.trim().length >= 2) {
-                        setLoginUsername(suggestStudentUsername(fullName, allSchoolUsers));
-                      }
-                    }}
-                    className={`p-2.5 rounded-xl border text-xs font-bold cursor-pointer ${
-                      loginMode === 'create'
-                        ? 'border-primary bg-primary/10 text-primary'
-                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-                    }`}
-                  >
-                    Create New Login
-                  </button>
-                  <button
-                    type="button"
-                    disabled={availableStudentUsers.length === 0}
                     onClick={() => setLoginMode('link')}
-                    className={`p-2.5 rounded-xl border text-xs font-bold cursor-pointer disabled:opacity-40 ${
-                      loginMode === 'link'
-                        ? 'border-primary bg-primary/10 text-primary'
-                        : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-                    }`}
+                    className="text-xs font-bold text-primary hover:underline cursor-pointer"
                   >
-                    Link Existing User ({availableStudentUsers.length})
+                    Switch or link a different login account
                   </button>
-                </div>
+                )}
 
                 {loginError && (
                   <p className="text-xs font-bold text-rose-600 bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 rounded-xl p-3">
@@ -1780,7 +2282,7 @@ function StudentModal({
                           setUsernameTouched(true);
                           setLoginUsername(e.target.value.toLowerCase().replace(/\s+/g, ''));
                         }}
-                        placeholder="e.g. tmuza"
+                        placeholder="e.g. tmoyo"
                         className="input-field font-mono text-sm"
                       />
                     </div>
@@ -1833,11 +2335,40 @@ function StudentModal({
             )}
           </form>
         </div>
-        <div className="p-4 border-t border-gray-200 dark:border-cyan-900/30 bg-gray-50 dark:bg-slate-950/20 flex justify-end gap-3 shrink-0">
-          <button onClick={onClose} type="button" className="px-4 py-2 text-gray-650 dark:text-cyan-150/70 font-medium hover:bg-gray-200 dark:hover:bg-slate-800 rounded-lg transition-colors">Cancel</button>
-          <button form="student-form" type="submit" disabled={saving} className="px-4 py-2 bg-primary text-white font-semibold rounded-lg hover:bg-primary/90 transition-colors shadow-sm disabled:opacity-60">
-            {saving ? 'Saving...' : !initialData?.id && loginMode === 'create' ? 'Save Student & Issue Login' : 'Save Student'}
-          </button>
+
+        {/* Sticky Footer */}
+        <div className="p-4 border-t border-slate-200 dark:border-cyan-900/30 bg-slate-50 dark:bg-slate-950/70 flex flex-wrap items-center justify-between gap-3 shrink-0">
+          <span className="text-xs text-slate-500 dark:text-slate-400">
+            Saves directly to Cloudflare D1 when online.
+          </span>
+          <div className="flex items-center gap-2.5">
+            <button
+              onClick={onClose}
+              type="button"
+              className="px-4 py-2.5 text-sm text-slate-700 dark:text-slate-200 font-bold hover:bg-slate-200 dark:hover:bg-slate-800 rounded-xl transition-colors cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              form="student-form"
+              type="submit"
+              disabled={saving || compressingPhoto}
+              className="px-5 py-2.5 bg-primary text-white text-sm font-extrabold rounded-xl hover:bg-primary/90 transition-colors shadow-sm disabled:opacity-60 cursor-pointer inline-flex items-center gap-2"
+            >
+              <CheckCircle2 className="w-4 h-4" />
+              {saving
+                ? isEditing
+                  ? 'Updating...'
+                  : 'Saving...'
+                : loginMode === 'create'
+                  ? isEditing
+                    ? 'Update Student & Issue Login'
+                    : 'Save Student & Issue Login'
+                  : isEditing
+                    ? 'Update Student'
+                    : 'Save Student'}
+            </button>
+          </div>
         </div>
       </div>
     </div>

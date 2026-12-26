@@ -291,7 +291,9 @@ export default function Classes() {
     if (!cls.id || isTeacher) return;
     const classSubjects = (cls.subjectTeachers || []).map((st) => st.subject).filter(Boolean);
     if (classSubjects.length === 0) return;
-    const targetStudents = students.filter((s) => s.schoolData?.classId === cls.id && s.id !== undefined);
+    const targetStudents = students.filter(
+      (s) => s.schoolData?.classId != null && Number(s.schoolData.classId) === Number(cls.id) && s.id !== undefined
+    );
     const now = new Date().toISOString();
     await db.transaction('rw', [db.students], async () => {
       for (const s of targetStudents) {
@@ -326,10 +328,14 @@ export default function Classes() {
     const all = await db.students.toArray();
     return all.filter((s) => !s.schoolId || s.schoolId === activeSchoolId);
   }, [activeSchoolId]) || [];
-  const classStudents = students.filter(s => s.schoolData?.classId === activeClassId);
+  const classStudents = students.filter(
+    (s) => activeClassId != null && s.schoolData?.classId != null && Number(s.schoolData.classId) === Number(activeClassId)
+  );
 
   const getSubjectStudentStats = (clsObj: Class) => {
-    const clsSts = students.filter(s => s.schoolData?.classId === clsObj.id);
+    const clsSts = students.filter(
+      (s) => clsObj.id != null && s.schoolData?.classId != null && Number(s.schoolData.classId) === Number(clsObj.id)
+    );
     const stats: { [subject: string]: number } = {};
     const classSubjDefaults = (clsObj.subjectTeachers || []).map((st) => st.subject).filter(Boolean);
     // Ensure every configured subject on the class appears in the list even before students pick subjects
@@ -559,7 +565,9 @@ export default function Classes() {
         ) : (
           classes.map(cls => {
             const isSelected = cls.id === activeClassId;
-            const clsStudentsCount = students.filter(s => s.schoolData?.classId === cls.id).length;
+            const clsStudentsCount = students.filter(
+              (s) => cls.id != null && s.schoolData?.classId != null && Number(s.schoolData.classId) === Number(cls.id)
+            ).length;
             const subjectStats = getSubjectStudentStats(cls);
 
             return (

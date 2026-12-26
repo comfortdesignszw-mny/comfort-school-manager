@@ -185,8 +185,9 @@ export default function Assignments() {
   const students = useLiveQuery(
     async () => {
       if (!activeClassId) return [];
+      const targetCid = Number(activeClassId);
       const all = await db.students.toArray();
-      return all.filter((s) => s.schoolData?.classId === activeClassId);
+      return all.filter((s) => s.schoolData?.classId != null && Number(s.schoolData.classId) === targetCid);
     },
     [activeClassId]
   ) || [];
@@ -194,7 +195,11 @@ export default function Assignments() {
   const rawAssignments = useLiveQuery(
     async () => {
       if (!activeClassId) return [];
-      return db.assignments.where('classId').equals(activeClassId).reverse().sortBy('createdAt');
+      const targetCid = Number(activeClassId);
+      const all = await db.assignments.toArray();
+      return all
+        .filter((a) => a.classId != null && Number(a.classId) === targetCid)
+        .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
     },
     [activeClassId]
   ) || [];
@@ -210,7 +215,9 @@ export default function Assignments() {
   const rawSubmissions = useLiveQuery(
     async () => {
       if (!activeClassId) return [];
-      return db.assignmentSubmissions.where('classId').equals(activeClassId).toArray();
+      const targetCid = Number(activeClassId);
+      const all = await db.assignmentSubmissions.toArray();
+      return all.filter((s) => s.classId != null && Number(s.classId) === targetCid);
     },
     [activeClassId]
   ) || [];

@@ -29,7 +29,7 @@ import {
 } from '../utils/grading';
 import {
   generateSyncId,
-  pushSubmissionToCloud,
+  pushSubmissionToCloudDetailed,
   startLiveAssignmentSync,
 } from '../services/assignmentSyncService';
 import { pullCloudTruth } from '../services/cloudSyncService';
@@ -116,7 +116,14 @@ export default function StudentPortal() {
   }, [session?.userId, session?.username, session?.role, session?.fullName, activeSchoolId]);
 
   const studentClass = useLiveQuery(
-    async () => (student?.schoolData?.classId ? db.classes.get(student.schoolData.classId) : undefined),
+    async () => {
+      if (student?.schoolData?.classId == null) return undefined;
+      const targetCid = Number(student.schoolData.classId);
+      const exact = await db.classes.get(targetCid);
+      if (exact) return exact;
+      const all = await db.classes.toArray();
+      return all.find((c) => c.id != null && Number(c.id) === targetCid);
+    },
     [student?.schoolData?.classId]
   );
 
@@ -129,13 +136,19 @@ export default function StudentPortal() {
 
   const attendanceRecords = useLiveQuery(async () => {
     if (!student?.id) return [];
-    return db.attendance.where('studentId').equals(student.id).toArray();
+    const sid = Number(student.id);
+    const all = await db.attendance.toArray();
+    return all.filter((a) => a.studentId != null && Number(a.studentId) === sid);
   }, [student?.id]) || [];
 
   // Assignments for this student's class AND enrolled subjects ONLY
   const assignments = useLiveQuery(async () => {
-    if (!student?.schoolData?.classId) return [];
-    const list = await db.assignments.where('classId').equals(student.schoolData.classId).reverse().sortBy('createdAt');
+    if (student?.schoolData?.classId == null) return [];
+    const targetCid = Number(student.schoolData.classId);
+    const all = await db.assignments.toArray();
+    const list = all
+      .filter((a) => a.classId != null && Number(a.classId) === targetCid)
+      .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
     const enrolledSubjects = (student.schoolData?.assignedSubjects || [])
       .map((s) => s.trim().toLowerCase())
       .filter(Boolean);
@@ -147,7 +160,9 @@ export default function StudentPortal() {
   // Strictly THIS student's submissions ONLY — never another student's answers or grades
   const mySubmissions = useLiveQuery(async () => {
     if (!student?.id) return [];
-    return db.assignmentSubmissions.where('studentId').equals(student.id).toArray();
+    const sid = Number(student.id);
+    const all = await db.assignmentSubmissions.toArray();
+    return all.filter((s) => s.studentId != null && Number(s.studentId) === sid);
   }, [student?.id]) || [];
 
   const [submittingFor, setSubmittingFor] = useState<Assignment | null>(null);
@@ -369,15 +384,25 @@ export default function StudentPortal() {
         savedSub.id = newSubId;
       }
 
-      // Push privately and immediately to cloud + broadcast live to teacher tab
-      void pushSubmissionToCloud(savedSub, assignmentSyncId);
+      // Push privately and await D1 confirmation
+      const pushRes = await pushSubmissionToCloudDetailed(savedSub, assignmentSyncId);
+      if (pushRes.status === 'error') {
+        setUploadError(
+          pushRes.error || 'Could not deliver your answer to the server. Your draft is saved locally—please try again.'
+        );
+        return;
+      }
 
       setSubmittingFor(null);
       setAnswerText('');
       setAttachments([]);
       setUploadError('');
-      setSubmitToast('Your answer was sent privately to your teacher!');
-      setTimeout(() => setSubmitToast(''), 5000);
+      setSubmitToast(
+        pushRes.status === 'saved'
+          ? 'Your answer was sent privately and saved to D1 for your teacher!'
+          : 'Offline: your answer is saved and queued to send privately when back online.'
+      );
+      setTimeout(() => setSubmitToast(''), 6000);
     } finally {
       setSaving(false);
     }
